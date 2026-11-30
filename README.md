@@ -3,7 +3,7 @@
 Rust-first, self-hosted control plane for existing Codex CLI sessions. The future mobile PWA will use this core rather than spawning independent Codex agents. The initial CLI is a development/acceptance harness, not the final mobile UI.
 
 ## Status
-Initial Phase 0/1 source. **Not verified on real daemon and not release-ready.** The operator's Debian 13 diagnostics showed Codex CLI/app-server 0.172.0 running, with the terminal process connected to the managed control socket. Actual RPC handshake, shared thread and task delivery remain unverified. The authoring environment did not have Cargo or a route to install it; build/tests must run on the target or CI.
+Initial Phase 0/1 source. **Real-daemon discovery verified on Debian 13; not release-ready.** On Codex CLI/app-server 0.172.0, the Rust build, five automated tests, Clippy, real RPC handshake and session discovery passed. Sixteen sessions across four workspaces were discovered, including one daemon-loaded thread waiting on approval. Shared-thread task delivery, live two-client events and remaining acceptance gates are still pending. See ROADMAP.md for evidence and docs/ACCEPTANCE.md for the disposable-thread procedure.
 
 ## Local development (Linux/macOS Unix sockets)
 Install a current stable Rust toolchain using your normal package manager or https://rustup.rs/. Keep existing Codex and TUI running. Do not use sudo for the client.
