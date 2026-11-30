@@ -17,7 +17,7 @@ The automated suite covers request correlation, concurrent callers, notification
 
 ## Real-host evidence available before this finalization
 
-The repository already records Debian 13 / Linux x86_64 discovery evidence for Codex CLI/app-server 0.172.0: handshake, stored/loaded discovery, workspace grouping, status, history, loaded-thread attachment, and baseline build/lint. That evidence did not include a real two-client mutation test.
+The repository already records Debian 13 / Linux x86_64 discovery evidence for Codex CLI/app-server 0.172.0: handshake, stored/loaded discovery, workspace grouping, status, history, loaded-thread attachment, and baseline build/lint. A subsequent operator-provided disposable-thread log on the pre-hardening baseline (2026-11-30) shows attachment to the exact existing TUI thread, a successful remote turn (PILOT_REMOTE_OK), a TUI-originated turn received by the attached pilot (PILOT_SYNC_OK), streaming message deltas, active/idle transitions, completed turns and token usage. Both turns used the same thread identity. The log does not independently show the original TUI rendering the remote turn or survival after client quit. This evidence is historical and does not replace acceptance of the hardened PR head. No raw identifiers, paths or private logs are retained here.
 
 ## Finalization read-only host check
 
