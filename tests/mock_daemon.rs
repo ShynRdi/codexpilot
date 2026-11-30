@@ -227,6 +227,37 @@ async fn uncertain_mutation_is_not_retried() {
 }
 
 #[tokio::test]
+async fn server_requests_are_surfaced_without_automatic_approval() {
+    let path = socket_path("approval");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws).await;
+        ws.send(Message::Text(
+            json!({"id":9001,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-a"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        if let Ok(Some(Ok(Message::Text(raw)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), ws.next()).await
+        {
+            panic!("server request was answered automatically: {raw}");
+        }
+    });
+    let client = Client::connect(&path).await.unwrap();
+    let mut events = client.events();
+    let event = events.recv().await.unwrap();
+    assert_eq!(event["method"], "item/commandExecution/requestApproval");
+    assert_eq!(event["id"], 9001);
+    client.disconnect().await.unwrap();
+    server.await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn lifecycle_supports_new_thread_and_rejects_stale_turn_actions() {
     let path = socket_path("lifecycle");
     let listener = UnixListener::bind(&path).unwrap();

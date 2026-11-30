@@ -14,6 +14,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 | `thread/turns/list` | Read paginated history | Cursor repetition and item limits fail closed |
 | `thread/resume` | Attach to an already-loaded thread | Preflight loaded-ID check; no offline fallback |
 | `thread/start` | Explicitly create a new thread | No approval or sandbox override is injected |
+| `thread/archive` | Clean up the harness's exact disposable thread | Used only after acceptance checks complete |
 | `turn/start` | Submit a prompt to an idle loaded thread | Prompt and returned turn ID validated |
 | `turn/steer` | Add input to an active turn | Requires exact observed turn ID and sends `expectedTurnId` |
 | `turn/interrupt` | Interrupt an active turn | Requires exact observed turn ID and sends `turnId` |

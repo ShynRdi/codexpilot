@@ -368,6 +368,10 @@ impl Client {
         let params = cwd
             .map(|path| json!({"cwd": path.to_string_lossy()}))
             .unwrap_or_else(|| json!({}));
+        self.start_thread_with_params(params).await
+    }
+
+    async fn start_thread_with_params(&self, params: Value) -> Result<Value> {
         let result = self.rpc("thread/start", params).await?;
         let thread = result
             .get("thread")
@@ -402,6 +406,13 @@ impl Client {
             bail!("attach identity mismatch");
         }
         Ok(thread)
+    }
+
+    pub async fn archive_thread(&self, id: &str) -> Result<()> {
+        validate_identifier(id, "thread")?;
+        self.rpc("thread/archive", json!({"threadId": id}))
+            .await
+            .map(|_| ())
     }
 
     pub async fn start_turn(&self, id: &str, text: &str) -> Result<Value> {

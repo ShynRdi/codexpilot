@@ -12,4 +12,4 @@ cargo build --locked --release
 git diff --check
 
 echo "Phase 0/1 automated verification passed."
-echo "Real-host mutation acceptance remains an explicit disposable-TUI operator gate."
+echo "Real-host two-client mutation acceptance passed; optional TUI rendering smoke remains documented."

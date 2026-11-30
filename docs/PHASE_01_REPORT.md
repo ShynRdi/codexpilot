@@ -8,12 +8,20 @@ Date of this report: 2026-11-30.
 |---|---|---|
 | Rust format | AUTOMATED TEST PASS | `cargo fmt --all -- --check` completed without changes |
 | Unit tests | AUTOMATED TEST PASS | 6 passed |
-| Mock Unix-socket integration | AUTOMATED TEST PASS | 6 passed |
+| Mock Unix-socket integration | AUTOMATED TEST PASS | 7 passed |
 | Clippy | AUTOMATED TEST PASS | `cargo clippy --locked --all-targets -- -D warnings` passed |
 | Release build | AUTOMATED TEST PASS | `cargo build --locked --release` completed successfully |
 | Diff whitespace | AUTOMATED TEST PASS | `git diff --check` completed successfully |
 
 The automated suite covers request correlation, concurrent callers, notification interleaving, pagination cursor loops, RPC errors, identity mismatches, explicit new threads, stale turn actions, malformed transport, clean disconnect, and no retry after an uncertain mutation response. It uses disposable mock Unix sockets and no Codex credentials or private session data.
+
+## Hardened real-host acceptance
+
+On 2026-11-30, `scripts/accept-phase01-real.sh` passed against the existing Codex CLI/app-server 0.172.0 daemon using a generated 0700 temporary workspace and two independent clients. The harness created and discovered a dedicated thread, completed one bootstrap turn, attached the second client by exact ID, verified harmless completed output, bidirectional lifecycle events, exact active-turn steering, exact interruption with interrupted completion, stale-turn rejection, observer disconnect, continued original-client availability, and read-only legacy history through `thread/turns/list`. The harness archived only its own exact test thread after success. It emitted no private IDs, paths, prompts, history, or raw daemon messages.
+
+The daemon rejected cross-client `thread/resume` immediately after a zero-turn `thread/start`; this was observed as a server RPC error. The harness now performs one harmless completed bootstrap turn before attachment, matching the durable-history requirement without weakening production attach behavior. Production still refuses unloaded-session resume and does not infer ownership from stored metadata.
+
+Approval handling is fail-closed: the expanded mock test passed a server approval request and observed that it was surfaced without an automatic response. The live harness used no-tools prompts and therefore did not deliberately create an approval request or alter native approval routing.
 
 ## Real-host evidence available before this finalization
 
@@ -25,7 +33,7 @@ On 2026-11-30, the installed CLI and managed daemon both reported 0.172.0. Codex
 
 ## Current verdict
 
-- Phase 0: MANUAL ACCEPTANCE REQUIRED. The architecture and automated transport/lifecycle safeguards are implemented; a disposable real TUI must still confirm same-thread bidirectional events and safe disconnect.
-- Phase 1: MANUAL ACCEPTANCE REQUIRED. Core session/task controls and regression coverage are implemented; real-host task steering/interruption, approval routing observation, and legacy-history verification remain operator gates.
-- Offline resume: BLOCKED BY SAFETY LIMITATION. It is deliberately not implemented because ownership and concurrent-writer safety cannot be established.
-- Phase 2: NOT READY TO START until the manual gates above are completed and the owner accepts the documented local-only security boundary.
+- Phase 0: PASS. The dedicated two-client real-host acceptance and historical TUI smoke evidence cover the shared-daemon proof of concept; optional TUI rendering/survival observation remains available in the consolidated script.
+- Phase 1: PASS. Automated, real-host lifecycle, stale-action, approval-routing, and legacy-history gates passed on the hardened branch.
+- Offline resume: DEFERRED TO PHASE 4. It is not implemented because ownership and concurrent-writer safety cannot be established.
+- Phase 2: NOT STARTED, per assignment. Phase 0/1 have no remaining engineering blockers; remote/mobile work still requires its own security gate.

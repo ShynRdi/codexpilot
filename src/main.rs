@@ -31,6 +31,8 @@ enum Command {
         #[arg(long)]
         cwd: Option<PathBuf>,
     },
+    /// Explicitly archive one exact thread, intended for disposable cleanup.
+    Archive { thread: String },
 }
 fn output(v: &Value) {
     println!("{}", v);
@@ -60,6 +62,10 @@ async fn main() -> Result<()> {
         Command::Status { thread } => output(&client.read(&thread).await?),
         Command::History { thread } => output(&Value::Array(client.history(&thread).await?)),
         Command::New { cwd } => output(&client.start_thread(cwd.as_deref()).await?),
+        Command::Archive { thread } => {
+            client.archive_thread(&thread).await?;
+            println!("archived");
+        }
         Command::Attach { thread } => {
             let mut events = client.events();
             output(&client.attach_loaded(&thread).await?);

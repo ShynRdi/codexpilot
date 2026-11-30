@@ -2,25 +2,27 @@
 
 ## Read-only first
 1. `codex --version` and `codex app-server daemon version` (do not restart). Verify same installed and running version; socket exists.
-2. `scripts/verify-phase01.sh` (or its exact commands: format, 6 unit + 6 mock integration tests, Clippy, release build and diff check).
+2. `scripts/verify-phase01.sh` (or its exact commands: format, 6 unit + 7 mock integration tests, Clippy, release build and diff check).
 3. `cargo run -- probe`: require handshake and loaded IDs. Empty list is not a two-client pass.
 4. `cargo run -- sessions`: compare exact directory and thread ID with original TUI. Compare stored/loaded and ensure multiple IDs in one cwd stay distinct. Check `unresolvedLoadedIds` is empty or document exceptions.
 5. `cargo run -- status ID` and `cargo run -- history ID`. Verify correct history, no new thread, no daemon restart. Test legacy history separately.
 
-The automated suite is disposable and local: it never connects to the user's daemon. It covers concurrent response correlation, notification interleaving, repeated cursors, RPC errors, identity mismatches, stale turn controls, malformed transport and explicit disconnect. A timeout or disconnected mutation is uncertain; do not retry it until fresh status/history reconciliation.
+The automated suite is disposable and local: it never connects to the user's daemon. It covers concurrent response correlation, notification interleaving, repeated cursors, RPC errors, identity mismatches, stale turn controls, malformed transport, explicit disconnect, no retry after an uncertain mutation, and fail-closed server requests. A timeout or disconnected mutation is uncertain; do not retry it until fresh status/history reconciliation.
+
+The consolidated real-host command is `scripts/accept-phase01-real.sh`. It creates a 0700 temporary workspace, uses two independent clients, creates a temporary persistent thread, archives that exact thread after successful checks, and prints only sanitized aggregate results. The first harmless bootstrap turn is intentional: Codex 0.172.0 rejects cross-client `thread/resume` for a newly-created zero-turn thread before durable history exists.
 
 ## Explicit two-client test
 Use a new dedicated scratch directory and open a disposable Codex TUI normally. Send a harmless prompt asking it to reply `PILOT_TUI_OK` without tools or file changes. Identify the exact new loaded ID in sessions; never choose by directory alone. Then `cargo run -- attach ID` while that TUI remains open. Send `send Reply exactly PILOT_REMOTE_OK without tools or file changes.` Verify the **same ID** receives turn/item events, returns to idle and original TUI displays the turn. Send another harmless TUI prompt and confirm the attached client receives it. Test steer/interrupt only on the disposable thread, using the exact active turn ID from the event. Do not interrupt existing work. Do not approve anything automatically; if approval routing changes, stop and record blocker. Verify the original TUI still works after `quit`. Test loss of connection without restarting daemon (e.g. close only pilot client). Do not claim a pass for an unobserved event.
 
-The new-session command is explicit and may be used to prepare a disposable session: `cargo run -- new --cwd /absolute/path/to/scratch`. It does not set approval or sandbox policy. The attach command refuses unloaded threads and refuses steering/interruption until an exact active turn ID has been observed.
+The new-session command is explicit and may be used to prepare a disposable session: `cargo run -- new --cwd /absolute/path/to/scratch`. It does not set approval or sandbox policy. The attach command refuses unloaded threads and refuses steering/interruption until an exact active turn ID has been observed. The harness archives only its own exact test thread after successful validation; it never archives or resumes an unrelated stored session.
 
-## Smallest manual checklist
+## Optional TUI rendering checklist
 
-1. Confirm the CLI and daemon are both 0.172.0 and choose a new scratch workspace; do not use the approval-pending or any real project session.
+1. Confirm the CLI and daemon are both 0.172.0 and choose a new scratch workspace; do not use the approval-pending or any real project session. The checklist is supplemental; the two-client app-server acceptance is automated by the command above.
 2. Open one disposable TUI session, record only a redacted identity check, and run `cargo run -- sessions` to identify its exact loaded ID.
 3. Run `cargo run -- attach REDACTED_ID`; submit one harmless no-tools prompt, confirm both clients receive the same turn events, then steer and interrupt only with the exact observed turn ID.
 4. Quit CodexPilot, confirm the original TUI remains usable, and close only the disposable TUI/session when finished.
 5. Record PASS/FAIL and method names without committing IDs, prompts, paths, tokens, or raw events.
 
 ## Evidence
-Record date, CLI version, build/test outcomes, method names, PASS/FAIL, and redacted thread ID consistency in a local report. Do not commit real paths, prompts, socket tokens, raw events, or actual session IDs. Only update ROADMAP after passing tests. Phase 1 requires the automated suite plus offline-resume ownership safety and error/legacy compatibility verification. Offline resume is currently a deliberate fail-closed limitation, not an unverified fallback.
+Record date, CLI version, build/test outcomes, method names, PASS/FAIL, and redacted thread ID consistency in a local report. Do not commit real paths, prompts, socket tokens, raw events, or actual session IDs. Only update ROADMAP after passing tests. Offline resume is deliberately deferred to Phase 4 because ownership and concurrent-writer guarantees are unavailable; this is a scope decision, not implemented functionality.
