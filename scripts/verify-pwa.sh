@@ -56,4 +56,8 @@ if [ "${CODEXPILOT_PWA_TASK_TEST:-0}" = 1 ]; then
   test "$(jq 'length' <<<"$history")" -gt 0
   curl "${curl_args[@]}" -X POST "$base_url/api/sessions/$thread/archive" >/dev/null
   printf 'DISPOSABLE_TASK_AND_HISTORY=PASS\nDISPOSABLE_THREAD_CLEANUP=PASS\n'
+  curl "${curl_args[@]}" -X POST "$base_url/api/auth/revoke" >/dev/null
+  revoked_state=$(curl "${curl_args[@]}" "$base_url/api/auth/state")
+  test "$(jq -r .paired <<<"$revoked_state")" = false
+  printf 'DEVICE_REVOCATION=PASS\n'
 fi

@@ -148,10 +148,15 @@ function App() {
 
   if (paired === null) return <Splash />;
   if (!paired) return <PairScreen error={pairError} onPair={pair} />;
+  const revoke = async () => {
+    if (!window.confirm("Revoke this device pairing? You will need the new local pairing code to connect again.")) return;
+    try { await api("/auth/revoke", { method: "POST" }); setPaired(false); setToast("Device revoked. Pair again from the service code."); }
+    catch (caught) { setToast(caught instanceof Error ? caught.message : "Could not revoke device"); }
+  };
   return <div className="app-shell">
     <Sidebar rows={sessionData.rows} groups={sessionData.groups} selectedId={selectedId} onSelect={(id) => { setSelectedId(id); setMobileSidebar(false); }} onNew={() => setNewSessionOpen(true)} open={mobileSidebar} onClose={() => setMobileSidebar(false)} />
     <main className="main-panel">
-      <Header selected={selected?.thread} loading={sessionData.loading} onRefresh={sessionData.refresh} onMenu={() => setMobileSidebar(true)} theme={theme} onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onToast={setToast} />
+      <Header selected={selected?.thread} loading={sessionData.loading} onRefresh={sessionData.refresh} onMenu={() => setMobileSidebar(true)} theme={theme} onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} onRevoke={revoke} />
       {sessionData.error && <div className="error-banner"><CircleAlert size={16} /> {sessionData.error} <button onClick={sessionData.refresh}>Retry</button></div>}
       {selected ? <Chat session={selected} onToast={setToast} onRefresh={sessionData.refresh} /> : <EmptySessions onNew={() => setNewSessionOpen(true)} />}
     </main>
@@ -182,8 +187,8 @@ function Sidebar({ rows, groups, selectedId, onSelect, onNew, open, onClose }: {
   </aside>;
 }
 
-function Header({ selected, loading, onRefresh, onMenu, theme, onTheme, onToast }: { selected?: Json; loading: boolean; onRefresh: () => void; onMenu: () => void; theme: "dark" | "light"; onTheme: () => void; onToast: (message: string) => void }) {
-  return <header className="topbar"><button className="icon-button menu-button" onClick={onMenu} aria-label="Open navigation"><Menu size={20} /></button><div className="mobile-title"><span>{selected ? selected.name || selected.title || "Current session" : "CodexPilot"}</span><small>{selected?.cwd || "Choose a workspace"}</small></div><div className="top-actions"><span className="connection"><span className="live-dot" /> Connected</span><button className="icon-button" onClick={onRefresh} disabled={loading} aria-label="Refresh sessions"><RefreshCw size={17} className={loading ? "spin" : ""} /></button><button className="icon-button" onClick={onTheme} aria-label="Toggle theme">{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button><button className="avatar-button" onClick={() => onToast("Device pairing is managed by the service terminal.")} aria-label="Device settings"><Settings2 size={16} /></button></div></header>;
+function Header({ selected, loading, onRefresh, onMenu, theme, onTheme, onRevoke }: { selected?: Json; loading: boolean; onRefresh: () => void; onMenu: () => void; theme: "dark" | "light"; onTheme: () => void; onRevoke: () => void }) {
+  return <header className="topbar"><button className="icon-button menu-button" onClick={onMenu} aria-label="Open navigation"><Menu size={20} /></button><div className="mobile-title"><span>{selected ? selected.name || selected.title || "Current session" : "CodexPilot"}</span><small>{selected?.cwd || "Choose a workspace"}</small></div><div className="top-actions"><span className="connection"><span className="live-dot" /> Connected</span><button className="icon-button" onClick={onRefresh} disabled={loading} aria-label="Refresh sessions"><RefreshCw size={17} className={loading ? "spin" : ""} /></button><button className="icon-button" onClick={onTheme} aria-label="Toggle theme">{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button><button className="avatar-button" onClick={onRevoke} aria-label="Revoke this device" title="Revoke this device"><Settings2 size={16} /></button></div></header>;
 }
 
 function StatusDot({ status }: { status: StatusKind }) { return <span className={`status-dot ${status}`} title={statusLabel(status)} />; }
