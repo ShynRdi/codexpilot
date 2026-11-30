@@ -1,0 +1,21 @@
+[Unit]
+Description=CodexPilot private HTTPS reverse proxy
+Requires=codexpilot.service
+After=codexpilot.service
+
+[Service]
+Type=simple
+ExecStartPre=%h/.local/bin/caddy validate --config %h/.config/codexpilot/Caddyfile --adapter caddyfile
+ExecStart=%h/.local/bin/caddy run --config %h/.config/codexpilot/Caddyfile --adapter caddyfile
+ExecReload=%h/.local/bin/caddy reload --config %h/.config/codexpilot/Caddyfile --adapter caddyfile
+EnvironmentFile=%h/.config/codexpilot/caddy.env
+Environment=HOME=%h
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/codexpilot-caddy
+
+[Install]
+WantedBy=default.target

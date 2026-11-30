@@ -39,4 +39,10 @@ CODEXPILOT_PAIRING_CODE=PAIRING_CODE_FROM_LOCAL_SERVICE \
 CODEXEXPILOT_PWA_TASK_TEST=1 scripts/verify-pwa.sh
 ```
 
-Then open the same trusted HTTPS URL in iPhone Safari, enter pairing if needed, confirm real discovery/history, use only a disposable workspace for a task, verify streaming/steering/interruption, and use Share → Add to Home Screen. Plain HTTP on a private IP or an untrusted self-signed certificate is not a PASS. The host candidates observed during implementation were `192.168.100.171` on `enp2s0` and `192.168.250.107` on `ppp0`; these are candidates rather than an assertion about the iPhone VPN route. No firewall or VPN setting was changed.
+Then open the same trusted HTTPS URL in iPhone Safari, enter pairing if needed, confirm real discovery/history, use only a disposable workspace for a task, verify streaming/steering/interruption, and use Share → Add to Home Screen. Plain HTTP on a private IP or an untrusted self-signed certificate is not a PASS. The operator must verify the selected private interface and VPN route; no firewall or VPN setting was changed.
+
+## Direct HTTPS evidence
+
+The selected direct listener is configured outside Git through Caddy's user service: Caddy listens only on the operator-selected private interface and proxies to loopback Rust. On the target host, Caddy's locally managed CA issued a leaf certificate whose critical SAN is the confirmed private IP. `curl --cacert <public-root.crt> https://<private-ip>:8443/healthz` returned the service health document; the protected sessions endpoint returned 401 without pairing; and the HTTPS WebSocket upgrade path also returned 401 without pairing. Caddy and CodexPilot are both enabled user services.
+
+The physical iPhone gate remains manual: transfer only the public root certificate, verify the recorded SHA-256 fingerprint, install the profile, enable full trust for the root in iOS settings, connect the existing VPN, pair the device, and add the HTTPS URL to the Home Screen. This is not claimed as completed without the operator's device.

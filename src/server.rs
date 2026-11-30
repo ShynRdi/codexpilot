@@ -38,6 +38,7 @@ pub struct ServerOptions {
     pub config: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub secure_cookies: bool,
 }
 
 #[derive(Clone)]
@@ -138,7 +139,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
 
     let config_path = options.config.unwrap_or(default_config_path()?);
     let auth_config = load_or_create_config(&config_path)?;
-    let secure_cookie = options.tls_cert.is_some();
+    let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
     if auth_config.auth_token.is_none() {
         eprintln!(
             "codexpilot_pairing_code={} (one-time local device pairing; do not share)",
@@ -705,5 +706,16 @@ mod tests {
         let value = random_hex(5).expect("OS randomness");
         assert_eq!(value.len(), 10);
         assert!(value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn reverse_proxy_cookie_can_be_marked_secure() {
+        let mut headers = HeaderMap::new();
+        set_auth_cookie(&mut headers, "token", true);
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("set-cookie header");
+        assert!(cookie.contains("Secure"));
     }
 }

@@ -27,6 +27,12 @@ Replace the example address only after verifying which workstation interface is 
 
 The user service template is `deploy/codexpilot.service`. After a release build and frontend build, `scripts/install-user-service.sh` links and enables it with systemd user scope. The optional `~/.config/codexpilot/codexpilot.env` file can set `CODEXPILOT_BIND`, `CODEXPILOT_CONFIG`, `CODEXPILOT_WEB_DIR`, `CODEXPILOT_TLS_CERT`, and `CODEXPILOT_TLS_KEY` without changing the repository.
 
+### Private HTTPS
+
+For direct iPhone access, keep CodexPilot on loopback and run Caddy as the user-level reverse proxy. The tracked templates are `deploy/Caddyfile.example`, `deploy/codexpilot-caddy.service`, and `deploy/codexpilot-caddy.env.example`. Set the private listener address in the untracked `~/.config/codexpilot/caddy.env`, set `CODEXPILOT_SECURE_COOKIES=true` in the CodexPilot environment file, and enable `codexpilot-caddy.service`. Caddy's `tls internal` certificate is private-CA TLS: export only its public root certificate and verify its fingerprint before trusting it on an iPhone. Caddy binds only the configured interface and proxies WebSockets to `127.0.0.1:8787`.
+
+The private root certificate and Caddy storage stay outside Git. Never copy or expose the CA private key, server key, pairing code, or device token. Alternative relay, cloud, tunnel, and Tailscale transports remain deferred.
+
 ## Features and safety
 
 The UI discovers loaded and stored sessions, groups exact working directories, keeps same-directory sessions distinct, reads history, streams native events, submits tasks, steers and interrupts only the exact observed active turn, and shows tool activity and markdown/code output where the protocol exposes it. Stored unloaded sessions are read-only. Native approvals remain with Codex's TUI; Pilot never auto-approves or retries an uncertain mutation.

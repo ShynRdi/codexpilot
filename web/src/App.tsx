@@ -55,6 +55,14 @@ function workspaceName(cwd: string) {
   return cwd.split("/").filter(Boolean).at(-1) || cwd;
 }
 
+function latestActivity(thread: Json) {
+  const raw = thread.updatedAt || thread.lastUpdatedAt || thread.createdAt;
+  if (!raw) return "Recent";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return "Recent";
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
+}
+
 function statusFor(thread: Json, live?: StatusKind): StatusKind {
   if (live) return live;
   const type = thread?.status?.type || thread?.status || "unknown";
@@ -182,7 +190,7 @@ function PairScreen({ error, onPair }: { error: string; onPair: (code: string) =
 function Sidebar({ rows, groups, selectedId, onSelect, onNew, open, onClose }: { rows: Array<{ cwd: string; loadedOnDaemon: boolean; thread: Json }>; groups: Record<string, SessionRow[]>; selectedId: string; onSelect: (id: string) => void; onNew: () => void; open: boolean; onClose: () => void }) {
   return <aside className={`sidebar ${open ? "is-open" : ""}`}><div className="sidebar-head"><div className="wordmark"><div className="brand-mark"><Sparkles size={17} /></div><span>CodexPilot</span></div><button className="icon-button close-mobile" onClick={onClose} aria-label="Close navigation"><X size={18} /></button></div>
     <div className="sidebar-caption"><span>YOUR WORKSPACES</span><span>{rows.length}</span></div>
-    <div className="session-list">{Object.entries(groups).map(([cwd, entries]) => <div className="workspace" key={cwd}><div className="workspace-name"><Folder size={14} /><span title={cwd}>{workspaceName(cwd)}</span><small>{entries.length}</small></div>{entries.map((entry) => <button key={entry.thread.id} className={`session-card ${selectedId === entry.thread.id ? "selected" : ""}`} onClick={() => onSelect(entry.thread.id)}><div className="session-card-title"><span>{entry.thread.name || entry.thread.title || `Session ${shortId(entry.thread.id)}`}</span><StatusDot status={statusFor(entry.thread)} /></div><div className="session-card-meta"><span>{entry.loadedOnDaemon ? "Live" : "History"}</span><span>{shortId(entry.thread.id)}</span></div></button>)}</div>)}{!rows.length && <div className="sidebar-empty"><Database size={22} /><span>No sessions yet</span><small>Start one from a directory to see it here.</small></div>}</div>
+    <div className="session-list">{Object.entries(groups).map(([cwd, entries]) => <div className="workspace" key={cwd}><div className="workspace-name"><Folder size={14} /><span title={cwd}>{workspaceName(cwd)}</span><small>{entries.length}</small></div>{entries.map((entry) => <button key={entry.thread.id} className={`session-card ${selectedId === entry.thread.id ? "selected" : ""}`} onClick={() => onSelect(entry.thread.id)}><div className="session-card-title"><span>{entry.thread.name || entry.thread.title || `Session ${shortId(entry.thread.id)}`}</span><StatusDot status={statusFor(entry.thread)} /></div><div className="session-card-meta"><span>{entry.loadedOnDaemon ? "Live" : "History"}</span><span>{latestActivity(entry.thread)}</span></div></button>)}</div>)}{!rows.length && <div className="sidebar-empty"><Database size={22} /><span>No sessions yet</span><small>Start one from a directory to see it here.</small></div>}</div>
     <button className="new-session-button" onClick={onNew}><Plus size={17} /> New session</button><div className="sidebar-foot"><span><ShieldCheck size={14} /> Protected local access</span><span>Codex 0.172</span></div>
   </aside>;
 }
@@ -192,6 +200,15 @@ function Header({ selected, loading, onRefresh, onMenu, theme, onTheme, onRevoke
 }
 
 function StatusDot({ status }: { status: StatusKind }) { return <span className={`status-dot ${status}`} title={statusLabel(status)} />; }
+
+function SessionFacts({ thread }: { thread: Json }) {
+  const model = thread.model || thread.modelName || thread.modelProvider;
+  const reasoning = thread.reasoningEffort || thread.reasoning?.effort;
+  const usage = thread.tokenUsage || thread.usage;
+  const tokens = usage && (usage.totalTokens ?? usage.total ?? (usage.inputTokens || usage.outputTokens));
+  const facts = [model && `Model ${model}`, reasoning && `Reasoning ${reasoning}`, tokens && `${tokens.toLocaleString?.() || tokens} tokens`].filter(Boolean);
+  return facts.length ? <div className="session-facts">{facts.map((fact) => <span key={String(fact)}>{fact}</span>)}</div> : null;
+}
 
 function EmptySessions({ onNew }: { onNew: () => void }) { return <section className="empty-state"><div className="empty-orbit"><Compass size={33} /></div><p className="eyebrow">A QUIET PLACE TO START</p><h1>No session selected</h1><p className="muted">Choose a conversation from the left, or start a fresh session in a disposable workspace.</p><button className="primary-button" onClick={onNew}><Plus size={17} /> New session</button></section>; }
 
@@ -250,7 +267,7 @@ function Chat({ session, onToast, onRefresh }: { session: { cwd: string; loadedO
   };
   const stop = async () => { if (!activeTurn) return; setSending(true); try { await api(`/sessions/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(activeTurn)}/interrupt`, { method: "POST" }); onToast("Interrupt requested for this turn."); } catch (caught) { setError(caught instanceof Error ? caught.message : "Interrupt was refused"); } finally { setSending(false); } };
 
-  return <section className="chat-view"><div className="chat-heading"><div><div className="crumb"><House size={13} /> {workspaceName(session.cwd)} <span>/</span> {session.loadedOnDaemon ? "Live session" : "Stored history"}</div><h1>{thread.name || thread.title || "A Codex conversation"}</h1><p title={session.cwd}>{session.cwd}</p></div><div className="heading-status"><StatusDot status={state} /><span>{statusLabel(state)}</span>{!session.loadedOnDaemon && <span className="history-chip"><History size={13} /> Read-only history</span>}</div></div>
+  return <section className="chat-view"><div className="chat-heading"><div><div className="crumb"><House size={13} /> {workspaceName(session.cwd)} <span>/</span> {session.loadedOnDaemon ? "Live session" : "Stored history"}</div><h1>{thread.name || thread.title || "A Codex conversation"}</h1><p title={session.cwd}>{session.cwd}</p><SessionFacts thread={thread} /></div><div className="heading-status"><StatusDot status={state} /><span>{statusLabel(state)}</span>{!session.loadedOnDaemon && <span className="history-chip"><History size={13} /> Read-only history</span>}</div></div>
     {error && <div className="error-banner"><CircleAlert size={16} /> {error}<button onClick={load}>Retry</button></div>}
     <div className="message-scroll">{loading ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading conversation…</div> : messages.length ? messages.map((message) => <MessageBubble key={message.id} message={message} onToast={onToast} />) : <div className="conversation-empty"><div className="empty-orbit small"><Sparkles size={21} /></div><h2>A fresh page</h2><p className="muted">Send a task when you’re ready. Native approvals stay with your Codex TUI.</p></div>}{stream && <MessageBubble message={{ id: "live", role: "assistant", text: stream }} live onToast={onToast} />}{activities.length > 0 && <div className="activity-stack">{activities.map((item, index) => <Activity key={`${item.method}-${index}`} event={item} />)}</div>}<div ref={endRef} /></div>
     {!session.loadedOnDaemon ? <div className="locked-composer"><Archive size={17} /><span>This stored session is available as read-only history. Unloaded-session resume is intentionally disabled.</span></div> : <form className="composer-wrap" onSubmit={submit}><div className="composer"><textarea value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={state === "running" ? "Steer the active turn…" : "Ask Codex anything…"} rows={1} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submit(event); } }} /><div className="composer-foot"><span><Zap size={14} /> Exact-turn actions only</span><div>{state === "running" || state === "approval" ? <button type="button" className="stop-button" onClick={stop} disabled={!activeTurn || sending}><SquareIcon /> Interrupt</button> : <span className="composer-hint">Enter to send · Shift + Enter for a new line</span>}<button className="send-button" type="submit" disabled={!composer.trim() || sending || state === "approval"}>{sending ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></div></div></form>}

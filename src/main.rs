@@ -52,6 +52,9 @@ enum Command {
         /// Optional PEM private key for direct HTTPS.
         #[arg(long, env = "CODEXPILOT_TLS_KEY")]
         tls_key: Option<PathBuf>,
+        /// Mark auth cookies Secure when TLS terminates at a trusted reverse proxy.
+        #[arg(long, env = "CODEXPILOT_SECURE_COOKIES", default_value_t = false)]
+        secure_cookies: bool,
     },
 }
 fn output(v: &Value) {
@@ -92,6 +95,7 @@ async fn main() -> Result<()> {
             config,
             tls_cert,
             tls_key,
+            secure_cookies,
         } => {
             server::run(
                 client,
@@ -101,6 +105,7 @@ async fn main() -> Result<()> {
                     config,
                     tls_cert,
                     tls_key,
+                    secure_cookies,
                 },
             )
             .await?;
