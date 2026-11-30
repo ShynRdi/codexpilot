@@ -4,8 +4,8 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Technical Proof of Concept | Host daemon and TUI connection evidenced; protocol and two-client acceptance pending |
-| 1 | Core Engine | Initial Rust implementation; compilation, integration and host acceptance pending |
+| 0 | Technical Proof of Concept | Real-host handshake and loaded-thread discovery PASS; two-client control pending |
+| 1 | Core Engine | Build, baseline tests and workspace discovery PASS; remaining host acceptance pending |
 | 2 | Mobile PWA | Planned |
 | 3 | Remote Access & Security | Planned |
 | 4 | Advanced Features | Planned |
@@ -13,18 +13,22 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 
 ## Phase 0 — Technical Proof of Concept
 - [x] Confirm an existing running managed daemon and a TUI socket connection on target Linux host (operator diagnostics).
-- [ ] Compile and run client against existing Unix socket; initialize without starting another daemon.
-- [ ] List loaded thread IDs and match an actual TUI thread.
+- [x] Compile and run client against existing Unix socket; initialize successfully.
+- [ ] List loaded thread IDs and match an actual TUI thread (loaded ID discovered; direct TUI identity confirmation pending).
 - [ ] Attach second client to same ID, receive live events and send a harmless prompt to a dedicated test thread; confirm original TUI sees it.
 - [ ] Disconnect client without stopping original TUI/daemon; capture sanitized acceptance evidence.
 
 ## Phase 1 — Core Engine
 - [ ] Pass unit and mock integration tests, including pagination, errors, disconnect and event isolation.
-- [ ] Discover stored and daemon-loaded sessions; preserve identity, group by exact cwd, expose unknown metadata.
+- [x] Discover stored and daemon-loaded sessions; preserve identity, group by exact cwd, expose unknown metadata.
 - [ ] Verify live status, paginated history and attach to loaded thread.
 - [ ] Verify task start, steer with expected turn ID, interrupt with exact turn ID, and live events in test thread.
 - [ ] Ensure no automatic approval, reconnect/retry of writes, daemon restart or implicit offline resume. Implement explicit offline resume only after safe ownership checks.
 - [ ] Verify against target CLI version and document unsupported methods, recovery, approval routing, and limitations.
+
+### Target-host evidence — 2026-11-30
+
+Operator log, Debian 13, Codex CLI/app-server 0.172.0, initial source commit `81f6827`: build PASS; 4 unit + 1 mock integration test PASS; Clippy PASS; real daemon handshake PASS; 16 discovered threads across 4 workspaces, 1 daemon-loaded, no unresolved loaded IDs. Active status including waiting-on-approval observed. No real task mutation or two-client event delivery tested yet. Remaining error/disconnect coverage and explicit offline-resume safety are not certified. Do not attach to or disturb the existing approval-pending session during acceptance.
 
 ## Phase 2 — Mobile PWA
 - Axum API boundary and authenticated event stream, React/TypeScript/Vite PWA, responsive directory/session dashboard, chat and task controls, history and diffs. No remote exposure until security gate.
