@@ -6,8 +6,8 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 |---|---|---|
 | 0 | Technical Proof of Concept | PASS — disposable real-host two-client acceptance complete |
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
-| 2 | Mobile PWA | IMPLEMENTED — automated build and local authenticated service; mobile acceptance pending trusted HTTPS/operator reachability |
-| 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, explicit bind, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; trusted HTTPS and iPhone reachability remain operator gates |
+| 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
+| 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
 | 4 | Advanced Features | Planned |
 | 5 | Open Source Release | Planned |
 
@@ -42,7 +42,8 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 ## Phase 3 — Remote Access & Security
 - [x] Loopback-by-default binding, explicit private-interface configuration, pairing authentication, authenticated API/WebSocket, same-origin mutation checks, rate limiting, revocation, security headers and minimal audit events.
 - [x] Native approval routing remains fail-closed; raw daemon and shell endpoints are not exposed.
-- [ ] Operator-selected VPN interface, trusted certificate/reverse proxy and physical iPhone acceptance.
+- [x] Operator-selected private interface, trusted local-CA reverse proxy, IP-SAN verification and persistent HTTPS service.
+- [ ] Physical iPhone root trust, VPN reachability, pairing and Add to Home Screen acceptance.
 - Alternative cloud/relay/Tailscale connection methods remain deferred; no hosted service or paid dependency is required.
 
 ## Phase 4 — Advanced Features
