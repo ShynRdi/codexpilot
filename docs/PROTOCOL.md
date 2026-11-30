@@ -30,3 +30,16 @@ Important lifecycle notifications include `thread/status/changed`, `turn/started
 RPC error envelopes become client errors. Malformed JSON-RPC messages, non-object messages, invalid response IDs, duplicate result/error envelopes, unsupported binary frames, and transport failures terminate the connection and fail pending requests. A timeout means the mutation outcome is unknown; callers must reconcile state before deciding what to do.
 
 The client does not implement methods for approvals, remote control, queue management, archive/delete, experimental APIs, or offline resume. Those operations remain unsupported rather than being approximated through private state or local database writes.
+
+## Authenticated PWA boundary
+
+The Rust service serves `web/dist` and exposes only these operations under `/api` (except health and pairing):
+
+- `GET /healthz` — process health only; no session data.
+- `GET /api/auth/state`, `POST /api/auth/pair`, `POST /api/auth/revoke` — one-device pairing and revocation.
+- `GET /api/sessions`, `GET /api/sessions/:thread`, `GET /api/sessions/:thread/history` — discovery, status and read-only history.
+- `POST /api/sessions`, `POST /api/sessions/:thread/attach`, `POST /api/sessions/:thread/archive` — explicit lifecycle actions.
+- `POST /api/sessions/:thread/turns`, `POST /api/sessions/:thread/turns/:turn/steer`, `POST /api/sessions/:thread/turns/:turn/interrupt` — exact-thread/task controls.
+- `GET /api/events/:thread` — authenticated WebSocket filtered to the exact thread ID.
+
+Browser mutations require an allowed same-origin `Origin` when one is present. API and WebSocket authentication use a mode-0600 pairing token via an HttpOnly SameSite cookie or explicit bearer header. No private API response is cached by the service worker. The HTTP boundary adds no mutation retries; a timeout or disconnect remains uncertain and requires fresh reconciliation. Approval requests are surfaced but never answered by the web client.

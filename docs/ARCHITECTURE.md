@@ -1,5 +1,13 @@
 # CodexPilot architecture
 
+## Web application boundary
+
+The PWA is one process layered over the existing `Client`. The single daemon actor remains the only owner of the Unix-socket WebSocket and request-correlation state. Axum handlers submit read-only snapshots and explicit mutations into that client, while a bounded broadcast fanout filters native events by exact thread ID for each browser WebSocket. The frontend has no daemon socket access and no shell endpoint.
+
+The compiled Vite output is served by the same Rust process. Static service-worker caching is limited to shell assets; `/api` and WebSocket traffic are never cached. The default bind is loopback. A private bind or direct TLS certificate is configured explicitly through CLI flags/environment, and an external trusted reverse proxy can terminate HTTPS in front of the loopback service.
+
+Pairing is intentionally small and file-backed: a mode-0600 configuration stores one random device token and a one-time pairing code. Authenticated requests use an HttpOnly SameSite cookie or explicit bearer token; browser mutations check same-origin `Origin`, pairing attempts are rate-limited, and revocation rotates the token/code. This is single-user direct access, not a multi-host authorization system.
+
 ## Scope
 
 CodexPilot is a local Rust client for an already-running Codex app-server daemon. It is not a daemon manager, terminal emulator, subprocess supervisor, HTTP server, or replacement agent runtime.

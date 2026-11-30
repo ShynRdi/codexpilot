@@ -6,8 +6,8 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 |---|---|---|
 | 0 | Technical Proof of Concept | PASS — disposable real-host two-client acceptance complete |
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
-| 2 | Mobile PWA | Planned |
-| 3 | Remote Access & Security | Planned |
+| 2 | Mobile PWA | IMPLEMENTED — automated build and local authenticated service; mobile acceptance pending trusted HTTPS/operator reachability |
+| 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, explicit bind, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; trusted HTTPS and iPhone reachability remain operator gates |
 | 4 | Advanced Features | Planned |
 | 5 | Open Source Release | Planned |
 
@@ -33,10 +33,17 @@ Operator log, Debian 13, Codex CLI/app-server 0.172.0, initial source commit `81
 Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests PASS; concurrent request correlation, notification interleaving, cursor-loop protection, RPC errors, identity checks, explicit new-thread behavior, stale-turn refusal, malformed transport, clean disconnect, no retry after an uncertain mutation response, and fail-closed server requests are covered. The disposable real-host harness passed on the hardened PR: explicit creation, loaded discovery, bootstrap, exact cross-client attachment, completed output, bidirectional events, exact steer, exact interrupt with interrupted completion, stale-turn rejection, observer disconnect with original-client availability, and read-only legacy history. `thread/start` zero-turn cross-client resume is rejected by the 0.172.0 daemon, so the harness bootstraps one harmless completed turn before attachment; this is documented rather than hidden. Unloaded-session resume remains intentionally refused and is deferred to Phase 4. See docs/PHASE_01_REPORT.md.
 
 ## Phase 2 — Mobile PWA
-- Axum API boundary and authenticated event stream, React/TypeScript/Vite PWA, responsive directory/session dashboard, chat and task controls, history and diffs. No remote exposure until security gate.
+- [x] Axum API boundary and authenticated, exact-thread WebSocket event stream.
+- [x] React/TypeScript/Vite/Tailwind PWA with manifest, standalone metadata, service worker and application icons.
+- [x] Responsive directory/session dashboard, history, markdown/code messages, tool activity, task send, exact-turn steer and interrupt, stored-history read-only state.
+- [x] Single Rust service serves the compiled frontend and proxies only documented daemon operations.
+- [ ] Real iPhone Safari acceptance over the selected VPN interface and trusted HTTPS certificate.
 
 ## Phase 3 — Remote Access & Security
-- Private transport, HTTPS, pairing/authentication, scoped access, approval handling, audit and revocation, threat model and abuse tests. Never expose raw daemon or bypass native approvals.
+- [x] Loopback-by-default binding, explicit private-interface configuration, pairing authentication, authenticated API/WebSocket, same-origin mutation checks, rate limiting, revocation, security headers and minimal audit events.
+- [x] Native approval routing remains fail-closed; raw daemon and shell endpoints are not exposed.
+- [ ] Operator-selected VPN interface, trusted certificate/reverse proxy and physical iPhone acceptance.
+- Alternative cloud/relay/Tailscale connection methods remain deferred; no hosted service or paid dependency is required.
 
 ## Phase 4 — Advanced Features
 - Multi-host, notifications, Git, task queue, usage, reconnect/reconciliation, durable event handling, and unloaded-session resume only after ownership and concurrent-writer guarantees exist.

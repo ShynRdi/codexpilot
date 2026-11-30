@@ -26,3 +26,17 @@ The new-session command is explicit and may be used to prepare a disposable sess
 
 ## Evidence
 Record date, CLI version, build/test outcomes, method names, PASS/FAIL, and redacted thread ID consistency in a local report. Do not commit real paths, prompts, socket tokens, raw events, or actual session IDs. Only update ROADMAP after passing tests. Offline resume is deliberately deferred to Phase 4 because ownership and concurrent-writer guarantees are unavailable; this is a scope decision, not implemented functionality.
+
+## PWA and direct-access acceptance
+
+The production frontend is built with `corepack npm --prefix web run build` and served by the Rust release binary with `codexpilot serve`. `scripts/verify-pwa.sh` checks health, pairing, authenticated discovery, exact workspace grouping and, with `CODEXEXPILOT_PWA_TASK_TEST=1`, creates a 0700 disposable workspace/session, submits one harmless task through the HTTP API, reads completion history, and archives only that exact thread.
+
+The remaining operator gate is consolidated:
+
+```sh
+CODEXPILOT_BASE_URL=https://WORKSTATION_NAME_OR_PRIVATE_IP \
+CODEXPILOT_PAIRING_CODE=PAIRING_CODE_FROM_LOCAL_SERVICE \
+CODEXEXPILOT_PWA_TASK_TEST=1 scripts/verify-pwa.sh
+```
+
+Then open the same trusted HTTPS URL in iPhone Safari, enter pairing if needed, confirm real discovery/history, use only a disposable workspace for a task, verify streaming/steering/interruption, and use Share → Add to Home Screen. Plain HTTP on a private IP or an untrusted self-signed certificate is not a PASS. The host candidates observed during implementation were `192.168.100.171` on `enp2s0` and `192.168.250.107` on `ppp0`; these are candidates rather than an assertion about the iPhone VPN route. No firewall or VPN setting was changed.
