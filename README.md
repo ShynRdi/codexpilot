@@ -3,7 +3,7 @@
 Rust-first, self-hosted control plane for existing Codex CLI sessions. The future mobile PWA will use this core rather than spawning independent Codex agents. The initial CLI is a development/acceptance harness, not the final mobile UI.
 
 ## Status
-Phase 0/1 core hardening is implemented and the automated suite passes 11 tests (6 unit, 5 disposable Unix-socket integration). **Real-daemon discovery is verified on Debian 13; the two-client TUI mutation gate remains manual.** The client does not auto-approve, auto-retry, restart the daemon, or resume unloaded sessions. See ROADMAP.md, docs/ARCHITECTURE.md, docs/PROTOCOL.md, docs/SECURITY.md, and docs/ACCEPTANCE.md.
+Phase 0/1 core hardening is implemented and the automated suite passes 12 tests (6 unit, 6 disposable Unix-socket integration). **Real-daemon discovery is verified on Debian 13; the two-client TUI mutation gate remains manual.** The client does not auto-approve, auto-retry, restart the daemon, or resume unloaded sessions. See ROADMAP.md, docs/ARCHITECTURE.md, docs/PROTOCOL.md, docs/SECURITY.md, and docs/ACCEPTANCE.md.
 
 ## Local development (Linux/macOS Unix sockets)
 Install a current stable Rust toolchain using your normal package manager or https://rustup.rs/. Keep existing Codex and TUI running. Do not use sudo for the client.
