@@ -3,6 +3,9 @@
 	auto_https disable_redirects
 	skip_install_trust
 	storage file_system {$CODEXPILOT_CADDY_DATA}
+	servers {
+		protocols h1 h2
+	}
 }
 
 {$CODEXPILOT_HTTPS_ADDR} {
