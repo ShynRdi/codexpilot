@@ -1,0 +1,89 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use codexpilot::{relevant_event, Client};
+use serde_json::Value;
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    #[arg(long, env = "CODEXPILOT_SOCKET")]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Read-only handshake and loaded IDs.
+    Probe,
+    /// List stored and live sessions, grouped by exact cwd.
+    Sessions,
+    /// Read one session without loading it.
+    Status { thread: String },
+    /// Read paginated history, newest turn first.
+    History { thread: String },
+    /// Attach only to a thread already loaded on this daemon.
+    Attach { thread: String },
+}
+fn output(v: &Value) {
+    println!("{}", v);
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let path = match args.socket {
+        Some(path) => path,
+        None => {
+            let home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
+                .context("HOME or CODEX_HOME required")?;
+            home.join("app-server-control/app-server-control.sock")
+        }
+    };
+    let client = Client::connect(&path)
+        .await
+        .context("connect existing Codex daemon; no daemon was started or restarted")?;
+    match args.command {
+        Command::Probe => println!(
+            "{}",
+            serde_json::json!({"handshake":"ok","loadedIds":client.loaded().await?})
+        ),
+        Command::Sessions => output(&client.sessions().await?),
+        Command::Status { thread } => output(&client.read(&thread).await?),
+        Command::History { thread } => output(&Value::Array(client.history(&thread).await?)),
+        Command::Attach { thread } => {
+            let mut events = client.events();
+            output(&client.attach_loaded(&thread).await?);
+            eprintln!("Attached to existing thread. Commands: status | send TEXT | steer TURN_ID TEXT | interrupt TURN_ID | quit. No approval is automatically granted. Keep the original TUI open.");
+            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Some(line) = line? else { break; };
+                        let line = line.trim();
+                        let result = if line == "quit" { break; }
+                        else if line == "status" { client.read(&thread).await }
+                        else if let Some(text) = line.strip_prefix("send ") { client.start_turn(&thread,text).await }
+                        else if let Some(rest) = line.strip_prefix("steer ") {
+                            if let Some((turn,text)) = rest.split_once(' ') { client.steer(&thread,turn,text).await }
+                            else { eprintln!("usage: steer TURN_ID TEXT"); continue; }
+                        } else if let Some(turn) = line.strip_prefix("interrupt ") { client.interrupt(&thread,turn).await }
+                        else { eprintln!("Unknown command"); continue; };
+                        match result { Ok(v) => output(&v), Err(e) => eprintln!("{e:#}") }
+                    }
+                    event = events.recv() => match event {
+                        Ok(v) if v["method"] == "pilot/disconnected" => bail!("daemon connection lost; inspect original TUI before retrying"),
+                        Ok(v) if relevant_event(&v,&thread) => output(&v),
+                        Ok(v) if v.get("id").is_some() => eprintln!("Server request received; not automatically answered: {}",v["method"]),
+                        Ok(_) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => { eprintln!("Missed {n} events; re-read status/history; stream is incomplete"); },
+                        Err(_) => bail!("event channel closed"),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
