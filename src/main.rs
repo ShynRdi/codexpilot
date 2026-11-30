@@ -2,8 +2,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use codexpilot::{is_server_request, relevant_event, Client};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+mod server;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -33,6 +35,24 @@ enum Command {
     },
     /// Explicitly archive one exact thread, intended for disposable cleanup.
     Archive { thread: String },
+    /// Serve the authenticated mobile web application and proxy the existing daemon.
+    Serve {
+        /// TCP address. Loopback is the safe default; choose a private interface explicitly for LAN/VPN use.
+        #[arg(long, env = "CODEXPILOT_BIND", default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        /// Compiled Vite output directory.
+        #[arg(long, env = "CODEXPILOT_WEB_DIR", default_value = "web/dist")]
+        web_dir: PathBuf,
+        /// Persistent device pairing configuration path.
+        #[arg(long, env = "CODEXPILOT_CONFIG")]
+        config: Option<PathBuf>,
+        /// Optional PEM certificate for direct HTTPS.
+        #[arg(long, env = "CODEXPILOT_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+        /// Optional PEM private key for direct HTTPS.
+        #[arg(long, env = "CODEXPILOT_TLS_KEY")]
+        tls_key: Option<PathBuf>,
+    },
 }
 fn output(v: &Value) {
     println!("{}", v);
@@ -65,6 +85,25 @@ async fn main() -> Result<()> {
         Command::Archive { thread } => {
             client.archive_thread(&thread).await?;
             println!("archived");
+        }
+        Command::Serve {
+            bind,
+            web_dir,
+            config,
+            tls_cert,
+            tls_key,
+        } => {
+            server::run(
+                client,
+                server::ServerOptions {
+                    bind,
+                    web_dir,
+                    config,
+                    tls_cert,
+                    tls_key,
+                },
+            )
+            .await?;
         }
         Command::Attach { thread } => {
             let mut events = client.events();
