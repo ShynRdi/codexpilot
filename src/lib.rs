@@ -4,94 +4,204 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot},
-    time::timeout,
+    time::{interval, timeout, MissedTickBehavior},
 };
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
 const DEADLINE: Duration = Duration::from_secs(30);
+const MAX_PAGE_COUNT: usize = 1_000;
+const MAX_PAGE_ITEMS: usize = 100_000;
+
 struct Request {
     method: String,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
 }
+
+enum Command {
+    Rpc(Request),
+    Shutdown(oneshot::Sender<Result<()>>),
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    connected: bool,
+    active_turns: HashMap<String, String>,
+}
+
 #[derive(Clone)]
 pub struct Client {
-    tx: mpsc::Sender<Request>,
+    tx: mpsc::Sender<Command>,
     events: broadcast::Sender<Value>,
+    state: Arc<Mutex<RuntimeState>>,
 }
+
 impl Client {
     pub async fn connect(path: &Path) -> Result<Self> {
         let stream = timeout(DEADLINE, UnixStream::connect(path)).await??;
         let (mut ws, _) = timeout(DEADLINE, client_async("ws://localhost/", stream)).await??;
-        let (tx, mut rx) = mpsc::channel::<Request>(32);
+        let (tx, mut rx) = mpsc::channel::<Command>(32);
         let (events, _) = broadcast::channel::<Value>(1024);
         let event_tx = events.clone();
+        let state = Arc::new(Mutex::new(RuntimeState {
+            connected: true,
+            ..RuntimeState::default()
+        }));
+        let actor_state = Arc::clone(&state);
+
         tokio::spawn(async move {
             let mut pending = HashMap::<u64, oneshot::Sender<Result<Value>>>::new();
-            let mut next = 1u64;
-            loop {
+            let mut next_id = 1u64;
+            let mut cleanup = interval(Duration::from_secs(1));
+            cleanup.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let disconnect_reason = loop {
                 tokio::select! {
-                    req = rx.recv() => {
-                        let Some(req) = req else { break };
-                        if req.reply.is_closed() { continue; }
-                        pending.retain(|_, sender| !sender.is_closed());
-                        let id = next; next += 1;
-                        let mut msg = json!({"method": req.method, "params": req.params});
-                        let notification = msg["method"] == "initialized";
-                        if !notification { msg["id"] = json!(id); }
-                        if let Err(e) = ws.send(Message::Text(msg.to_string().into())).await {
-                            let _ = req.reply.send(Err(e.into())); break;
+                    command = rx.recv() => {
+                        match command {
+                            Some(Command::Rpc(req)) => {
+                                if req.reply.is_closed() {
+                                    continue;
+                                }
+                                pending.retain(|_, sender| !sender.is_closed());
+                                let id = next_id;
+                                next_id = next_id.checked_add(1).unwrap_or(1);
+                                let is_notification = req.method == "initialized";
+                                let mut message = json!({
+                                    "method": req.method,
+                                    "params": req.params,
+                                });
+                                if !is_notification {
+                                    message["id"] = json!(id);
+                                }
+                                if let Err(error) = ws.send(Message::Text(message.to_string().into())).await {
+                                    let _ = req.reply.send(Err(anyhow!("transport write failed: {error}")));
+                                    break "transport write failed";
+                                }
+                                if is_notification {
+                                    let _ = req.reply.send(Ok(Value::Null));
+                                } else {
+                                    pending.insert(id, req.reply);
+                                }
+                            }
+                            Some(Command::Shutdown(reply)) => {
+                                let result = timeout(DEADLINE, ws.close(None))
+                                    .await
+                                    .map_err(|_| anyhow!("transport close timed out"))
+                                    .and_then(|result| result.map_err(|error| anyhow!("transport close failed: {error}")));
+                                let _ = reply.send(result);
+                                break "client disconnect";
+                            }
+                            None => {
+                                let _ = timeout(DEADLINE, ws.close(None)).await;
+                                break "client dropped";
+                            }
                         }
-                        if notification { let _ = req.reply.send(Ok(Value::Null)); }
-                        else { pending.insert(id, req.reply); }
                     }
                     item = ws.next() => {
                         match item {
                             Some(Ok(Message::Text(raw))) => {
-                                let Ok(msg) = serde_json::from_str::<Value>(raw.as_str()) else { break };
-                                if msg.get("method").is_some() {
-                                    // Server requests (including approvals) are surfaced, never auto-approved.
-                                    let _ = event_tx.send(msg);
-                                } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                                    if let Some(reply) = pending.remove(&id) {
-                                        let result = if let Some(error) = msg.get("error") {
-                                            Err(anyhow!("RPC rejected: {}", error))
-                                        } else { msg.get("result").cloned().context("response missing result") };
-                                        let _ = reply.send(result);
+                                match parse_incoming(raw.as_str()) {
+                                    Ok(message) => {
+                                        observe_message(&actor_state, &message);
+                                        if message.get("method").is_some() {
+                                            // Notifications and server requests are surfaced, never answered automatically.
+                                            let _ = event_tx.send(message);
+                                        } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                                            if let Some(reply) = pending.remove(&id) {
+                                                let result = response_result(&message);
+                                                let _ = reply.send(result);
+                                            } else {
+                                                let _ = event_tx.send(json!({
+                                                    "method": "pilot/unmatched-response",
+                                                    "params": {"id": id}
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = event_tx.send(json!({
+                                            "method": "pilot/protocol-error",
+                                            "params": {"message": error.to_string()}
+                                        }));
+                                        break "malformed server message";
                                     }
                                 }
                             }
-                            Some(Ok(Message::Ping(_))) => { if ws.flush().await.is_err() { break; } }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                            _ => {}
+                            Some(Ok(Message::Ping(payload))) => {
+                                if ws.send(Message::Pong(payload)).await.is_err() {
+                                    break "transport pong failed";
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) => {
+                                break "server closed connection";
+                            }
+                            Some(Ok(Message::Binary(_))) => {
+                                let _ = event_tx.send(json!({
+                                    "method": "pilot/protocol-error",
+                                    "params": {"message": "binary WebSocket messages are unsupported"}
+                                }));
+                                break "unsupported binary message";
+                            }
+                            Some(Ok(Message::Frame(_))) => {}
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Err(_)) | None => {
+                                break "transport read failed";
+                            }
                         }
                     }
+                    _ = cleanup.tick() => {
+                        pending.retain(|_, sender| !sender.is_closed());
+                    }
                 }
-            }
+            };
+
             for (_, reply) in pending {
-                let _ = reply.send(Err(anyhow!("connection lost; request outcome may be unknown; do not automatically retry mutations")));
+                let _ = reply.send(Err(anyhow!(
+                    "connection lost; request outcome may be unknown; do not automatically retry mutations"
+                )));
             }
-            let _ = event_tx.send(json!({"method":"pilot/disconnected"}));
+            if let Ok(mut runtime) = actor_state.lock() {
+                runtime.connected = false;
+                runtime.active_turns.clear();
+            }
+            let _ = event_tx.send(json!({
+                "method": "pilot/disconnected",
+                "params": {"reason": disconnect_reason}
+            }));
         });
-        let client = Self { tx, events };
-        client.rpc("initialize", json!({"clientInfo":{"name":"codexpilot","title":"CodexPilot","version":env!("CARGO_PKG_VERSION")}})).await?;
+
+        let client = Self { tx, events, state };
+        client
+            .rpc(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "codexpilot",
+                        "title": "CodexPilot",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await?;
         client.rpc("initialized", json!({})).await?;
         Ok(client)
     }
+
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         timeout(
             DEADLINE,
-            self.tx.send(Request {
-                method: method.into(),
+            self.tx.send(Command::Rpc(Request {
+                method: method.to_owned(),
                 params,
                 reply,
-            }),
+            })),
         )
         .await
         .context("request enqueue timed out")?
@@ -101,123 +211,367 @@ impl Client {
             .context("RPC timed out; outcome unknown, do not automatically retry")?
             .context("connection closed")?
     }
+
+    pub async fn disconnect(&self) -> Result<()> {
+        let (reply, response) = oneshot::channel();
+        timeout(DEADLINE, self.tx.send(Command::Shutdown(reply)))
+            .await
+            .context("disconnect enqueue timed out")?
+            .map_err(|_| anyhow!("connection already closed"))?;
+        timeout(DEADLINE, response)
+            .await
+            .context("disconnect timed out")?
+            .context("connection already closed")??;
+        Ok(())
+    }
+
     pub fn events(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
+
+    fn is_connected(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.connected)
+            .unwrap_or(false)
+    }
+
+    fn active_turn(&self, thread_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.active_turns.get(thread_id).cloned())
+    }
+
     async fn pages(&self, method: &str, mut params: Value) -> Result<Vec<Value>> {
+        if !params.is_object() {
+            bail!("pagination parameters must be an object");
+        }
         let mut data = Vec::new();
         let mut seen = BTreeSet::new();
-        for _ in 0..1000 {
+        for _ in 0..MAX_PAGE_COUNT {
             let page = self.rpc(method, params.clone()).await?;
-            data.extend(
-                page["data"]
-                    .as_array()
-                    .context("missing page data")?
-                    .iter()
-                    .cloned(),
-            );
+            let page_data = page
+                .get("data")
+                .and_then(Value::as_array)
+                .context("missing page data")?;
+            data.extend(page_data.iter().cloned());
+            if data.len() > MAX_PAGE_ITEMS {
+                bail!("pagination safety item limit reached; results incomplete");
+            }
             match page.get("nextCursor") {
                 None | Some(Value::Null) => return Ok(data),
                 Some(Value::String(cursor))
                     if !cursor.is_empty() && seen.insert(cursor.clone()) =>
                 {
-                    params["cursor"] = json!(cursor)
+                    params["cursor"] = json!(cursor);
                 }
                 _ => bail!("invalid or repeating page cursor"),
             }
         }
         bail!("pagination safety limit reached; results incomplete")
     }
+
     pub async fn loaded(&self) -> Result<BTreeSet<String>> {
         let values = self.pages("thread/loaded/list", json!({})).await?;
         values
             .into_iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .context("invalid loaded thread id")
+            .map(|value| {
+                let id = value.as_str().context("invalid loaded thread id")?;
+                validate_identifier(id, "thread")?;
+                Ok(id.to_owned())
             })
             .collect()
     }
+
     pub async fn read(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
         let result = self
-            .rpc("thread/read", json!({"threadId":id,"includeTurns":false}))
+            .rpc(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+            )
             .await?;
-        let thread = result["thread"].clone();
-        if thread["id"].as_str() != Some(id) {
+        let thread = result
+            .get("thread")
+            .filter(|value| value.is_object())
+            .cloned()
+            .context("response missing thread")?;
+        if thread.get("id").and_then(Value::as_str) != Some(id) {
             bail!("thread identity mismatch");
         }
         Ok(thread)
     }
+
     pub async fn sessions(&self) -> Result<Value> {
-        let loaded = self.loaded().await?;
-        let stored = self.pages("thread/list", json!({"limit":100,"modelProviders":[],"sourceKinds":["cli","vscode","exec","appServer","subAgent","subAgentReview","subAgentCompact","subAgentThreadSpawn","subAgentOther","unknown"],"useStateDbOnly":true})).await?;
+        let loaded_before = self.loaded().await?;
+        let stored = self
+            .pages(
+                "thread/list",
+                json!({
+                    "limit": 100,
+                    "modelProviders": [],
+                    "sourceKinds": ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"],
+                    "useStateDbOnly": true
+                }),
+            )
+            .await?;
+        let loaded_after = self.loaded().await?;
+        let mut loaded = loaded_before.clone();
+        loaded.extend(loaded_after.iter().cloned());
         let mut sessions = BTreeMap::new();
-        for v in stored {
-            let id = v["id"].as_str().context("missing thread id")?.to_owned();
-            sessions.insert(id, v);
+        for value in stored {
+            let id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .context("stored session missing thread id")?;
+            validate_identifier(id, "thread")?;
+            sessions.insert(id.to_owned(), value);
         }
-        let mut warnings = Vec::new();
+        let mut unresolved = Vec::new();
         for id in &loaded {
             if !sessions.contains_key(id) {
                 match self.read(id).await {
-                    Ok(v) => {
-                        sessions.insert(id.clone(), v);
+                    Ok(value) => {
+                        sessions.insert(id.clone(), value);
                     }
                     Err(_) => {
-                        warnings.push(id.clone());
-                        sessions.insert(id.clone(), json!({"id":id,"status":{"type":"unknown"}}));
+                        unresolved.push(id.clone());
+                        sessions.insert(
+                            id.clone(),
+                            json!({
+                                "id": id,
+                                "status": {"type": "unknown"}
+                            }),
+                        );
                     }
                 }
             }
         }
-        Ok(
-            json!({"workspaces":group_sessions(sessions.into_values().collect(), &loaded),"unresolvedLoadedIds":warnings,"snapshotMayRace":true}),
-        )
+        Ok(json!({
+            "workspaces": group_sessions(sessions.into_values().collect(), &loaded),
+            "unresolvedLoadedIds": unresolved,
+            "snapshotMayRace": loaded_before != loaded_after
+        }))
     }
+
     pub async fn history(&self, id: &str) -> Result<Vec<Value>> {
+        validate_identifier(id, "thread")?;
         self.pages(
             "thread/turns/list",
-            json!({"threadId":id,"limit":50,"itemsView":"full","sortDirection":"desc"}),
+            json!({"threadId": id, "limit": 50, "itemsView": "full", "sortDirection": "desc"}),
         )
         .await
     }
+
+    pub async fn start_thread(&self, cwd: Option<&Path>) -> Result<Value> {
+        let params = cwd
+            .map(|path| json!({"cwd": path.to_string_lossy()}))
+            .unwrap_or_else(|| json!({}));
+        self.start_thread_with_params(params).await
+    }
+
+    async fn start_thread_with_params(&self, params: Value) -> Result<Value> {
+        let result = self.rpc("thread/start", params).await?;
+        let thread = result
+            .get("thread")
+            .filter(|value| value.is_object())
+            .cloned()
+            .context("thread/start response missing thread")?;
+        let id = thread
+            .get("id")
+            .and_then(Value::as_str)
+            .context("thread/start response missing thread id")?;
+        validate_identifier(id, "thread")?;
+        Ok(thread)
+    }
+
     pub async fn attach_loaded(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
         if !self.loaded().await?.contains(id) {
             bail!("not loaded on this daemon; refusing automatic resume");
         }
         let result = self
-            .rpc("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+            .rpc(
+                "thread/resume",
+                json!({"threadId": id, "excludeTurns": true}),
+            )
             .await?;
-        if result["thread"]["id"].as_str() != Some(id) {
+        let thread = result
+            .get("thread")
+            .filter(|value| value.is_object())
+            .cloned()
+            .context("thread/resume response missing thread")?;
+        if thread.get("id").and_then(Value::as_str) != Some(id) {
             bail!("attach identity mismatch");
         }
-        Ok(result["thread"].clone())
+        Ok(thread)
     }
+
+    pub async fn archive_thread(&self, id: &str) -> Result<()> {
+        validate_identifier(id, "thread")?;
+        self.rpc("thread/archive", json!({"threadId": id}))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn start_turn(&self, id: &str, text: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
         validate_prompt(text)?;
         if !self.loaded().await?.contains(id) || self.read(id).await?["status"]["type"] != "idle" {
             bail!("thread must be loaded and idle; use explicit steer for an active turn");
         }
-        self.rpc(
-            "turn/start",
-            json!({"threadId":id,"input":[{"type":"text","text":text}]}),
-        )
-        .await
+        let result = self
+            .rpc(
+                "turn/start",
+                json!({"threadId": id, "input": [{"type": "text", "text": text}]}),
+            )
+            .await?;
+        let turn_id = result["turn"]["id"]
+            .as_str()
+            .context("turn/start response missing active turn id")?;
+        validate_identifier(turn_id, "turn")?;
+        self.set_active_turn(id, turn_id);
+        Ok(result)
     }
+
     pub async fn steer(&self, id: &str, turn: &str, text: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        validate_identifier(turn, "turn")?;
         validate_prompt(text)?;
-        self.rpc(
-            "turn/steer",
-            json!({"threadId":id,"expectedTurnId":turn,"input":[{"type":"text","text":text}]}),
-        )
-        .await
+        self.require_active_turn(id, turn).await?;
+        let result = self
+            .rpc(
+                "turn/steer",
+                json!({"threadId": id, "expectedTurnId": turn, "input": [{"type": "text", "text": text}]}),
+            )
+            .await?;
+        if let Some(returned) = result.get("turnId").and_then(Value::as_str) {
+            if returned != turn {
+                bail!("steer response turn identity mismatch");
+            }
+        }
+        Ok(result)
     }
+
     pub async fn interrupt(&self, id: &str, turn: &str) -> Result<Value> {
-        self.rpc("turn/interrupt", json!({"threadId":id,"turnId":turn}))
+        validate_identifier(id, "thread")?;
+        validate_identifier(turn, "turn")?;
+        self.require_active_turn(id, turn).await?;
+        self.rpc("turn/interrupt", json!({"threadId": id, "turnId": turn}))
             .await
     }
+
+    async fn require_active_turn(&self, id: &str, turn: &str) -> Result<()> {
+        if !self.is_connected() {
+            bail!("daemon connection is not available; refusing mutation");
+        }
+        if !self.loaded().await?.contains(id) {
+            bail!("thread is not loaded; refusing mutation");
+        }
+        match self.active_turn(id) {
+            Some(active) if active == turn => Ok(()),
+            Some(active) => bail!("stale turn id; active turn is {active}"),
+            None => bail!("active turn id has not been observed; refusing mutation"),
+        }
+    }
+
+    fn set_active_turn(&self, thread_id: &str, turn_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .active_turns
+                .insert(thread_id.to_owned(), turn_id.to_owned());
+        }
+    }
 }
+
+fn parse_incoming(raw: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(raw).context("invalid JSON from daemon")?;
+    let object = value
+        .as_object()
+        .context("JSON-RPC message must be an object")?;
+    if let Some(method) = object.get("method") {
+        if method.as_str().is_none_or(str::is_empty) {
+            bail!("JSON-RPC method must be a non-empty string");
+        }
+        return Ok(value);
+    }
+    let id = object
+        .get("id")
+        .and_then(Value::as_u64)
+        .context("JSON-RPC response has no numeric id")?;
+    let has_result = object.contains_key("result");
+    let has_error = object.contains_key("error");
+    if has_result == has_error {
+        bail!("JSON-RPC response must contain exactly one of result or error");
+    }
+    if id == 0 {
+        bail!("JSON-RPC response id must be positive");
+    }
+    Ok(value)
+}
+
+fn response_result(message: &Value) -> Result<Value> {
+    if let Some(error) = message.get("error") {
+        return Err(anyhow!("RPC rejected: {error}"));
+    }
+    message
+        .get("result")
+        .cloned()
+        .context("response missing result")
+}
+
+fn observe_message(state: &Arc<Mutex<RuntimeState>>, message: &Value) {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    let params = &message["params"];
+    let Some(thread_id) = event_thread_id(message) else {
+        return;
+    };
+    let turn_id = event_turn_id(message);
+    if let Ok(mut runtime) = state.lock() {
+        match method {
+            "turn/started" => {
+                if let Some(turn_id) = turn_id {
+                    runtime.active_turns.insert(thread_id, turn_id);
+                }
+            }
+            "turn/completed" => {
+                if let Some(current) = runtime.active_turns.get(&thread_id) {
+                    if turn_id.as_deref() == Some(current.as_str()) {
+                        runtime.active_turns.remove(&thread_id);
+                    }
+                }
+            }
+            "thread/status/changed" => {
+                if matches!(
+                    params["status"]["type"].as_str(),
+                    Some("idle" | "notLoaded" | "systemError")
+                ) {
+                    runtime.active_turns.remove(&thread_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn event_thread_id(event: &Value) -> Option<String> {
+    event["params"]["threadId"]
+        .as_str()
+        .or_else(|| event["params"]["thread"]["id"].as_str())
+        .or_else(|| event["params"]["turn"]["threadId"].as_str())
+        .map(str::to_owned)
+}
+
+fn event_turn_id(event: &Value) -> Option<String> {
+    event["params"]["turn"]["id"]
+        .as_str()
+        .or_else(|| event["params"]["turnId"].as_str())
+        .map(str::to_owned)
+}
+
 pub fn group_sessions(
     sessions: Vec<Value>,
     loaded: &BTreeSet<String>,
@@ -226,33 +580,49 @@ pub fn group_sessions(
     for thread in sessions {
         let cwd = thread["cwd"]
             .as_str()
-            .filter(|v| !v.is_empty())
+            .filter(|value| !value.is_empty())
             .unwrap_or("(unknown workspace)")
             .to_owned();
         let is_loaded = thread["id"].as_str().is_some_and(|id| loaded.contains(id));
-        groups
-            .entry(cwd)
-            .or_default()
-            .push(json!({"loadedOnDaemon":is_loaded,"thread":thread}));
+        groups.entry(cwd).or_default().push(json!({
+            "loadedOnDaemon": is_loaded,
+            "thread": thread
+        }));
     }
     groups
 }
+
+fn validate_identifier(value: &str, label: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 256
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("{label} id is invalid");
+    }
+    Ok(())
+}
+
 fn validate_prompt(text: &str) -> Result<()> {
-    if text.trim().is_empty() || text.len() > 65536 {
+    if text.trim().is_empty() || text.len() > 65_536 {
         bail!("prompt must contain 1–65536 bytes");
     }
     Ok(())
 }
-pub fn relevant_event(event: &Value, id: &str) -> bool {
-    if event["method"] == "pilot/disconnected" {
-        return true;
-    }
-    let p = &event["params"];
-    p["threadId"].as_str() == Some(id) || p["thread"]["id"].as_str() == Some(id)
+
+pub fn is_server_request(event: &Value) -> bool {
+    event.get("method").is_some() && event.get("id").is_some()
 }
+
+pub fn relevant_event(event: &Value, id: &str) -> bool {
+    event["method"] == "pilot/disconnected" || event_thread_id(event).as_deref() == Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn same_directory_distinct_sessions() {
         let groups = group_sessions(
@@ -266,19 +636,41 @@ mod tests {
         assert_eq!(groups["/work/p"][0]["loadedOnDaemon"], false);
         assert_eq!(groups["/work/p"][1]["loadedOnDaemon"], true);
     }
+
     #[test]
     fn missing_workspace_not_invented() {
         assert!(group_sessions(vec![json!({"id":"a"})], &BTreeSet::new())
             .contains_key("(unknown workspace)"));
     }
+
     #[test]
     fn no_blank_task() {
         assert!(validate_prompt("  ").is_err());
     }
+
     #[test]
-    fn events_isolated() {
+    fn identifiers_reject_ambiguous_values() {
+        assert!(validate_identifier("", "thread").is_err());
+        assert!(validate_identifier("a b", "thread").is_err());
+        assert!(validate_identifier("thread-1", "thread").is_ok());
+    }
+
+    #[test]
+    fn malformed_responses_fail_closed() {
+        assert!(parse_incoming(r#"{"id":1}"#).is_err());
+        assert!(parse_incoming(r#"{"id":1,"result":{},"error":{}}"#).is_err());
+        assert!(parse_incoming(r#"{"id":0,"result":{}}"#).is_err());
+        assert!(parse_incoming(r#"{"id":1,"error":{"code":-32600}}"#).is_ok());
+    }
+
+    #[test]
+    fn events_are_isolated_by_exact_thread_identity() {
         assert!(!relevant_event(
-            &json!({"params":{"threadId":"other"}}),
+            &json!({"method":"turn/started","params":{"threadId":"other"}}),
+            "a"
+        ));
+        assert!(relevant_event(
+            &json!({"method":"turn/started","params":{"thread":{"id":"a"}}}),
             "a"
         ));
     }

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use codexpilot::{relevant_event, Client};
+use codexpilot::{is_server_request, relevant_event, Client};
 use serde_json::Value;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -25,6 +25,14 @@ enum Command {
     History { thread: String },
     /// Attach only to a thread already loaded on this daemon.
     Attach { thread: String },
+    /// Explicitly start a new thread on this daemon.
+    New {
+        /// Optional working directory for the new thread.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Explicitly archive one exact thread, intended for disposable cleanup.
+    Archive { thread: String },
 }
 fn output(v: &Value) {
     println!("{}", v);
@@ -53,6 +61,11 @@ async fn main() -> Result<()> {
         Command::Sessions => output(&client.sessions().await?),
         Command::Status { thread } => output(&client.read(&thread).await?),
         Command::History { thread } => output(&Value::Array(client.history(&thread).await?)),
+        Command::New { cwd } => output(&client.start_thread(cwd.as_deref()).await?),
+        Command::Archive { thread } => {
+            client.archive_thread(&thread).await?;
+            println!("archived");
+        }
         Command::Attach { thread } => {
             let mut events = client.events();
             output(&client.attach_loaded(&thread).await?);
@@ -63,8 +76,8 @@ async fn main() -> Result<()> {
                     line = lines.next_line() => {
                         let Some(line) = line? else { break; };
                         let line = line.trim();
-                        let result = if line == "quit" { break; }
-                        else if line == "status" { client.read(&thread).await }
+                        if line == "quit" { break; }
+                        let result = if line == "status" { client.read(&thread).await }
                         else if let Some(text) = line.strip_prefix("send ") { client.start_turn(&thread,text).await }
                         else if let Some(rest) = line.strip_prefix("steer ") {
                             if let Some((turn,text)) = rest.split_once(' ') { client.steer(&thread,turn,text).await }
@@ -76,13 +89,14 @@ async fn main() -> Result<()> {
                     event = events.recv() => match event {
                         Ok(v) if v["method"] == "pilot/disconnected" => bail!("daemon connection lost; inspect original TUI before retrying"),
                         Ok(v) if relevant_event(&v,&thread) => output(&v),
-                        Ok(v) if v.get("id").is_some() => eprintln!("Server request received; not automatically answered: {}",v["method"]),
+                        Ok(v) if is_server_request(&v) => eprintln!("Server request received; not automatically answered: {}",v["method"]),
                         Ok(_) => {},
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => { eprintln!("Missed {n} events; re-read status/history; stream is incomplete"); },
                         Err(_) => bail!("event channel closed"),
                     }
                 }
             }
+            client.disconnect().await?;
         }
     }
     Ok(())
