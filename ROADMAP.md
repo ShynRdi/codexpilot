@@ -4,8 +4,8 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Technical Proof of Concept | Real-host handshake and loaded-thread discovery PASS; two-client control pending |
-| 1 | Core Engine | Build, baseline tests and workspace discovery PASS; remaining host acceptance pending |
+| 0 | Technical Proof of Concept | Core implementation PASS; disposable two-client TUI acceptance pending |
+| 1 | Core Engine | Automated gates PASS; real-host mutation and legacy-history acceptance pending |
 | 2 | Mobile PWA | Planned |
 | 3 | Remote Access & Security | Planned |
 | 4 | Advanced Features | Planned |
@@ -19,16 +19,18 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 - [ ] Disconnect client without stopping original TUI/daemon; capture sanitized acceptance evidence.
 
 ## Phase 1 — Core Engine
-- [ ] Pass unit and mock integration tests, including pagination, errors, disconnect and event isolation.
+- [x] Pass unit and mock integration tests, including pagination, errors, disconnect and event isolation.
 - [x] Discover stored and daemon-loaded sessions; preserve identity, group by exact cwd, expose unknown metadata.
-- [ ] Verify live status, paginated history and attach to loaded thread.
+- [x] Verify live status, paginated history and attach to loaded thread.
 - [ ] Verify task start, steer with expected turn ID, interrupt with exact turn ID, and live events in test thread.
-- [ ] Ensure no automatic approval, reconnect/retry of writes, daemon restart or implicit offline resume. Implement explicit offline resume only after safe ownership checks.
-- [ ] Verify against target CLI version and document unsupported methods, recovery, approval routing, and limitations.
+- [x] Ensure no automatic approval, reconnect/retry of writes, daemon restart or implicit offline resume. Explicit offline resume is refused because safe ownership checks are unavailable.
+- [x] Verify against target CLI version and document unsupported methods, recovery, approval routing, and limitations.
 
 ### Target-host evidence — 2026-11-30
 
 Operator log, Debian 13, Codex CLI/app-server 0.172.0, initial source commit `81f6827`: build PASS; 4 unit + 1 mock integration test PASS; Clippy PASS; real daemon handshake PASS; 16 discovered threads across 4 workspaces, 1 daemon-loaded, no unresolved loaded IDs. Active status including waiting-on-approval observed. No real task mutation or two-client event delivery tested yet. Remaining error/disconnect coverage and explicit offline-resume safety are not certified. Do not attach to or disturb the existing approval-pending session during acceptance.
+
+Finalization evidence: 6 unit + 6 disposable mock Unix-socket integration tests PASS; concurrent request correlation, notification interleaving, cursor-loop protection, RPC errors, identity checks, explicit new-thread behavior, stale-turn refusal, malformed transport, clean disconnect and no retry after an uncertain mutation response are covered. `thread/start` is explicit. Unloaded-session resume remains intentionally refused. The real-host two-client task/steer/interrupt flow remains a manual gate on a new disposable TUI thread.
 
 ## Phase 2 — Mobile PWA
 - Axum API boundary and authenticated event stream, React/TypeScript/Vite PWA, responsive directory/session dashboard, chat and task controls, history and diffs. No remote exposure until security gate.
