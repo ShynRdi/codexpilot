@@ -2,7 +2,7 @@
 
 CodexPilot is a self-hosted, single-user mobile PWA for the existing Codex CLI app-server daemon. It uses the Rust core and documented Unix-socket WebSocket protocol; it never starts a second agent, scrapes a terminal, or exposes the raw daemon.
 
-Phase 0 and Phase 1 are complete. Phase 2/direct-access Phase 3 implementation is on the development branch and remains subject to the live HTTPS/iPhone gate. Unloaded-session resume is intentionally deferred to Phase 4 because the documented protocol does not provide safe ownership and concurrent-writer guarantees.
+Phase 0 and Phase 1 are complete. Phase 2/direct-access Phase 3 remain operational on the deployed branch. Phase 4B adds explicit exact-thread resume, same-connection native approval responses, validated image input, a workspace-safe file surface and read-only Git changes inspection; daemon-wide ownership is still intentionally not assumed.
 
 The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, and read-only skills/MCP metadata. See [the Phase 4 audit](docs/PHASE_04_REPORT.md).
 
@@ -37,7 +37,7 @@ The private root certificate and Caddy storage stay outside Git. Never copy or e
 
 ## Features and safety
 
-The UI discovers loaded and stored sessions, groups exact working directories, keeps same-directory sessions distinct, reads history, streams native events, submits tasks, steers and interrupts only the exact observed active turn, and shows tool activity and markdown/code output where the protocol exposes it. Stored unloaded sessions are read-only. Native approvals remain with Codex's TUI; Pilot never auto-approves or retries an uncertain mutation.
+The UI discovers loaded and stored sessions, groups exact working directories, keeps same-directory sessions distinct, reads history, streams native events, submits tasks, steers and interrupts only the exact observed active turn, and shows tool activity and markdown/code output where the protocol exposes it. Stored sessions remain read-only until an explicit exact-thread resume. Command/file approval cards can answer only requests owned by the current authenticated Pilot connection; permission requests and other-client requests remain display-only. Pilot never auto-approves or retries an uncertain mutation.
 
 Pairing protects API and WebSocket routes, state-changing browser requests enforce same-origin checks, authentication is rate-limited, responses are non-cacheable, and service-worker caching is restricted to static shell assets. The service binds loopback by default and does not alter firewall, VPN, daemon, sandbox, or approval configuration.
 
@@ -56,4 +56,4 @@ scripts/verify-pwa.sh
 
 `--socket PATH` or `CODEXPILOT_SOCKET` overrides the existing daemon socket. Use only disposable workspaces for mutating verification. See [ROADMAP](ROADMAP.md), [acceptance](docs/ACCEPTANCE.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), and [Phase 0/1 report](docs/PHASE_01_REPORT.md). Cloud relay, Tailscale, hosted deployment, multi-host operation, and other alternative connection methods are deferred.
 
-Native safety limits are deliberate: stored-session resume, remote approval responses, global Codex configuration changes, arbitrary shell execution, file uploads, and background push notifications are not exposed. All uncertain mutations require reconciliation rather than automatic retry, and native approvals remain with the Codex TUI.
+Native safety limits are deliberate: unloaded-session ownership has not been certified against daemon-wide concurrent ownership, so resume never implicitly starts a turn and reconciles exact identity. Image inputs use native `localImage` files with bounded temporary storage; selected UTF-8 text formats use an explicitly labeled text-input fallback. The read-only changes panel runs a fixed, bounded Git command with isolated configuration. Global Codex configuration changes, arbitrary shell execution and background push notifications are not exposed.

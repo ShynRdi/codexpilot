@@ -11,21 +11,26 @@ use axum::{
     Json, Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
+use base64::Engine;
 use getrandom::fill as random_fill;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
     fs,
     net::SocketAddr,
-    path::{Path as FsPath, PathBuf},
+    path::{Component, Path as FsPath, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
+use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
-use codexpilot::{commands, relevant_event, Client, CODEX_PROTOCOL_VERSION};
+use codexpilot::{commands, relevant_event, ApprovalDecision, Client, CODEX_PROTOCOL_VERSION};
 
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
@@ -46,6 +51,12 @@ struct AppState {
     client: Client,
     events: broadcast::Sender<Value>,
     auth: Arc<AuthState>,
+    attachments: Arc<AttachmentStore>,
+}
+
+struct AttachmentStore {
+    root: PathBuf,
+    files: Mutex<HashMap<(String, String), Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -124,6 +135,16 @@ struct NewSessionRequest {
 #[derive(Debug, Deserialize)]
 struct TextRequest {
     text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentInput {
+    name: String,
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    data: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +170,188 @@ struct GoalRequest {
 struct ReviewRequest {
     target: String,
     value: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalDecisionRequest {
+    #[serde(rename = "requestId")]
+    request_id: Value,
+    #[serde(rename = "turnId")]
+    turn_id: String,
+    decision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileQuery {
+    path: Option<String>,
+}
+
+impl AttachmentStore {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("codexpilot-attachments-{}", random_hex(12)?));
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        Ok(Self {
+            root,
+            files: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn prepare(
+        &self,
+        thread_id: &str,
+        attachments: &[AttachmentInput],
+    ) -> Result<(Vec<Value>, Vec<PathBuf>)> {
+        if attachments.len() > 3 {
+            bail!("at most three image attachments are supported");
+        }
+        let mut inputs = Vec::with_capacity(attachments.len());
+        let mut paths = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let prepared = (|| -> Result<(Value, Option<PathBuf>)> {
+                if attachment.name.trim().is_empty() || attachment.name.len() > 255 {
+                    bail!("attachment name is invalid");
+                }
+                let is_image = matches!(
+                    attachment.media_type.as_str(),
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+                );
+                let is_text = matches!(
+                    attachment.media_type.as_str(),
+                    "text/plain" | "text/markdown" | "text/csv" | "application/json"
+                );
+                if !is_image && !is_text {
+                    bail!("only JPEG, PNG, GIF, WebP and selected text files are supported");
+                }
+                let encoded = attachment
+                    .data
+                    .split_once(',')
+                    .map_or(attachment.data.as_str(), |(_, data)| data);
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+                if bytes.is_empty()
+                    || bytes.len()
+                        > if is_image {
+                            6 * 1024 * 1024
+                        } else {
+                            512 * 1024
+                        }
+                {
+                    bail!("attachment exceeds its size limit");
+                }
+                if is_image && !valid_image_bytes(&attachment.media_type, &bytes) {
+                    bail!("image content does not match its declared type");
+                }
+                if is_text {
+                    let text = String::from_utf8(bytes).context("text attachment is not UTF-8")?;
+                    if text.contains('\0') {
+                        bail!("text attachment contains unsupported binary data");
+                    }
+                    return Ok((
+                        json!({"type": "text", "text": format!("File {} (untrusted text):\n{}", attachment.name, text)}),
+                        None,
+                    ));
+                }
+                let path = self
+                    .root
+                    .join(format!("{}-{}.img", random_hex(12)?, paths.len()));
+                fs::write(&path, &bytes)?;
+                #[cfg(unix)]
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                Ok((
+                    json!({"type": "localImage", "path": path.to_string_lossy(), "detail": "auto"}),
+                    Some(path),
+                ))
+            })();
+            match prepared {
+                Ok((input, path)) => {
+                    inputs.push(input);
+                    if let Some(path) = path {
+                        paths.push(path);
+                    }
+                }
+                Err(error) => {
+                    Self::remove_paths(paths);
+                    return Err(error);
+                }
+            }
+        }
+        let _ = thread_id;
+        Ok((inputs, paths))
+    }
+
+    fn register(&self, thread_id: &str, turn_id: &str, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut files) = self.files.lock() {
+            files.insert((thread_id.to_owned(), turn_id.to_owned()), paths);
+        }
+    }
+
+    fn cleanup_event(&self, event: &Value) {
+        let method = event["method"].as_str().unwrap_or_default();
+        if method == "pilot/disconnected" {
+            self.cleanup_all();
+            return;
+        }
+        if method != "turn/completed" && method != "turn/failed" && method != "turn/interrupted" {
+            return;
+        }
+        let thread = event["params"]["threadId"]
+            .as_str()
+            .or_else(|| event["params"]["turn"]["threadId"].as_str());
+        let turn = event["params"]["turnId"]
+            .as_str()
+            .or_else(|| event["params"]["turn"]["id"].as_str());
+        let (Some(thread), Some(turn)) = (thread, turn) else {
+            return;
+        };
+        let paths = self
+            .files
+            .lock()
+            .ok()
+            .and_then(|mut files| files.remove(&(thread.to_owned(), turn.to_owned())))
+            .unwrap_or_default();
+        Self::remove_paths(paths);
+    }
+
+    fn cleanup_all(&self) {
+        let paths = self
+            .files
+            .lock()
+            .map(|mut files| {
+                files
+                    .drain()
+                    .flat_map(|(_, paths)| paths)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self::remove_paths(paths);
+    }
+
+    fn remove_paths(paths: Vec<PathBuf>) {
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for AttachmentStore {
+    fn drop(&mut self) {
+        self.cleanup_all();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn valid_image_bytes(media_type: &str, bytes: &[u8]) -> bool {
+    match media_type {
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
 }
 
 pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
@@ -177,13 +380,16 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         attempts: Mutex::new(HashMap::new()),
         secure_cookie,
     });
+    let attachments = Arc::new(AttachmentStore::new()?);
     let (events, _) = broadcast::channel(2048);
     let mut daemon_events = client.events();
     let event_tx = events.clone();
+    let event_attachments = Arc::clone(&attachments);
     tokio::spawn(async move {
         loop {
             match daemon_events.recv().await {
                 Ok(event) => {
+                    event_attachments.cleanup_event(&event);
                     let _ = event_tx.send(event);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -201,6 +407,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         client,
         events,
         auth,
+        attachments,
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -239,6 +446,7 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/sessions/{thread}", get(read_session))
         .route("/sessions/{thread}/history", get(history))
         .route("/sessions/{thread}/attach", post(attach))
+        .route("/sessions/{thread}/resume", post(resume))
         .route("/sessions/{thread}/archive", post(archive))
         .route("/sessions/{thread}/compact", post(compact))
         .route("/sessions/{thread}/name", post(set_name))
@@ -249,6 +457,14 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
             get(goal_get).post(goal_set).delete(goal_clear),
         )
         .route("/sessions/{thread}/review", post(review))
+        .route("/sessions/{thread}/approvals", get(approvals))
+        .route(
+            "/sessions/{thread}/approvals/respond",
+            post(respond_approval),
+        )
+        .route("/sessions/{thread}/files", get(files))
+        .route("/sessions/{thread}/file", get(file))
+        .route("/sessions/{thread}/changes", get(changes))
         .route(
             "/sessions/{thread}/turns/{turn}/settings",
             post(turn_settings),
@@ -282,8 +498,8 @@ async fn capabilities() -> Json<Value> {
     Json(json!({
         "codexProtocolVersion": CODEX_PROTOCOL_VERSION,
         "commands": commands::registry(),
-        "offlineResume": {"supported": false, "reason": "Safe ownership and concurrent-writer guarantees are not established."},
-        "remoteApproval": {"supported": false, "reason": "Approval requests remain fail-closed in the native Codex client."}
+        "offlineResume": {"supported": true, "scope": "explicit exact-thread resume on this authenticated daemon connection", "limitations": ["No implicit resume", "No daemon-wide ownership lock", "Uncertain outcomes require reconciliation"]},
+        "remoteApproval": {"supported": true, "scope": "command and file approvals originating on this CodexPilot daemon connection", "limitations": ["Permission requests are display-only", "Requests owned by another client are not answerable", "Disconnect fails closed"]}
     }))
 }
 
@@ -510,9 +726,19 @@ async fn attach(
         .attach_loaded(&thread)
         .await
         .map(Json)
-        .map_err(|_| {
-            ApiError::bad_request("session is not loaded; unloaded-session resume is disabled")
-        })
+        .map_err(|_| ApiError::bad_request("session is not loaded or exact attachment was refused"))
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .resume_thread(&thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("resume was refused or requires reconciliation"))
 }
 
 async fn archive(
@@ -700,17 +926,267 @@ async fn review(
         .map_err(|_| ApiError::bad_request("review was refused"))
 }
 
+async fn approvals(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request("invalid session id"));
+    }
+    Ok(Json(
+        json!({"approvals": state.client.pending_approvals(&thread)}),
+    ))
+}
+
+async fn respond_approval(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    Json(body): Json<ApprovalDecisionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let decision = match body.decision.as_str() {
+        "accept" => ApprovalDecision::Accept,
+        "decline" => ApprovalDecision::Decline,
+        "cancel" => ApprovalDecision::Cancel,
+        _ => {
+            return Err(ApiError::bad_request(
+                "unsupported native approval decision",
+            ))
+        }
+    };
+    state
+        .client
+        .respond_approval(body.request_id, &thread, &body.turn_id, decision)
+        .await
+        .map(|_| Json(json!({"responded": true, "decision": body.decision})))
+        .map_err(|_| {
+            ApiError::bad_request("approval is stale, unavailable, or owned by another client")
+        })
+}
+
+async fn files(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<FileQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let requested = query.path.as_deref().unwrap_or(".");
+    let path = workspace_path(&state, &thread, requested).await?;
+    state
+        .client
+        .fs_read_directory(&path)
+        .await
+        .map(|value| Json(json!({"path": requested, "entries": value["entries"]})))
+        .map_err(|_| ApiError::bad_request("directory is unavailable"))
+}
+
+async fn file(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<FileQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let requested = query.path.as_deref().unwrap_or(".");
+    let path = workspace_path(&state, &thread, requested).await?;
+    let metadata = fs::metadata(&path).map_err(|_| ApiError::bad_request("file is unavailable"))?;
+    if !metadata.is_file() {
+        return Err(ApiError::bad_request("path is not a regular file"));
+    }
+    if metadata.len() > 512 * 1024 {
+        return Err(ApiError::bad_request(
+            "file exceeds the 512 KiB preview limit",
+        ));
+    }
+    state
+        .client
+        .fs_read_file(&path)
+        .await
+        .map(|value| Json(json!({"path": requested, "sizeBytes": metadata.len(), "dataBase64": value["dataBase64"]})))
+        .map_err(|_| ApiError::bad_request("file preview is unavailable"))
+}
+
+async fn changes(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let root = workspace_path(&state, &thread, ".").await?;
+    let status = git_output(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude)**/.env*",
+            ":(exclude)**/.ssh/**",
+            ":(exclude)**/*credential*",
+            ":(exclude)**/*secret*",
+            ":(exclude)**/*.pem",
+            ":(exclude)**/*.key",
+        ],
+    )
+    .await?;
+    let diff = git_output(
+        &root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            "--no-color",
+            "--",
+            ".",
+            ":(exclude)**/.env*",
+            ":(exclude)**/.ssh/**",
+            ":(exclude)**/*credential*",
+            ":(exclude)**/*secret*",
+            ":(exclude)**/*.pem",
+            ":(exclude)**/*.key",
+        ],
+    )
+    .await?;
+    Ok(Json(json!({"root": root, "status": status, "diff": diff})))
+}
+
+async fn git_output(root: &FsPath, operation: &[&str]) -> Result<String, ApiError> {
+    let mut command = Command::new("git");
+    command
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.pager=cat"])
+        .args(["-c", "diff.external="])
+        .args(["-c", "core.attributesfile=/dev/null"])
+        .args(operation)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = timeout(Duration::from_secs(5), command.output())
+        .await
+        .map_err(|_| ApiError::bad_request("workspace changes timed out"))?
+        .map_err(|_| ApiError::bad_request("workspace changes are unavailable"))?;
+    if !output.status.success() {
+        return Err(ApiError::bad_request(
+            "workspace is not a readable Git repository",
+        ));
+    }
+    if output.stdout.len() > 1_000_000 {
+        return Err(ApiError::bad_request(
+            "workspace changes exceed the preview limit",
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| ApiError::bad_request("workspace changes are not valid text"))
+}
+
+async fn workspace_path(
+    state: &AppState,
+    thread: &str,
+    requested: &str,
+) -> Result<PathBuf, ApiError> {
+    if requested.is_empty() || FsPath::new(requested).is_absolute() {
+        return Err(ApiError::bad_request(
+            "file paths must be workspace-relative",
+        ));
+    }
+    let session = state
+        .client
+        .read(thread)
+        .await
+        .map_err(|_| ApiError::bad_request("session is unavailable"))?;
+    let cwd = session["cwd"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("session has no workspace"))?;
+    let root =
+        fs::canonicalize(cwd).map_err(|_| ApiError::bad_request("workspace is unavailable"))?;
+    let requested_path = FsPath::new(requested);
+    if requested != "."
+        && requested_path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(ApiError::bad_request("unsafe workspace path"));
+    }
+    if requested_path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(is_sensitive_name)
+    }) {
+        return Err(ApiError::bad_request("sensitive workspace path is blocked"));
+    }
+    let candidate = root.join(requested_path);
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|_| ApiError::bad_request("path is unavailable"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(ApiError::bad_request("symlink traversal is blocked"));
+    }
+    let canonical =
+        fs::canonicalize(&candidate).map_err(|_| ApiError::bad_request("path is unavailable"))?;
+    if !canonical.starts_with(&root)
+        || is_sensitive_name(
+            canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+        )
+    {
+        return Err(ApiError::bad_request(
+            "path is outside the workspace boundary",
+        ));
+    }
+    Ok(canonical)
+}
+
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower == ".ssh"
+        || lower == ".codex"
+        || lower == ".git-credentials"
+        || lower == "auth.json"
+        || lower.contains("credential")
+        || lower.contains("secret")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower == "id_rsa"
+        || lower == "id_ed25519"
+}
+
 async fn start_turn(
     State(state): State<AppState>,
     Path(thread): Path<String>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    state
+    let (inputs, paths) = state
+        .attachments
+        .prepare(&thread, &body.attachments)
+        .map_err(|_| ApiError::bad_request("attachment validation failed"))?;
+    let result = state
         .client
-        .start_turn(&thread, &body.text)
-        .await
-        .map(Json)
-        .map_err(|_| ApiError::bad_request("task could not be started"))
+        .start_turn_with_inputs(&thread, &body.text, inputs)
+        .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => {
+            AttachmentStore::remove_paths(paths);
+            return Err(ApiError::bad_request("task could not be started"));
+        }
+    };
+    if let Some(turn) = result["turn"]["id"].as_str() {
+        state.attachments.register(&thread, turn, paths);
+    } else {
+        AttachmentStore::remove_paths(paths);
+        return Err(ApiError::bad_request("task response had no valid turn id"));
+    }
+    Ok(Json(result))
 }
 
 async fn steer(
@@ -718,6 +1194,11 @@ async fn steer(
     Path((thread, turn)): Path<(String, String)>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if !body.attachments.is_empty() {
+        return Err(ApiError::bad_request(
+            "attachments are supported only when starting a new turn",
+        ));
+    }
     state
         .client
         .steer(&thread, &turn, &body.text)
@@ -1005,5 +1486,24 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .expect("set-cookie header");
         assert!(cookie.contains("Secure"));
+    }
+
+    #[test]
+    fn image_validation_is_content_based() {
+        assert!(valid_image_bytes(
+            "image/png",
+            &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']
+        ));
+        assert!(!valid_image_bytes("image/png", b"not an image"));
+        assert!(valid_image_bytes("image/jpeg", &[0xff, 0xd8, 0xff, 0xe0]));
+        assert!(!valid_image_bytes("image/jpeg", &[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn sensitive_workspace_names_are_blocked() {
+        assert!(is_sensitive_name(".env"));
+        assert!(is_sensitive_name("id_ed25519"));
+        assert!(is_sensitive_name("client-secret.pem"));
+        assert!(!is_sensitive_name("README.md"));
     }
 }

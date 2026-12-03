@@ -19,15 +19,17 @@ The installed native registry contains these commands. “Native” means CodexP
 | `/plan` | Native | `thread/settings/update` with version-matched collaboration mode |
 | `/goal` | Native | `thread/goal/get/set/clear` |
 | `/review` | Native | `review/start` with allow-listed targets |
-| `/diff` | Requires verified integration | Safe workspace-bound read-only changes panel is not exposed yet |
+| `/diff` | Client-side verified integration | `GET /sessions/:thread/changes`, fixed bounded Git status/diff, exact native workspace |
 | `/skills` | Native read-only | `skills/list` |
 | `/mcp` | Native read-only | `mcpServerStatus/list` |
 | `/permissions` | Client/read-only | policy is displayed; policy changes remain native TUI-only |
 | `/help` | Client | command palette and capability metadata |
 | `/archive` | Existing native | `thread/archive`, explicit confirmation |
-| `/resume` | Unsupported | disabled: safe ownership and concurrent-writer guarantees are not established |
-| `/approve`, `/permissions` mutation | Unsafe | server requests are never answered by Pilot; native approval routing remains fail-closed |
-| `/init`, `/mention` | Deferred | workspace-writing/file-reference integration needs additional verified boundary work |
+| `/resume` | Native, explicit | `thread/resume`; exact returned ID, local in-flight lock, no implicit turn; unloaded ownership remains unproven |
+| `/approve` | Client-side native routing | Same-connection command/file approval cards; exact request/thread/turn, one response; permissions/other-client requests display-only |
+| `/permissions` mutation | Unsafe | Native policy remains owned by Codex; Pilot exposes metadata only |
+| `/init` | Deferred | Workspace-writing integration is not exposed |
+| `/mention` | Client-side verified integration | Workspace-safe `fs/readDirectory`/`fs/readFile`; references remain explicit client input |
 | `/config`, `/daemon`, `/logout`, `/rc` | Unsafe/deferred | no global configuration, daemon control or remote-control surface |
 | `/presets`, `/daybreak`, `/ide`, `/keymap`, `/vim`, `/setup-default-sandbox`, `/experimental`, `/memories`, `/hooks`, `/import`, `/delete`, `/worktree`, `/app`, `/config`, `/recap`, `/voice`, `/agents`, `/side`, `/btw`, `/copy`, `/export`, `/raw`, `/tui`, `/clear`, `/warnings`, `/cd`, `/pwd`, `/debug-config`, `/title`, `/statusline`, `/theme`, `/pets`, `/plugins`, `/feedback`, `/rollout`, `/ps`, `/stop`, `/test-approval`, `/subagents`, `/debug-m-drop`, `/debug-m-update` | Deferred or unsafe | no verified safe web mapping in this sprint; no command is blindly sent to the model |
 
@@ -45,6 +47,10 @@ The exact full native enum, aliases and availability rules remain in the generat
 
 ## Safety and limitations
 
-The web client does not answer native approval requests, does not resume unloaded sessions, does not alter global config, and does not retry uncertain mutations. A daemon disconnect fails pending calls and requires reconciliation. Real mutating verification must use a disposable Codex session; no real project session was used by this change.
+The web client answers only same-connection command/file approvals with a native-offered choice. It does not answer permission requests or requests owned by another client, does not claim unloaded-session ownership, does not alter global config, and does not retry uncertain mutations. A daemon disconnect fails pending calls and clears approval state; the UI reconnects only read/reconciliation paths. Real mutating verification uses a disposable Codex session; no real project session was used.
 
-P1/P2 items such as full native approval response routing, file explorer/attachments, background push notifications, and safe offline resume remain blocked or deferred pending protocol ownership guarantees and additional acceptance evidence. This is not a claim that all Phase 4 capabilities are complete.
+## Phase 4B evidence
+
+Installed CLI and app-server: `0.173.0`. The disposable real-daemon harness created and discovered a fresh thread, exercised native model discovery, name and goal operations, completed a harmless turn, compacted it, verified exact `thread/resume` attachment after `thread/unsubscribe` left the daemon’s global loaded list unchanged, submitted a native `localImage` input, and observed a real approval request answered with the daemon-offered `cancel` choice. The harness printed only aggregate results: `phase4b_resume=LOADED_ATTACHMENT_PASS`, `phase4b_approval=CANCEL_PASS`, `phase4b_native=PASS`.
+
+The harness did not certify unloaded-session ownership because the installed daemon kept the disposable thread globally loaded after unsubscribe. That scenario remains blocked until the native daemon exposes a daemon-wide ownership/concurrency guarantee. Background push notifications remain deferred because an iOS PWA may be suspended. Physical iPhone behavior remains an operator gate.
