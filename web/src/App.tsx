@@ -146,6 +146,7 @@ function App() {
   useEffect(() => { api<{ paired: boolean }>("/auth/state").then((data) => setPaired(data.paired)).catch(() => setPaired(false)); }, []);
   useEffect(() => { if (!authorized) return; api<CapabilityResponse>("/capabilities").then((data) => { if (data.commands?.length) setCommands(data.commands); }).catch(() => undefined); }, [authorized]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("codexpilot-theme", theme); }, [theme]);
+  useEffect(() => { const handler = (event: Event) => { const id = (event as CustomEvent<string>).detail; if (id) { setSelectedId(id); setTab("conversation"); } }; window.addEventListener("codexpilot:open-session", handler); return () => window.removeEventListener("codexpilot:open-session", handler); }, []);
   useEffect(() => { if (!selected && sessionData.rows[0]) setSelectedId(String(sessionData.rows[0].thread.id)); }, [selected, sessionData.rows]);
   useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(""), 3000); return () => window.clearTimeout(timer); }, [toast]);
   useEffect(() => { if (tab === "conversation") window.scrollTo({ top: 0, behavior: "auto" }); }, [tab, selectedId]);
@@ -178,8 +179,17 @@ function MobileTabs({ active, onNavigate }: { active: Tab; onNavigate: (tab: Tab
 function AppHeader({ tab, selected, loading, error, onRefresh, onTheme, theme }: { tab: Tab; selected?: Json; loading: boolean; error: string; onRefresh: () => void; onTheme: () => void; theme: "dark" | "light" }) {
   const titles: Record<Tab, [string, string]> = { home: ["Home", "Your sessions at a glance"], workspaces: ["Workspaces", "Every project, right where you left it"], activity: ["Activity", "A calm view of what needs your attention"], settings: ["Settings", "Make Pilot feel like yours"], conversation: [titleFor(selected || {}), "Conversation"] };
   const [title, subtitle] = titles[tab];
-  return <header className="topbar"><div className="topbar-title"><span>{title}</span><small>{tab === "conversation" && selected?.cwd ? workspaceName(String(selected.cwd)) : subtitle}</small></div><div className="top-actions"><span className={`connection-pill ${error ? "attention" : ""}`}><span className="connection-dot" />{error ? "Needs attention" : "Connected"}</span><button className="icon-button" onClick={onRefresh} disabled={loading} aria-label="Refresh sessions"><RefreshCw size={17} className={loading ? "spin" : ""} /></button><button className="icon-button" onClick={onTheme} aria-label="Toggle theme">{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button></div></header>;
+  return <><QuickFind /><header className="topbar"><div className="topbar-title"><span>{title}</span><small>{tab === "conversation" && selected?.cwd ? workspaceName(String(selected.cwd)) : subtitle}</small></div><div className="top-actions"><span className={`connection-pill ${error ? "attention" : ""}`}><span className="connection-dot" />{error ? "Needs attention" : "Connected"}</span><button className="icon-button" onClick={onRefresh} disabled={loading} aria-label="Refresh sessions"><RefreshCw size={17} className={loading ? "spin" : ""} /></button><button className="icon-button" onClick={onTheme} aria-label="Toggle theme">{theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}</button></div></header></>;
 }
+function QuickFind() {
+  const [open, setOpen] = useState(false); const [query, setQuery] = useState(""); const [rows, setRows] = useState<SessionView[]>([]); const [commands, setCommands] = useState<NativeCommand[]>(fallbackCommands);
+  useEffect(() => { const keydown = (event: KeyboardEvent) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setOpen(true); } if (event.key === "Escape") setOpen(false); }; window.addEventListener("keydown", keydown); return () => window.removeEventListener("keydown", keydown); }, []);
+  useEffect(() => { if (!open) return; Promise.all([api<{ workspaces: Record<string, SessionRow[]> }>("/sessions"), api<CapabilityResponse>("/capabilities")]).then(([sessions, capability]) => { setRows(Object.entries(sessions.workspaces || {}).flatMap(([cwd, entries]) => entries.map((entry) => ({ cwd, ...entry })))); if (capability.commands?.length) setCommands(capability.commands); }).catch(() => undefined); }, [open]);
+  const normalized = query.trim().toLowerCase(); const results = useMemo(() => { if (!normalized) return rows.slice(0, 8).map((row) => ({ kind: "session", id: String(row.thread.id), label: titleFor(row.thread), detail: workspaceName(row.cwd) })); return rows.filter((row) => `${titleFor(row.thread)} ${row.cwd}`.toLowerCase().includes(normalized)).slice(0, 8).map((row) => ({ kind: "session", id: String(row.thread.id), label: titleFor(row.thread), detail: workspaceName(row.cwd) })).concat(commands.filter((command) => `${command.name} ${command.description}`.toLowerCase().includes(normalized)).slice(0, 6).map((command) => ({ kind: "command", id: command.name, label: `/${command.name}`, detail: command.description }))); }, [commands, normalized, rows]);
+  const openSession = (id: string) => { window.dispatchEvent(new CustomEvent("codexpilot:open-session", { detail: id })); setOpen(false); setQuery(""); };
+  return <><button className="quick-find-trigger" onClick={() => setOpen(true)} aria-label="Quick find"><Search size={16} /><span>Find anything</span><kbd>⌘ K</kbd></button>{open && <div className="modal-backdrop quick-find-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setOpen(false); }}><div className="quick-find" role="dialog" aria-modal="true" aria-label="Quick find"><div className="quick-find-input"><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search sessions or commands…" /><kbd>esc</kbd></div><div className="quick-find-results">{results.length ? results.map((result) => <button key={`${result.kind}-${result.id}`} onClick={() => result.kind === "session" ? openSession(result.id) : setQuery(`/${result.id}`)}><span className="quick-find-kind">{result.kind === "session" ? <MessageCircle size={15} /> : <CommandIcon size={15} />}</span><span><strong>{result.label}</strong><small>{result.detail}</small></span><ChevronRight size={15} /></button>) : <p className="muted">No sessions or commands match that search.</p>}</div><div className="quick-find-foot"><span>Sessions, workspaces and verified commands</span><button onClick={() => setOpen(false)}>Close</button></div></div></div>}</>;
+}
+
 function StatusDot({ status }: { status: StatusKind }) { return <span className={`status-dot ${status}`} title={statusLabel(status)} />; }
 function StatusChip({ status }: { status: StatusKind }) { return <span className={`status-chip ${status}`}><StatusDot status={status} />{statusLabel(status)}</span>; }
 function ErrorBanner({ message, onRetry }: { message: string; onRetry: () => void }) { return <div className="error-banner"><CircleAlert size={16} /><span>{message}</span><button onClick={onRetry}>Retry</button></div>; }
@@ -201,6 +211,43 @@ function WorkspacesScreen({ groups, rows, onOpen, onNew }: { groups: Record<stri
 }
 
 function ActivityScreen({ rows, onOpen }: { rows: SessionView[]; onOpen: (id: string) => void }) {
+  return <section className="screen activity-screen"><NotificationInbox onOpen={onOpen} /><ApprovalInbox onOpen={onOpen} /><ActivityOverview rows={rows} onOpen={onOpen} /></section>;
+}
+
+type LocalNotice = { id: string; threadId: string; title: string; detail: string; createdAt: number; read: boolean };
+
+function NotificationInbox({ onOpen }: { onOpen: (id: string) => void }) {
+  const [notices, setNotices] = useState<LocalNotice[]>(() => {
+    try { return JSON.parse(localStorage.getItem("codexpilot-inbox-v1") || "[]") as LocalNotice[]; } catch { return []; }
+  });
+  const seen = useRef<Record<string, string>>({});
+  const load = useCallback(async () => {
+    try {
+      const data = await api<{ workspaces: Record<string, SessionRow[]> }>("/sessions");
+      const current = Object.values(data.workspaces || {}).flatMap((entries) => entries);
+      const nextSeen: Record<string, string> = {};
+      const additions: LocalNotice[] = [];
+      current.forEach((entry) => {
+        const id = String(entry.thread.id); const status = statusFor(entry.thread); nextSeen[id] = status;
+        if (seen.current[id] && seen.current[id] !== status) additions.push({ id: `${id}-${Date.now()}`, threadId: id, title: `${titleFor(entry.thread)} is ${statusLabel(status).toLowerCase()}`, detail: `${workspaceName(String(entry.thread.cwd || ""))} · ${statusDescription(status)}`, createdAt: Date.now(), read: false });
+      });
+      seen.current = nextSeen;
+      if (additions.length) setNotices((items) => { const next = [...additions, ...items].slice(0, 30); localStorage.setItem("codexpilot-inbox-v1", JSON.stringify(next)); return next; });
+    } catch { /* the session screen owns the visible connection error */ }
+  }, []);
+  useEffect(() => { void load(); const timer = window.setInterval(load, 8000); return () => window.clearInterval(timer); }, [load]);
+  const unread = notices.filter((notice) => !notice.read).length;
+  const markRead = (id: string) => setNotices((items) => { const next = items.map((notice) => notice.id === id ? { ...notice, read: true } : notice); localStorage.setItem("codexpilot-inbox-v1", JSON.stringify(next)); return next; });
+  return <section className="notification-inbox"><div className="section-heading"><h2>Recent activity</h2><span className="inbox-count">{unread ? `${unread} new` : "Up to date"}</span></div>{notices.length ? <div className="notification-list">{notices.slice(0, 5).map((notice) => <button className={`notification-item ${notice.read ? "read" : ""}`} key={notice.id} onClick={() => { markRead(notice.id); onOpen(notice.threadId); }}><span className="notification-icon"><Bell size={15} /></span><span><strong>{notice.title}</strong><small>{notice.detail}</small></span><ChevronRight size={15} /></button>)}</div> : <p className="muted inbox-empty">Session changes will appear here while Pilot is open.</p>}</section>;
+}
+
+function ApprovalInbox({ onOpen }: { onOpen: (id: string) => void }) {
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]); const load = useCallback(async () => { try { const data = await api<{ approvals: ApprovalRequest[] }>("/approvals"); setApprovals(data.approvals || []); } catch { setApprovals([]); } }, []);
+  useEffect(() => { void load(); const timer = window.setInterval(load, 5000); return () => window.clearInterval(timer); }, [load]);
+  return <section className="approval-inbox"><div className="section-heading"><h2>Approval inbox</h2><span className="inbox-count">{approvals.length ? `${approvals.length} waiting` : "Clear"}</span></div>{approvals.length ? <div className="approval-inbox-list">{approvals.map((approval) => <button className="approval-inbox-item" key={String(approval.requestId)} onClick={() => onOpen(approval.threadId)}><span className="approval-inbox-icon"><ShieldCheck size={16} /></span><span><strong>{approval.respondable ? "Action available" : "Native client required"}</strong><small>{approval.command || approval.reason || approval.nativeMethod}</small><em>{approval.respondable ? "Owned by this Pilot connection · age unavailable" : "Display-only · answer in owning Codex client"}</em></span><ChevronRight size={16} /></button>)}</div> : <p className="muted inbox-empty">No native approvals are waiting.</p>}</section>;
+}
+
+function ActivityOverview({ rows, onOpen }: { rows: SessionView[]; onOpen: (id: string) => void }) {
   const attention = rows.filter((row) => ["approval", "error", "disconnected"].includes(statusFor(row.thread))); const inMotion = rows.filter((row) => statusFor(row.thread) === "running"); const recent = rows.slice().sort((a, b) => String(b.thread.updatedAt || b.thread.createdAt || "").localeCompare(String(a.thread.updatedAt || a.thread.createdAt || ""))).slice(0, 8);
   return <section className="screen activity-screen"><div className="screen-intro"><div className="intro-kicker"><ActivityIcon size={13} /> LIVE PULSE</div><h1>What’s happening.</h1><p>A simple view of the sessions that are moving, waiting, or need a second look.</p></div><div className="activity-summary"><div><span className="summary-number">{inMotion.length}</span><span>in motion</span></div><div><span className="summary-number">{attention.length}</span><span>need you</span></div><div><span className="summary-number">{rows.length}</span><span>total</span></div></div>{attention.length > 0 && <section className="activity-section"><SectionHeading title="Needs attention" /><div className="activity-list">{attention.map((row) => <ActivitySession key={String(row.thread.id)} row={row} onOpen={onOpen} />)}</div></section>}{inMotion.length > 0 && <section className="activity-section"><SectionHeading title="In motion" /><div className="activity-list">{inMotion.map((row) => <ActivitySession key={String(row.thread.id)} row={row} onOpen={onOpen} />)}</div></section>}<section className="activity-section"><SectionHeading title="Recent activity" /><div className="activity-list">{recent.length ? recent.map((row) => <ActivitySession key={String(row.thread.id)} row={row} onOpen={onOpen} />) : <EmptyState icon={<ActivityIcon size={23} />} title="Nothing to report" text="Your session activity will appear here." />}</div></section></section>;
 }
@@ -220,6 +267,8 @@ function Conversation({ session, commands, onBack, onToast, onRefresh }: { sessi
   const loadApprovals = useCallback(async () => { if (!session.loadedOnDaemon) { setApprovals([]); return; } try { const data = await api<{ approvals: ApprovalRequest[] }>(`/sessions/${encodeURIComponent(threadId)}/approvals`); setApprovals(data.approvals || []); } catch { setApprovals([]); } }, [session.loadedOnDaemon, threadId]);
   useEffect(() => { setLive(undefined); setActiveTurn(""); setStream(""); setActivities([]); setApprovals([]); shouldStick.current = true; void load(); void loadApprovals(); }, [load, loadApprovals]);
   useEffect(() => () => attachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.url)), []);
+  useEffect(() => { const saved = localStorage.getItem(`codexpilot-draft-${threadId}`); if (saved) setComposer(saved); }, [threadId]);
+  useEffect(() => { if (composer) localStorage.setItem(`codexpilot-draft-${threadId}`, composer); else localStorage.removeItem(`codexpilot-draft-${threadId}`); }, [composer, threadId]);
   useEffect(() => { if (fileInputRef.current) fileInputRef.current.accept = "image/jpeg,image/png,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json"; }, []);
   useEffect(() => {
     if (!session.loadedOnDaemon) return;
@@ -247,8 +296,23 @@ function LockKeyholeIcon() { return <ShieldCheck size={14} />; }
 
 function ActionRouter({ command, session, onClose, onToast, onRefresh }: { command: NativeCommand; session: SessionView; onClose: () => void; onToast: (message: string) => void; onRefresh: () => void }) {
   if (command.name === "mention") return <MentionPanel session={session} onClose={onClose} onToast={onToast} />;
+  if (command.name === "queue") return <QueuePanel session={session} onClose={onClose} onToast={onToast} onRefresh={onRefresh} />;
   if (["diff", "pwd", "resume", "approve", "copy", "theme", "clear", "stop"].includes(command.name)) return <FeatureActionPanel command={command} session={session} onClose={onClose} onToast={onToast} />;
   return <NativeActionPanel command={command} session={session} onClose={onClose} onToast={onToast} onRefresh={onRefresh} />;
+}
+
+type QueueItem = { id: string; text: string; state: "queued" | "failed" };
+
+function QueuePanel({ session, onClose, onToast, onRefresh }: { session: SessionView; onClose: () => void; onToast: (message: string) => void; onRefresh: () => void }) {
+  const threadId = String(session.thread.id); const key = `codexpilot-queue-v1-${threadId}`;
+  const [items, setItems] = useState<QueueItem[]>(() => { try { const stored = JSON.parse(localStorage.getItem(key) || "[]"); return Array.isArray(stored) ? stored.filter((item) => item && typeof item.id === "string" && typeof item.text === "string") : []; } catch { return []; } });
+  const [draft, setDraft] = useState(""); const [busy, setBusy] = useState(""); const [error, setError] = useState("");
+  useEffect(() => { localStorage.setItem(key, JSON.stringify(items)); }, [items, key]);
+  const add = () => { const text = draft.trim(); if (!text || text.length > 65536) return; setItems((current) => [...current, { id: crypto.randomUUID(), text, state: "queued" }]); setDraft(""); };
+  const execute = async (item: QueueItem) => { if (!session.loadedOnDaemon || statusFor(session.thread) !== "idle") { setError("Queue execution is paused until this exact session is loaded and idle."); return; } setBusy(item.id); setError(""); try { await api(`/sessions/${encodeURIComponent(threadId)}/turns`, { method: "POST", body: JSON.stringify({ text: item.text }) }); setItems((current) => current.filter((queued) => queued.id !== item.id)); onToast("Queued task started once, with no automatic retry."); onRefresh(); } catch (caught) { setItems((current) => current.map((queued) => queued.id === item.id ? { ...queued, state: "failed" } : queued)); setError(caught instanceof Error ? caught.message : "Queued task was refused; it was not retried."); } finally { setBusy(""); } };
+  const move = (index: number, direction: -1 | 1) => setItems((current) => { const next = [...current]; const target = index + direction; if (target < 0 || target >= next.length) return current; [next[index], next[target]] = [next[target], next[index]]; return next; });
+  const edit = (item: QueueItem) => { const text = window.prompt("Edit queued task", item.text); if (text?.trim() && text.length <= 65536) setItems((current) => current.map((queued) => queued.id === item.id ? { ...queued, text: text.trim(), state: "queued" } : queued)); };
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><div className="native-panel" role="dialog" aria-modal="true" aria-labelledby="queue-panel-title"><div className="native-panel-head"><div><p className="eyebrow">LOCAL PRODUCTIVITY</p><h2 id="queue-panel-title">Task queue</h2><p className="muted">Manual only. One task starts at a time, and uncertainty stops the queue.</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>{error && <p className="form-error"><CircleAlert size={15} /> {error}</p>}<div className="queue-add"><textarea value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Add a task to this session…" rows={3} /><button className="primary-button" disabled={!draft.trim()} onClick={add}><Plus size={15} /> Add to queue</button></div><div className="queue-list">{items.length ? items.map((item, index) => <article className="queue-item" key={item.id}><div><strong>{item.state === "failed" ? "Needs review" : `Queued ${index + 1}`}</strong><p>{item.text}</p></div><div className="queue-item-actions"><button className="icon-button" onClick={() => move(index, -1)} disabled={index === 0} aria-label="Move task up"><ChevronDown size={15} className="rotate-up" /></button><button className="icon-button" onClick={() => move(index, 1)} disabled={index === items.length - 1} aria-label="Move task down"><ChevronDown size={15} /></button><button className="icon-button" onClick={() => edit(item)} disabled={Boolean(busy)} aria-label="Edit queued task">✎</button><button className="secondary-button" onClick={() => void execute(item)} disabled={Boolean(busy) || index !== 0}>{busy === item.id ? <LoaderCircle className="spin" size={14} /> : <Send size={14} />} Run once</button><button className="icon-button" onClick={() => setItems((current) => current.filter((queued) => queued.id !== item.id))} aria-label="Remove queued task"><X size={15} /></button></div></article>) : <p className="muted queue-empty">Nothing queued for this session.</p>}</div><div className="native-panel-foot"><span><ShieldCheck size={14} /> Stored locally without credentials</span><button className="secondary-button" onClick={() => { if (window.confirm("Clear this session queue?")) setItems([]); }}>Clear queue</button></div></div></div>;
 }
 
 function MentionPanel({ session, onClose, onToast }: { session: SessionView; onClose: () => void; onToast: (message: string) => void }) {

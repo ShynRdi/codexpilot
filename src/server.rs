@@ -458,6 +458,7 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         )
         .route("/sessions/{thread}/review", post(review))
         .route("/sessions/{thread}/approvals", get(approvals))
+        .route("/approvals", get(all_approvals))
         .route(
             "/sessions/{thread}/approvals/respond",
             post(respond_approval),
@@ -936,6 +937,10 @@ async fn approvals(
     Ok(Json(
         json!({"approvals": state.client.pending_approvals(&thread)}),
     ))
+}
+
+async fn all_approvals(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({"approvals": state.client.all_pending_approvals()}))
 }
 
 async fn respond_approval(

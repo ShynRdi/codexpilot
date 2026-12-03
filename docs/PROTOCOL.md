@@ -43,6 +43,8 @@ RPC error envelopes become client errors. Malformed JSON-RPC messages, non-objec
 
 The client does not implement global configuration, raw daemon control, queue management, delete, experimental APIs or arbitrary shell execution. Resume is explicit only; if the daemon keeps a thread globally loaded after unsubscribe, this is recorded as attachment rather than used as proof of unloaded-session ownership. Archive is exposed only as the existing explicit exact-thread operation. See `docs/PHASE_04_REPORT.md` for the complete version-matched command matrix.
 
+The browser-only task queue is not a daemon protocol feature. It stores draft prompts locally per exact thread and sends a task only after an explicit user action while the thread is observed loaded and idle; an uncertain response marks the item failed and never retries it.
+
 ## Authenticated PWA boundary
 
 The Rust service serves `web/dist` and exposes only these operations under `/api` (except health and pairing):
@@ -52,7 +54,7 @@ The Rust service serves `web/dist` and exposes only these operations under `/api
 - `GET /api/capabilities`, `GET /api/models`, `GET /api/usage`, `GET /api/skills`, `GET /api/mcp` — allow-listed native capability metadata.
 - `GET /api/sessions`, `GET /api/sessions/:thread`, `GET /api/sessions/:thread/history` — discovery, status and read-only history.
 - `POST /api/sessions`, `POST /api/sessions/:thread/attach`, `POST /api/sessions/:thread/resume`, `POST /api/sessions/:thread/archive` — explicit lifecycle actions.
-- `GET /api/sessions/:thread/approvals`, `POST /api/sessions/:thread/approvals/respond` — same-connection native command/file approval cards and one-shot decisions.
+- `GET /api/approvals`, `GET /api/sessions/:thread/approvals`, `POST /api/sessions/:thread/approvals/respond` — centralized and per-thread same-connection native command/file approval cards and one-shot decisions. The global view is display/navigation only; responses remain bound to the owning thread connection.
 - `GET /api/sessions/:thread/files`, `GET /api/sessions/:thread/file`, `GET /api/sessions/:thread/changes` — bounded workspace inspection and read-only Git status/diff.
 - `POST /api/sessions/:thread/compact`, `/name`, `/fork`, `/settings`, `/goal`, `/review` — typed native controls; all mutations are explicit and exact-thread bound.
 - `POST /api/sessions/:thread/turns/:turn/settings` — typed exact-active-turn settings.

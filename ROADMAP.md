@@ -8,7 +8,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
 | 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
-| 4 | Advanced Features | IN PROGRESS — Phase 4B high-value controls implemented; unloaded ownership and background delivery remain gated |
+| 4 | Advanced Features | IN PROGRESS — Phase 4C reliability/productivity controls implemented; unloaded ownership and background delivery remain gated |
 | 5 | Open Source Release | Planned |
 
 ## Phase 0 — Technical Proof of Concept
@@ -53,8 +53,11 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Add same-connection command/file approval routing with exact request/thread/turn identity; permission and other-client requests remain fail-closed.
 - [x] Add bounded native image inputs, selected UTF-8 text fallback, workspace-safe native file listing/preview and read-only Git changes inspection.
 - [x] Add reconnect/reconciliation UI and extended typed command palette surfaces.
+- [x] Add centralized same-connection approval inbox, bounded Quick Find, per-session draft preservation and a manual local task queue with explicit one-shot execution.
+- [x] Add foreground status-change notifications with local deduplication; no sensitive content is sent outside the authenticated application.
 - [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
-- Multi-host, hosted relay, task queue and alternative connection methods remain deferred.
+- [ ] Verify reliable background Web Push and multi-device authentication before exposing either capability.
+- Multi-host, hosted relay, automatic task queues and alternative connection methods remain deferred.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

@@ -31,6 +31,7 @@ export const fallbackCommands: NativeCommand[] = [
   { name: "permissions", aliases: [], description: "View native permission metadata", category: "Security", support: "clientSide", requiresThread: true, availableDuringTask: true, mutating: false, confirmationRequired: false, limitation: "Permission changes stay in the native Codex TUI." },
   { name: "resume", aliases: [], description: "Resume a stored session", category: "Session", support: "nativeRpc", requiresThread: false, availableDuringTask: true, mutating: true, confirmationRequired: true, limitation: "Explicit exact-thread resume only; no implicit or daemon-wide ownership." },
   { name: "approve", aliases: [], description: "Answer a native approval request", category: "Security", support: "clientSide", requiresThread: true, availableDuringTask: true, mutating: true, confirmationRequired: true, limitation: "Only same-connection command/file approvals are answerable." },
+  { name: "queue", aliases: [], description: "Manage the local manual task queue", category: "Productivity", support: "clientSide", requiresThread: true, availableDuringTask: true, mutating: false, confirmationRequired: false, limitation: "Tasks never run automatically and stop on uncertainty." },
   { name: "help", aliases: [], description: "Browse CodexPilot capabilities", category: "Help", support: "clientSide", requiresThread: false, availableDuringTask: true, mutating: false, confirmationRequired: false },
 ];
 
