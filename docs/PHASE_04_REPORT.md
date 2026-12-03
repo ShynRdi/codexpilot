@@ -89,3 +89,21 @@ Automated evidence:
 - WebKit was not installed on the Debian host, so no WebKit PASS is claimed. Physical iPhone verification remains an operator gate.
 
 The screenshot harness produced local inspection artifacts for the authenticated conversation, model picker, and desktop layout. These artifacts are intentionally outside the repository and contain only disposable fixture data. The remaining physical check is to reload the installed PWA once so it receives the new shell cache, then verify the model picker and final settings scroll on the already trusted/paired device; no re-pairing or certificate change is required.
+
+## iOS keyboard, header, and viewport hotfix
+
+Date: 2026-12-04. The focused follow-up preserves backend contracts, authentication, HTTPS, Caddy, native Codex state, and existing device credentials.
+
+Confirmed physical-use causes and fixes:
+
+- Small editable-control fonts, including the 14px composer, could trigger Safari's focus zoom. The composer is now 16px by default and every mobile input, textarea, select, and contenteditable control is enforced at a computed minimum of 16px without disabling user zoom.
+- Conversation layout used a fixed dynamic-height shell without observing the visual viewport. Conversations now feature-detect `VisualViewport`, update a scoped viewport-height variable on resize/scroll, clean up listeners, and preserve an accessible composer/send area during keyboard-like resizing.
+- The translucent status-bar layout had no single safe-area-aware conversation chrome boundary. The app reserves the top inset once and uses opaque, sharp top/conversation headers; the native status bar remains enabled.
+- Conversation title/path metadata was repeated in the global topbar, conversation bar, and context heading. Conversation mode now renders one compact header with back, title, workspace subtitle, search, status, and more actions. Full path and native facts are behind Session details.
+- Quick Find is available from a 44px search control in both the primary header and conversation header. The Latest control is anchored to the message region, so it cannot overlap the growing composer or attachment area.
+
+Hotfix regression evidence:
+
+- `corepack npm --prefix web run test:responsive`: PASS at 320, 375, 390, 402, 414, 430, two reduced-height keyboard-like viewports (390×480 and 414×500), mobile landscape, tablet, and desktop using Chromium.
+- The harness checks computed mobile editor font sizes, page and descendant overflow, one conversation header, functional search, composer/send bounds, Latest/composer intersection, long-title wrapping, and reachable model/command modal actions.
+- WebKit and physical iPhone keyboard/safe-area behavior are not claimed from this host; those remain operator acceptance steps.

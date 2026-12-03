@@ -53,26 +53,56 @@ function reportOverflow(label) {
   if (offenders.length) failures.push(label + ': overflowing descendants=' + offenders.map((element) => (element.className || element.tagName) + '(' + element.scrollWidth + '/' + element.clientWidth + ')').join(','));
   [...doc().querySelectorAll('button,input,textarea')].filter(visible).forEach((element) => { const box = element.getBoundingClientRect(); if (box.left < -1 || box.right > root.clientWidth + 1) { const style = frame.contentWindow.getComputedStyle(element); const parentStyle = frame.contentWindow.getComputedStyle(element.parentElement); failures.push(label + ': control outside viewport=' + (element.getAttribute('aria-label') || element.textContent?.trim().slice(0, 30) || element.tagName) + '(' + box.left + '/' + box.right + '/' + root.clientWidth + ', parent=' + element.parentElement?.className + ', css=' + style.width + ', parentCss=' + parentStyle.width + ', grid=' + parentStyle.gridTemplateColumns + ')'); } });
 }
+function reportMobileEditors(label) {
+  if (requestedWidth > 760) return;
+  [...doc().querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')].filter(visible).forEach((element) => {
+    const size = Number.parseFloat(frame.contentWindow.getComputedStyle(element).fontSize);
+    if (size < 16) failures.push(label + ': editable control is ' + size + 'px (' + (element.getAttribute('aria-label') || element.getAttribute('placeholder') || element.tagName) + ')');
+  });
+}
+function reportConversationChrome(label) {
+  const primaryHeaders = doc().querySelectorAll('.conversation-header');
+  if (primaryHeaders.length !== 1 || doc().querySelectorAll('.topbar').length !== 0) failures.push(label + ': expected exactly one compact conversation header');
+  const search = doc().querySelector('.conversation-header .quick-find-trigger');
+  if (!search || !visible(search)) failures.push(label + ': conversation search control is not visible');
+}
+function reportLatestPosition(label) {
+  const latest = doc().querySelector('.jump-button');
+  const composer = doc().querySelector('.composer');
+  if (!composer) { failures.push(label + ': composer is missing'); return; }
+  if (!latest) return;
+  const latestBox = latest.getBoundingClientRect();
+  const composerBox = composer.getBoundingClientRect();
+  if (latestBox.bottom > composerBox.top + 1 && latestBox.top < composerBox.bottom - 1) failures.push(label + ': Latest intersects composer');
+  if (composerBox.left < -1 || composerBox.right > doc().documentElement.clientWidth + 1 || composerBox.bottom > doc().documentElement.clientHeight + 1) failures.push(label + ': composer is outside the available viewport');
+  const send = doc().querySelector('.send-button');
+  if (send) { const sendBox = send.getBoundingClientRect(); if (sendBox.bottom > doc().documentElement.clientHeight + 1) failures.push(label + ': send button is outside the available viewport'); }
+}
 function clickText(selector, text) { const element = [...doc().querySelectorAll(selector)].find((item) => item.textContent?.includes(text)); if (!element) throw new Error('Missing ' + text); element.click(); }
 async function screen(label, selector, text) { clickText(selector, text); await sleep(120); reportOverflow(label); }
 async function run() {
   await until(() => Boolean(doc().querySelector('.app-shell')), 'authenticated app shell');
   await sleep(250);
   reportOverflow('home');
+  reportMobileEditors('home');
   await screen('workspaces', '.mobile-tabs .nav-button', 'Workspaces');
+  reportMobileEditors('workspaces');
   await screen('activity', '.mobile-tabs .nav-button', 'Activity');
   await screen('settings', '.mobile-tabs .nav-button', 'Settings');
   reportOverflow('settings-final');
   await screen('home-again', '.mobile-tabs .nav-button', 'Home');
   const session = doc().querySelector('.recent-list .session-row-card'); if (!session) throw new Error('Missing fixture session'); session.click();
-  await until(() => Boolean(doc().querySelector('.conversation-screen')), 'conversation'); await sleep(250); reportOverflow('conversation');
+  await until(() => Boolean(doc().querySelector('.conversation-screen')), 'conversation'); await sleep(250); reportOverflow('conversation'); reportMobileEditors('conversation'); reportConversationChrome('conversation');
+  const conversationSearch = doc().querySelector('.conversation-header .quick-find-trigger'); conversationSearch?.click(); await until(() => Boolean(doc().querySelector('.quick-find')), 'conversation search'); reportMobileEditors('quick-find'); doc().querySelector('.quick-find-foot button')?.click();
+  const messageScroll = doc().querySelector('.message-scroll'); if (messageScroll) { messageScroll.scrollTop = 0; messageScroll.dispatchEvent(new Event('scroll', { bubbles: true })); await sleep(80); reportLatestPosition('latest'); }
   const originalFetch = frame.contentWindow.fetch.bind(frame.contentWindow); const requests = [];
   frame.contentWindow.fetch = (input, init) => { if (init?.method === 'POST') requests.push({ input: String(input), body: init.body ? JSON.parse(String(init.body)) : null }); return originalFetch(input, init); };
   const more = doc().querySelector('.conversation-actions .icon-button'); if (!more) throw new Error('Missing conversation actions'); more.click();
-  await until(() => Boolean(doc().querySelector('.command-popover')), 'command palette'); clickText('.command-item', '/model');
+  await until(() => Boolean(doc().querySelector('.command-popover')), 'command palette'); reportMobileEditors('command-palette'); clickText('.command-item', '/model');
   await until(() => Boolean(doc().querySelector('.model-panel')), 'model panel');
   if (doc().body.innerText.includes('[object Object]')) throw new Error('Structured reasoning option rendered as [object Object]');
   if (!doc().querySelector('.reasoning-option')) throw new Error('Missing normalized reasoning options');
+  reportMobileEditors('model-panel');
   if (new URL(location.href).searchParams.has('model-screenshot')) { result.style.display = 'none'; return; }
   clickText('.reasoning-option', 'High'); await sleep(80);
   clickText('.model-panel-actions button', 'Apply'); await sleep(250);
@@ -136,7 +166,7 @@ server.listen(0, "127.0.0.1", () => {
         server.close();
         return;
       }
-      const viewports = [{ width: 320, height: 844 }, { width: 375, height: 844 }, { width: 390, height: 844 }, { width: 402, height: 844 }, { width: 414, height: 844 }, { width: 430, height: 844 }, { width: 844, height: 390, label: "mobile-landscape" }, { width: 768, height: 1024, label: "tablet" }, { width: 1280, height: 900, label: "desktop" }];
+      const viewports = [{ width: 320, height: 844 }, { width: 375, height: 844 }, { width: 390, height: 844 }, { width: 402, height: 844 }, { width: 414, height: 844 }, { width: 430, height: 844 }, { width: 390, height: 480, label: "keyboard-like" }, { width: 414, height: 500, label: "keyboard-like-tall" }, { width: 844, height: 390, label: "mobile-landscape" }, { width: 768, height: 1024, label: "tablet" }, { width: 1280, height: 900, label: "desktop" }];
       for (const viewport of viewports) {
         const output = await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=${viewport.width}&height=${viewport.height}`]);
         const match = output.match(/<pre id="result">([\s\S]*?)<\/pre>/);
