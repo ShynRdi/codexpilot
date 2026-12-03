@@ -27,8 +27,41 @@ struct Request {
     reply: oneshot::Sender<Result<Value>>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingApproval {
+    request_id: Value,
+    method: String,
+    thread_id: String,
+    turn_id: Option<String>,
+    params: Value,
+    available_decisions: Vec<String>,
+    respondable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+impl ApprovalDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
 enum Command {
     Rpc(Request),
+    ServerResponse {
+        request_id: Value,
+        result: Value,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Shutdown(oneshot::Sender<Result<()>>),
 }
 
@@ -36,6 +69,8 @@ enum Command {
 struct RuntimeState {
     connected: bool,
     active_turns: HashMap<String, String>,
+    pending_approvals: HashMap<String, PendingApproval>,
+    resuming: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -92,6 +127,14 @@ impl Client {
                                     pending.insert(id, req.reply);
                                 }
                             }
+                            Some(Command::ServerResponse { request_id, result, reply }) => {
+                                let message = json!({"id": request_id, "result": result});
+                                if let Err(error) = ws.send(Message::Text(message.to_string().into())).await {
+                                    let _ = reply.send(Err(anyhow!("approval response write failed: {error}")));
+                                    break "transport write failed while answering approval";
+                                }
+                                let _ = reply.send(Ok(()));
+                            }
                             Some(Command::Shutdown(reply)) => {
                                 let result = timeout(DEADLINE, ws.close(None))
                                     .await
@@ -113,12 +156,24 @@ impl Client {
                                     Ok(message) => {
                                         observe_message(&actor_state, &message);
                                         if message.get("method").is_some() {
-                                            // Notifications and server requests are surfaced, never answered automatically.
-                                            let _ = event_tx.send(message);
-                                        } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                                            if let Some(reply) = pending.remove(&id) {
-                                                let result = response_result(&message);
-                                                let _ = reply.send(result);
+                                            if let Some(approval) = approval_from_request(&message) {
+                                                remember_approval(&actor_state, approval.clone());
+                                                let _ = event_tx.send(approval_event(&approval));
+                                            } else {
+                                                // Unsupported server requests are surfaced but never answered automatically.
+                                                let _ = event_tx.send(message);
+                                            }
+                                        } else if let Some(id) = message.get("id") {
+                                            if let Some(id) = id.as_u64() {
+                                                if let Some(reply) = pending.remove(&id) {
+                                                    let result = response_result(&message);
+                                                    let _ = reply.send(result);
+                                                } else {
+                                                    let _ = event_tx.send(json!({
+                                                        "method": "pilot/unmatched-response",
+                                                        "params": {"id": id}
+                                                    }));
+                                                }
                                             } else {
                                                 let _ = event_tx.send(json!({
                                                     "method": "pilot/unmatched-response",
@@ -172,6 +227,7 @@ impl Client {
             if let Ok(mut runtime) = actor_state.lock() {
                 runtime.connected = false;
                 runtime.active_turns.clear();
+                runtime.pending_approvals.clear();
             }
             let _ = event_tx.send(json!({
                 "method": "pilot/disconnected",
@@ -230,6 +286,77 @@ impl Client {
 
     pub fn events(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
+    }
+
+    pub fn pending_approvals(&self, thread_id: &str) -> Vec<Value> {
+        self.state
+            .lock()
+            .map(|state| {
+                state
+                    .pending_approvals
+                    .values()
+                    .filter(|approval| approval.thread_id == thread_id)
+                    .map(approval_event)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn respond_approval(
+        &self,
+        request_id: Value,
+        thread_id: &str,
+        turn_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        validate_identifier(thread_id, "thread")?;
+        validate_identifier(turn_id, "turn")?;
+        let key = canonical_request_id(&request_id)?;
+        let approval = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("approval state unavailable"))?;
+            let approval = state
+                .pending_approvals
+                .get(&key)
+                .cloned()
+                .context("approval is stale or already answered")?;
+            if approval.thread_id != thread_id || approval.turn_id.as_deref() != Some(turn_id) {
+                bail!("approval identity mismatch");
+            }
+            if !approval.respondable {
+                bail!("this native request is display-only and must be answered by its owning Codex client");
+            }
+            let selected = decision.as_str();
+            if !approval.available_decisions.is_empty()
+                && !approval
+                    .available_decisions
+                    .iter()
+                    .any(|item| item == selected)
+            {
+                bail!("decision is not offered by the native request");
+            }
+            state.pending_approvals.remove(&key);
+            approval
+        };
+        let (reply, response) = oneshot::channel();
+        timeout(
+            DEADLINE,
+            self.tx.send(Command::ServerResponse {
+                request_id: approval.request_id,
+                result: json!({"decision": decision.as_str()}),
+                reply,
+            }),
+        )
+        .await
+        .context("approval response enqueue timed out")?
+        .map_err(|_| anyhow!("connection closed; approval outcome is unknown"))?;
+        timeout(DEADLINE, response)
+            .await
+            .context("approval response timed out; outcome is unknown")?
+            .context("connection closed; approval outcome is unknown")??;
+        Ok(())
     }
 
     fn is_connected(&self) -> bool {
@@ -394,12 +521,30 @@ impl Client {
         if !self.loaded().await?.contains(id) {
             bail!("not loaded on this daemon; refusing automatic resume");
         }
+        self.resume_thread(id).await
+    }
+
+    pub async fn resume_thread(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("resume state unavailable"))?;
+            if !state.resuming.insert(id.to_owned()) {
+                bail!("resume is already in progress for this thread");
+            }
+        }
         let result = self
             .rpc(
                 "thread/resume",
                 json!({"threadId": id, "excludeTurns": true}),
             )
-            .await?;
+            .await;
+        if let Ok(mut state) = self.state.lock() {
+            state.resuming.remove(id);
+        }
+        let result = result?;
         let thread = result
             .get("thread")
             .filter(|value| value.is_object())
@@ -408,7 +553,21 @@ impl Client {
         if thread.get("id").and_then(Value::as_str) != Some(id) {
             bail!("attach identity mismatch");
         }
+        if !self.loaded().await?.contains(id) {
+            bail!(
+                "resume returned the exact thread but it is not loaded; reconcile before retrying"
+            );
+        }
         Ok(thread)
+    }
+
+    /// Explicitly unload this client from a loaded thread. This observer
+    /// operation never terminates the native session.
+    pub async fn unsubscribe_thread(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        self.require_loaded(id).await?;
+        self.rpc("thread/unsubscribe", json!({"threadId": id}))
+            .await
     }
 
     pub async fn archive_thread(&self, id: &str) -> Result<()> {
@@ -561,16 +720,24 @@ impl Client {
     }
 
     pub async fn start_turn(&self, id: &str, text: &str) -> Result<Value> {
+        self.start_turn_with_inputs(id, text, Vec::new()).await
+    }
+
+    pub async fn start_turn_with_inputs(
+        &self,
+        id: &str,
+        text: &str,
+        extra_inputs: Vec<Value>,
+    ) -> Result<Value> {
         validate_identifier(id, "thread")?;
         validate_prompt(text)?;
         if !self.loaded().await?.contains(id) || self.read(id).await?["status"]["type"] != "idle" {
             bail!("thread must be loaded and idle; use explicit steer for an active turn");
         }
+        let mut input = vec![json!({"type": "text", "text": text})];
+        input.extend(extra_inputs);
         let result = self
-            .rpc(
-                "turn/start",
-                json!({"threadId": id, "input": [{"type": "text", "text": text}]}),
-            )
+            .rpc("turn/start", json!({"threadId": id, "input": input}))
             .await?;
         let turn_id = result["turn"]["id"]
             .as_str()
@@ -578,6 +745,30 @@ impl Client {
         validate_identifier(turn_id, "turn")?;
         self.set_active_turn(id, turn_id);
         Ok(result)
+    }
+
+    pub async fn fs_read_directory(&self, path: &Path) -> Result<Value> {
+        let path = path.to_str().context("workspace path is not valid UTF-8")?;
+        if !Path::new(path).is_absolute() {
+            bail!("filesystem path must be absolute");
+        }
+        self.rpc("fs/readDirectory", json!({"path": path})).await
+    }
+
+    pub async fn fs_read_file(&self, path: &Path) -> Result<Value> {
+        let path = path.to_str().context("workspace path is not valid UTF-8")?;
+        if !Path::new(path).is_absolute() {
+            bail!("filesystem path must be absolute");
+        }
+        self.rpc("fs/readFile", json!({"path": path})).await
+    }
+
+    pub async fn fs_get_metadata(&self, path: &Path) -> Result<Value> {
+        let path = path.to_str().context("workspace path is not valid UTF-8")?;
+        if !Path::new(path).is_absolute() {
+            bail!("filesystem path must be absolute");
+        }
+        self.rpc("fs/getMetadata", json!({"path": path})).await
     }
 
     pub async fn steer(&self, id: &str, turn: &str, text: &str) -> Result<Value> {
@@ -651,16 +842,16 @@ fn parse_incoming(raw: &str) -> Result<Value> {
         }
         return Ok(value);
     }
-    let id = object
-        .get("id")
-        .and_then(Value::as_u64)
-        .context("JSON-RPC response has no numeric id")?;
+    let id = object.get("id").context("JSON-RPC response has no id")?;
+    if !id.is_u64() && !id.is_i64() && !id.is_string() {
+        bail!("JSON-RPC response id must be a string or integer");
+    }
     let has_result = object.contains_key("result");
     let has_error = object.contains_key("error");
     if has_result == has_error {
         bail!("JSON-RPC response must contain exactly one of result or error");
     }
-    if id == 0 {
+    if id.as_u64() == Some(0) {
         bail!("JSON-RPC response id must be positive");
     }
     Ok(value)
@@ -674,6 +865,87 @@ fn response_result(message: &Value) -> Result<Value> {
         .get("result")
         .cloned()
         .context("response missing result")
+}
+
+fn canonical_request_id(id: &Value) -> Result<String> {
+    if !id.is_string() && !id.is_u64() && !id.is_i64() {
+        bail!("request id must be a string or integer");
+    }
+    if id.as_u64() == Some(0) {
+        bail!("request id must be positive");
+    }
+    serde_json::to_string(id).context("request id could not be normalized")
+}
+
+fn approval_from_request(message: &Value) -> Option<PendingApproval> {
+    let method = message.get("method")?.as_str()?;
+    if !matches!(
+        method,
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+    ) {
+        return None;
+    }
+    let request_id = message.get("id")?.clone();
+    canonical_request_id(&request_id).ok()?;
+    let params = message.get("params")?.clone();
+    let thread_id = params.get("threadId")?.as_str()?.to_owned();
+    let turn_id = params.get("turnId")?.as_str()?.to_owned();
+    validate_identifier(&thread_id, "thread").ok()?;
+    validate_identifier(&turn_id, "turn").ok()?;
+    let available_decisions = params
+        .get("availableDecisions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let approval = PendingApproval {
+        request_id,
+        method: method.to_owned(),
+        thread_id,
+        turn_id: Some(turn_id),
+        params,
+        available_decisions,
+        respondable: method != "item/permissions/requestApproval",
+    };
+    Some(approval)
+}
+
+fn remember_approval(state: &Arc<Mutex<RuntimeState>>, approval: PendingApproval) {
+    if let Ok(mut runtime) = state.lock() {
+        if let Ok(key) = canonical_request_id(&approval.request_id) {
+            runtime.pending_approvals.insert(key, approval);
+        }
+    }
+}
+
+fn approval_event(approval: &PendingApproval) -> Value {
+    let params = &approval.params;
+    json!({
+        "method": "pilot/approval/request",
+        "params": {
+            "requestId": approval.request_id,
+            "nativeMethod": approval.method,
+            "threadId": approval.thread_id,
+            "turnId": approval.turn_id,
+            "itemId": params.get("itemId"),
+            "command": params.get("command"),
+            "cwd": params.get("cwd"),
+            "reason": params.get("reason"),
+            "kind": params.get("kind"),
+            "grantRoot": params.get("grantRoot"),
+            "additionalPermissions": params.get("additionalPermissions"),
+            "permissions": params.get("permissions"),
+            "availableDecisions": approval.available_decisions,
+            "respondable": approval.respondable
+        }
+    })
 }
 
 fn observe_message(state: &Arc<Mutex<RuntimeState>>, message: &Value) {
@@ -816,6 +1088,7 @@ mod tests {
         assert!(parse_incoming(r#"{"id":1,"result":{},"error":{}}"#).is_err());
         assert!(parse_incoming(r#"{"id":0,"result":{}}"#).is_err());
         assert!(parse_incoming(r#"{"id":1,"error":{"code":-32600}}"#).is_ok());
+        assert!(parse_incoming(r#"{"id":"approval-1","result":{}}"#).is_ok());
     }
 
     #[test]
@@ -828,5 +1101,40 @@ mod tests {
             &json!({"method":"turn/started","params":{"thread":{"id":"a"}}}),
             "a"
         ));
+    }
+
+    #[test]
+    fn approval_identity_preserves_native_string_id_and_thread_turn() {
+        let request = json!({
+            "id": "approval-1",
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "thread-a",
+                "turnId": "turn-a",
+                "itemId": "item-a",
+                "command": "printf safe",
+                "availableDecisions": ["accept", "decline"]
+            }
+        });
+        let approval = approval_from_request(&request).expect("valid approval request");
+        assert_eq!(approval.request_id, json!("approval-1"));
+        assert_eq!(approval.thread_id, "thread-a");
+        assert_eq!(approval.turn_id.as_deref(), Some("turn-a"));
+        assert!(approval.respondable);
+        assert_eq!(
+            approval_event(&approval)["params"]["requestId"],
+            "approval-1"
+        );
+    }
+
+    #[test]
+    fn permission_requests_are_display_only() {
+        let request = json!({
+            "id": 7,
+            "method": "item/permissions/requestApproval",
+            "params": {"threadId": "thread-a", "turnId": "turn-a", "permissions": {}}
+        });
+        let approval = approval_from_request(&request).expect("valid permission request");
+        assert!(!approval.respondable);
     }
 }

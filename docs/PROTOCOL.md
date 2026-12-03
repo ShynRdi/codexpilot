@@ -12,7 +12,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 | `thread/list` | Discover stored sessions | State-db-only query, paginated |
 | `thread/read` | Read metadata/status | Returned ID must equal requested ID |
 | `thread/turns/list` | Read paginated history | Cursor repetition and item limits fail closed |
-| `thread/resume` | Attach to an already-loaded thread | Preflight loaded-ID check; no offline fallback |
+| `thread/resume` | Explicitly resume or attach one exact thread | Local in-flight lock; exact returned ID and loaded-list reconciliation; no implicit turn |
 | `thread/start` | Explicitly create a new thread | No approval or sandbox override is injected |
 | `thread/archive` | Clean up the harness's exact disposable thread | Used only after acceptance checks complete |
 | `thread/compact/start` | Compact one loaded thread | Explicit user action; no retry |
@@ -22,6 +22,8 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 | `thread/fork` | Create a loaded-session fork | Exact loaded source; explicit user action |
 | `thread/goal/get`, `thread/goal/set`, `thread/goal/clear` | Read or change native goals | Exact loaded thread; clear requires confirmation |
 | `review/start` | Run an inline review | Allow-listed target kinds only |
+| `thread/unsubscribe` | Remove this client’s subscription | Observer operation; it does not terminate the native thread |
+| `fs/readDirectory`, `fs/readFile`, `fs/getMetadata` | Read workspace metadata/content | Derived from exact thread cwd; traversal, symlinks and sensitive names rejected |
 | `model/list` | Discover model catalog and reasoning options | Read-only |
 | `account/usage/read`, `account/rateLimits/read` | Read usage metadata | Read-only; unavailable values are not estimated |
 | `skills/list`, `mcpServerStatus/list` | Read native workspace integrations | Read-only |
@@ -31,7 +33,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 
 ## Server messages
 
-Notifications and server requests are broadcast as JSON values. Events are filtered by exact `threadId`, nested thread ID, or nested turn thread ID before the attach CLI displays them. Global disconnect events are always delivered. A server request with an ID is intentionally not answered; this preserves native approval routing and avoids automatic approval.
+Notifications and server requests are broadcast as JSON values. Events are filtered by exact `threadId`, nested thread ID, or nested turn thread ID before the attach CLI displays them. Global disconnect events are always delivered. Recognized command/file approval requests are retained on their originating WebSocket connection and may be answered once with the exact native request ID, thread ID and turn ID. Permission requests are display-only. Unknown or other-client requests are never answered.
 
 Important lifecycle notifications include `thread/status/changed`, `turn/started`, `turn/completed`, `item/agentMessage/delta`, token-usage notifications, and other app-server events. Unknown notification methods are preserved rather than discarded.
 
@@ -39,7 +41,7 @@ Important lifecycle notifications include `thread/status/changed`, `turn/started
 
 RPC error envelopes become client errors. Malformed JSON-RPC messages, non-object messages, invalid response IDs, duplicate result/error envelopes, unsupported binary frames, and transport failures terminate the connection and fail pending requests. A timeout means the mutation outcome is unknown; callers must reconcile state before deciding what to do.
 
-The client does not implement methods for approvals, remote control, queue management, delete, experimental APIs, or offline resume. Those operations remain unsupported rather than being approximated through private state or local database writes. Archive is exposed only as the existing explicit exact-thread operation. See `docs/PHASE_04_REPORT.md` for the complete version-matched command matrix.
+The client does not implement global configuration, raw daemon control, queue management, delete, experimental APIs or arbitrary shell execution. Resume is explicit only; if the daemon keeps a thread globally loaded after unsubscribe, this is recorded as attachment rather than used as proof of unloaded-session ownership. Archive is exposed only as the existing explicit exact-thread operation. See `docs/PHASE_04_REPORT.md` for the complete version-matched command matrix.
 
 ## Authenticated PWA boundary
 
@@ -49,10 +51,12 @@ The Rust service serves `web/dist` and exposes only these operations under `/api
 - `GET /api/auth/state`, `POST /api/auth/pair`, `POST /api/auth/revoke` — one-device pairing and revocation.
 - `GET /api/capabilities`, `GET /api/models`, `GET /api/usage`, `GET /api/skills`, `GET /api/mcp` — allow-listed native capability metadata.
 - `GET /api/sessions`, `GET /api/sessions/:thread`, `GET /api/sessions/:thread/history` — discovery, status and read-only history.
-- `POST /api/sessions`, `POST /api/sessions/:thread/attach`, `POST /api/sessions/:thread/archive` — explicit lifecycle actions.
+- `POST /api/sessions`, `POST /api/sessions/:thread/attach`, `POST /api/sessions/:thread/resume`, `POST /api/sessions/:thread/archive` — explicit lifecycle actions.
+- `GET /api/sessions/:thread/approvals`, `POST /api/sessions/:thread/approvals/respond` — same-connection native command/file approval cards and one-shot decisions.
+- `GET /api/sessions/:thread/files`, `GET /api/sessions/:thread/file`, `GET /api/sessions/:thread/changes` — bounded workspace inspection and read-only Git status/diff.
 - `POST /api/sessions/:thread/compact`, `/name`, `/fork`, `/settings`, `/goal`, `/review` — typed native controls; all mutations are explicit and exact-thread bound.
 - `POST /api/sessions/:thread/turns/:turn/settings` — typed exact-active-turn settings.
 - `POST /api/sessions/:thread/turns`, `POST /api/sessions/:thread/turns/:turn/steer`, `POST /api/sessions/:thread/turns/:turn/interrupt` — exact-thread/task controls.
 - `GET /api/events/:thread` — authenticated WebSocket filtered to the exact thread ID.
 
-Browser mutations require an allowed same-origin `Origin` when one is present. API and WebSocket authentication use a mode-0600 pairing token via an HttpOnly SameSite cookie or explicit bearer header. No private API response is cached by the service worker. The HTTP boundary adds no mutation retries; a timeout or disconnect remains uncertain and requires fresh reconciliation. Approval requests are surfaced but never answered by the web client.
+Browser mutations require an allowed same-origin `Origin` when one is present. API and WebSocket authentication use a mode-0600 pairing token via an HttpOnly SameSite cookie or explicit bearer header. No private API response is cached by the service worker. The HTTP boundary adds no mutation retries; a timeout or disconnect remains uncertain and requires fresh status/history reconciliation. Temporary image files are mode 0600 under a mode 0700 process-owned directory and are removed on terminal turn events or service drop.

@@ -196,12 +196,23 @@ pub const COMMANDS: &[CommandSpec] = &[
         "diff",
         "Inspect workspace changes",
         "Inspect",
-        CommandSupport::RequiresVerifiedIntegration,
+        CommandSupport::ClientSide,
         true,
         true,
         false,
         false,
-        Some("A read-only changes panel needs a separately verified workspace boundary.")
+        Some("Read-only Git inspection is bound to the exact native workspace.")
+    ),
+    command!(
+        "mention",
+        "Browse safe workspace files to reference",
+        "Workspace",
+        CommandSupport::ClientSide,
+        true,
+        true,
+        false,
+        false,
+        Some("References are validated against the exact session workspace.")
     ),
     command!(
         "help",
@@ -226,26 +237,81 @@ pub const COMMANDS: &[CommandSpec] = &[
         Some("Permission changes remain in the native Codex TUI.")
     ),
     command!(
+        "copy",
+        "Copy the latest assistant response",
+        "Local",
+        CommandSupport::ClientSide,
+        true,
+        true,
+        false,
+        false,
+        None
+    ),
+    command!(
+        "theme",
+        "Switch the local Pilot appearance",
+        "Local",
+        CommandSupport::ClientSide,
+        false,
+        true,
+        false,
+        false,
+        None
+    ),
+    command!(
+        "clear",
+        "Clear the local composer",
+        "Local",
+        CommandSupport::ClientSide,
+        false,
+        true,
+        false,
+        false,
+        None
+    ),
+    command!(
+        "pwd",
+        "Show this session workspace",
+        "Local",
+        CommandSupport::ClientSide,
+        true,
+        true,
+        false,
+        false,
+        None
+    ),
+    command!(
+        "stop",
+        "Interrupt the exact active turn",
+        "Session",
+        CommandSupport::ClientSide,
+        true,
+        true,
+        true,
+        true,
+        Some("Equivalent to the exact-turn interrupt control.")
+    ),
+    command!(
         "resume",
         "Resume a stored session",
         "Session",
-        CommandSupport::Unsupported,
+        CommandSupport::NativeRpc,
         false,
         true,
         true,
         true,
-        Some("Disabled: safe ownership and concurrent-writer guarantees are not established.")
+        None
     ),
     command!(
         "approve",
         "Answer a native approval request",
         "Security",
-        CommandSupport::Unsafe,
+        CommandSupport::ClientSide,
         true,
         true,
         true,
         true,
-        Some("Remote approval routing is not exposed; approvals remain fail-closed in Codex.")
+        Some("Only approvals originating on this authenticated Pilot connection can be answered; permission requests remain display-only.")
     ),
     command!(
         "init",
@@ -257,17 +323,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         true,
         true,
         Some("Requires a verified workspace-writing integration.")
-    ),
-    command!(
-        "mention",
-        "Reference a workspace file",
-        "Workspace",
-        CommandSupport::RequiresVerifiedIntegration,
-        true,
-        true,
-        false,
-        false,
-        Some("File references are not yet exposed by the safe web API.")
     ),
     command!(
         "config",
@@ -319,14 +374,14 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_and_resume_commands_are_not_native() {
+    fn resume_and_same_connection_approval_are_exposed() {
         assert_eq!(
             COMMANDS
                 .iter()
                 .find(|c| c.name == "resume")
                 .unwrap()
                 .support,
-            CommandSupport::Unsupported
+            CommandSupport::NativeRpc
         );
         assert_eq!(
             COMMANDS
@@ -334,7 +389,7 @@ mod tests {
                 .find(|c| c.name == "approve")
                 .unwrap()
                 .support,
-            CommandSupport::Unsafe
+            CommandSupport::ClientSide
         );
     }
 }

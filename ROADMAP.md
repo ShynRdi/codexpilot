@@ -8,7 +8,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
 | 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
-| 4 | Advanced Features | IN PROGRESS — version-matched native command slice implemented; P1/P2 capability gates remain |
+| 4 | Advanced Features | IN PROGRESS — Phase 4B high-value controls implemented; unloaded ownership and background delivery remain gated |
 | 5 | Open Source Release | Planned |
 
 ## Phase 0 — Technical Proof of Concept
@@ -23,7 +23,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 - [x] Discover stored and daemon-loaded sessions; preserve identity, group by exact cwd, expose unknown metadata.
 - [x] Verify live status, paginated history and attach to loaded thread.
 - [x] Verify task start, steer with expected turn ID, interrupt with exact turn ID, stale-turn rejection, and live events in the dedicated test thread.
-- [x] Ensure no automatic approval, reconnect/retry of writes, daemon restart or implicit offline resume. Explicit offline resume is refused because safe ownership checks are unavailable.
+- [x] Ensure no automatic approval, mutation retry, daemon restart or implicit resume. Explicit resume reconciles exact identity but does not claim daemon-wide ownership.
 - [x] Verify against target CLI version and document unsupported methods, recovery, approval routing, and limitations.
 
 ### Target-host evidence — 2026-11-30
@@ -50,8 +50,9 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Audit installed Codex CLI/app-server 0.173.0 and generate version-matched schemas.
 - [x] Add typed allow-listed command registry and searchable authenticated command palette.
 - [x] Add native model/reasoning discovery, future-turn settings, status/usage, compaction, plan mode, goals, rename, fork and review controls.
-- [x] Keep approvals fail-closed and offline resume disabled; document exact protocol and ownership limitations.
-- [ ] Add verified remote approval routing, file explorer/attachments, Git changes panel and background notifications after their security gates are demonstrated.
+- [x] Add same-connection command/file approval routing with exact request/thread/turn identity; permission and other-client requests remain fail-closed.
+- [x] Add bounded native image inputs, selected UTF-8 text fallback, workspace-safe native file listing/preview and read-only Git changes inspection.
+- [x] Add reconnect/reconciliation UI and extended typed command palette surfaces.
 - [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
 - Multi-host, hosted relay, task queue and alternative connection methods remain deferred.
 

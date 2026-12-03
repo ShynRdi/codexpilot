@@ -6,13 +6,13 @@ The Unix socket and Codex daemon are local, user-owned resources. CodexPilot now
 
 ## Approval and sandbox policy
 
-CodexPilot sends no approval response and does not alter approval policy, sandbox mode, permissions, remote-control state, or daemon configuration. Approval requests are surfaced as unhandled server requests so the native TUI or other authorized client remains responsible. Acceptance must never attach to an unrelated approval-pending session.
+CodexPilot can answer only recognized command-execution and file-change approval requests received on the same authenticated native connection that owns the Pilot-managed turn. It preserves the native request ID and exact thread/turn identity, accepts one offered `accept`, `decline` or `cancel` decision, removes the request before writing the response, and never retries after uncertain transport. Permission requests and approvals owned by another client are display-only and remain with that client. Approval policy, sandbox mode and daemon configuration are never changed.
 
 ## Mutation safety
 
 The client never retries mutations automatically. A timeout or disconnect is reported as an uncertain outcome. New-session creation and turn operations are explicit CLI actions. Existing loaded sessions are attached only by exact thread ID. Steering and interruption require the exact active turn ID observed for that thread, preventing stale controls from targeting a later turn.
 
-Unloaded-session resume is intentionally unsupported. Safe offline ownership and concurrent-writer checks are not established by the documented app-server API used here, so the client refuses the operation.
+Resume is explicit and exact-thread bound. A local in-flight lock, exact returned thread ID and loaded-list reconciliation prevent duplicate local resumes, but the protocol does not provide a daemon-wide ownership lock. The real disposable harness verified loaded-thread attachment through `thread/resume`; the installed daemon kept that thread globally loaded after `thread/unsubscribe`, so unloaded-session ownership remains unproven and is not represented as a PASS.
 
 ## Data handling
 
@@ -24,4 +24,4 @@ The local Unix socket is still a privileged control surface for the owning user.
 
 Caddy uses a persistent user-scoped storage directory for its locally managed CA and leaf keys. Only the public root certificate may be exported. The CA private key, leaf private key, pairing config and device token remain local and outside Git. Caddy's admin API is disabled, the proxy binds to one configured private interface, and no port-80 redirect listener is intentionally configured.
 
-The pairing code is printed only by the local service process. Do not put it in shell history, screenshots, issue comments or repository files. Cloud relay, Tailscale, public exposure, multi-host authorization and unattended approval routing remain out of scope.
+Temporary image inputs are restricted to validated JPEG/PNG/GIF/WebP bytes, three files and 6 MiB each; selected UTF-8 text formats are bounded to 512 KiB and are sent as explicitly labeled untrusted text, never executed. Workspace browsing derives its root from native thread metadata and rejects traversal, symlink escapes, sensitive names, non-regular oversized files and arbitrary absolute paths. The read-only Git panel uses a fixed executable, fixed arguments, isolated Git configuration and bounded output/time. The pairing code is printed only by the local service process. Do not put it in shell history, screenshots, issue comments or repository files. Cloud relay, Tailscale, public exposure, multi-host authorization and background push remain out of scope.
