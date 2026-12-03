@@ -14,9 +14,12 @@ use tokio::{
 };
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
+pub mod commands;
+
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_PAGE_COUNT: usize = 1_000;
 const MAX_PAGE_ITEMS: usize = 100_000;
+pub const CODEX_PROTOCOL_VERSION: &str = "0.173.0";
 
 struct Request {
     method: String,
@@ -415,6 +418,148 @@ impl Client {
             .map(|_| ())
     }
 
+    pub async fn compact_thread(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        self.require_loaded(id).await?;
+        self.rpc("thread/compact/start", json!({"threadId": id}))
+            .await
+    }
+
+    pub async fn set_thread_name(&self, id: &str, name: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        if name.trim().is_empty() || name.len() > 200 {
+            bail!("session name must contain 1–200 bytes");
+        }
+        self.require_loaded(id).await?;
+        self.rpc(
+            "thread/name/set",
+            json!({"threadId": id, "name": name.trim()}),
+        )
+        .await
+    }
+
+    pub async fn fork_thread(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        self.require_loaded(id).await?;
+        let result = self
+            .rpc(
+                "thread/fork",
+                json!({
+                    "threadId": id,
+                    "excludeTurns": true,
+                    "ephemeral": false,
+                    "attachToSource": false
+                }),
+            )
+            .await?;
+        if let Some(returned) = result["thread"]["id"].as_str() {
+            validate_identifier(returned, "forked thread")?;
+        }
+        Ok(result)
+    }
+
+    pub async fn thread_settings(&self, id: &str, patch: Value) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        if !patch.is_object() {
+            bail!("thread settings must be an object");
+        }
+        self.require_loaded(id).await?;
+        let mut params = patch;
+        params["threadId"] = json!(id);
+        self.rpc("thread/settings/update", params).await
+    }
+
+    pub async fn turn_settings(&self, id: &str, turn: &str, patch: Value) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        validate_identifier(turn, "turn")?;
+        if !patch.is_object() {
+            bail!("turn settings must be an object");
+        }
+        self.require_active_turn(id, turn).await?;
+        let mut params = patch;
+        params["threadId"] = json!(id);
+        params["turnId"] = json!(turn);
+        self.rpc("turn/settings/update", params).await
+    }
+
+    pub async fn goal_get(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        self.rpc("thread/goal/get", json!({"threadId": id})).await
+    }
+
+    pub async fn goal_set(&self, id: &str, params: Value) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        if !params.is_object() {
+            bail!("goal parameters must be an object");
+        }
+        self.require_loaded(id).await?;
+        let mut params = params;
+        params["threadId"] = json!(id);
+        params["origin"] = json!("user");
+        self.rpc("thread/goal/set", params).await
+    }
+
+    pub async fn goal_clear(&self, id: &str) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        self.require_loaded(id).await?;
+        self.rpc(
+            "thread/goal/clear",
+            json!({"threadId": id, "origin": "user"}),
+        )
+        .await
+    }
+
+    pub async fn review_start(&self, id: &str, target: Value) -> Result<Value> {
+        validate_identifier(id, "thread")?;
+        if !target.is_object() {
+            bail!("review target must be an object");
+        }
+        self.require_loaded(id).await?;
+        self.rpc(
+            "review/start",
+            json!({"threadId": id, "target": target, "delivery": "inline"}),
+        )
+        .await
+    }
+
+    pub async fn model_list(&self) -> Result<Value> {
+        self.pages("model/list", json!({"limit": 100}))
+            .await
+            .map(|data| json!({"data": data}))
+    }
+
+    pub async fn account_usage(&self, thread_id: Option<&str>) -> Result<Value> {
+        if let Some(thread_id) = thread_id {
+            validate_identifier(thread_id, "thread")?;
+        }
+        self.rpc(
+            "account/usage/read",
+            thread_id.map_or(Value::Null, |id| json!({"threadId": id})),
+        )
+        .await
+    }
+
+    pub async fn account_rate_limits(&self) -> Result<Value> {
+        self.rpc("account/rateLimits/read", Value::Null).await
+    }
+
+    pub async fn skills_list(&self, cwd: &Path) -> Result<Value> {
+        let cwd = cwd.to_str().context("workspace path is not valid UTF-8")?;
+        self.rpc("skills/list", json!({"cwds": [cwd], "forceReload": false}))
+            .await
+    }
+
+    pub async fn mcp_status(&self, thread_id: Option<&str>) -> Result<Value> {
+        if let Some(thread_id) = thread_id {
+            validate_identifier(thread_id, "thread")?;
+        }
+        self.rpc(
+            "mcpServerStatus/list",
+            thread_id.map_or_else(|| json!({}), |id| json!({"threadId": id})),
+        )
+        .await
+    }
+
     pub async fn start_turn(&self, id: &str, text: &str) -> Result<Value> {
         validate_identifier(id, "thread")?;
         validate_prompt(text)?;
@@ -474,6 +619,16 @@ impl Client {
             Some(active) => bail!("stale turn id; active turn is {active}"),
             None => bail!("active turn id has not been observed; refusing mutation"),
         }
+    }
+
+    async fn require_loaded(&self, id: &str) -> Result<()> {
+        if !self.is_connected() {
+            bail!("daemon connection is not available; refusing mutation");
+        }
+        if !self.loaded().await?.contains(id) {
+            bail!("thread is not loaded; refusing mutation");
+        }
+        Ok(())
     }
 
     fn set_active_turn(&self, thread_id: &str, turn_id: &str) {

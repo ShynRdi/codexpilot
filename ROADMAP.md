@@ -8,7 +8,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
 | 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
-| 4 | Advanced Features | Planned |
+| 4 | Advanced Features | IN PROGRESS — version-matched native command slice implemented; P1/P2 capability gates remain |
 | 5 | Open Source Release | Planned |
 
 ## Phase 0 — Technical Proof of Concept
@@ -47,7 +47,13 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - Alternative cloud/relay/Tailscale connection methods remain deferred; no hosted service or paid dependency is required.
 
 ## Phase 4 — Advanced Features
-- Multi-host, notifications, Git, task queue, usage, reconnect/reconciliation, durable event handling, and unloaded-session resume only after ownership and concurrent-writer guarantees exist.
+- [x] Audit installed Codex CLI/app-server 0.173.0 and generate version-matched schemas.
+- [x] Add typed allow-listed command registry and searchable authenticated command palette.
+- [x] Add native model/reasoning discovery, future-turn settings, status/usage, compaction, plan mode, goals, rename, fork and review controls.
+- [x] Keep approvals fail-closed and offline resume disabled; document exact protocol and ownership limitations.
+- [ ] Add verified remote approval routing, file explorer/attachments, Git changes panel and background notifications after their security gates are demonstrated.
+- [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
+- Multi-host, hosted relay, task queue and alternative connection methods remain deferred.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

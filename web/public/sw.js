@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v2-premium";
+const CACHE = "codexpilot-shell-v4-native";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {

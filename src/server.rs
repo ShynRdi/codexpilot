@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::broadcast;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
-use crate::{relevant_event, Client};
+use codexpilot::{commands, relevant_event, Client, CODEX_PROTOCOL_VERSION};
 
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
@@ -126,6 +126,31 @@ struct TextRequest {
     text: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct NameRequest {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsRequest {
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalRequest {
+    objective: Option<String>,
+    status: Option<String>,
+    token_budget: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewRequest {
+    target: String,
+    value: Option<String>,
+}
+
 pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     if options.tls_cert.is_some() != options.tls_key.is_some() {
         bail!("--tls-cert and --tls-key must be provided together");
@@ -205,11 +230,29 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/state", get(auth_state))
         .route("/auth/pair", post(pair))
         .route("/auth/revoke", post(revoke))
+        .route("/capabilities", get(capabilities))
+        .route("/models", get(models))
+        .route("/usage", get(usage))
+        .route("/skills", get(skills))
+        .route("/mcp", get(mcp))
         .route("/sessions", get(sessions).post(new_session))
         .route("/sessions/{thread}", get(read_session))
         .route("/sessions/{thread}/history", get(history))
         .route("/sessions/{thread}/attach", post(attach))
         .route("/sessions/{thread}/archive", post(archive))
+        .route("/sessions/{thread}/compact", post(compact))
+        .route("/sessions/{thread}/name", post(set_name))
+        .route("/sessions/{thread}/fork", post(fork))
+        .route("/sessions/{thread}/settings", post(thread_settings))
+        .route(
+            "/sessions/{thread}/goal",
+            get(goal_get).post(goal_set).delete(goal_clear),
+        )
+        .route("/sessions/{thread}/review", post(review))
+        .route(
+            "/sessions/{thread}/turns/{turn}/settings",
+            post(turn_settings),
+        )
         .route("/sessions/{thread}/turns", post(start_turn))
         .route("/sessions/{thread}/turns/{turn}/steer", post(steer))
         .route("/sessions/{thread}/turns/{turn}/interrupt", post(interrupt))
@@ -233,6 +276,15 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
 
 async fn health() -> Json<Value> {
     Json(json!({"ok": true, "service": "codexpilot"}))
+}
+
+async fn capabilities() -> Json<Value> {
+    Json(json!({
+        "codexProtocolVersion": CODEX_PROTOCOL_VERSION,
+        "commands": commands::registry(),
+        "offlineResume": {"supported": false, "reason": "Safe ownership and concurrent-writer guarantees are not established."},
+        "remoteApproval": {"supported": false, "reason": "Approval requests remain fail-closed in the native Codex client."}
+    }))
 }
 
 async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
@@ -346,6 +398,69 @@ async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     })
 }
 
+async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .model_list()
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn usage(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let thread = query.get("thread").map(String::as_str);
+    let usage = state
+        .client
+        .account_usage(thread)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    let rates = state
+        .client
+        .account_rate_limits()
+        .await
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"usage": usage, "rateLimits": rates})))
+}
+
+async fn skills(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let thread = query
+        .get("thread")
+        .ok_or_else(|| ApiError::bad_request("thread is required"))?;
+    let session = state
+        .client
+        .read(thread)
+        .await
+        .map_err(|_| ApiError::bad_request("session is unavailable"))?;
+    let cwd = session["cwd"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("session has no workspace"))?;
+    state
+        .client
+        .skills_list(FsPath::new(cwd))
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn mcp(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let thread = query.get("thread").map(String::as_str);
+    state
+        .client
+        .mcp_status(thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
 async fn read_session(
     State(state): State<AppState>,
     Path(thread): Path<String>,
@@ -410,6 +525,179 @@ async fn archive(
         .await
         .map(|_| Json(json!({"archived": true})))
         .map_err(|_| ApiError::bad_request("session could not be archived"))
+}
+
+async fn compact(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .compact_thread(&thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("compaction was refused"))
+}
+
+async fn set_name(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    Json(body): Json<NameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .set_thread_name(&thread, &body.name)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("session name was refused"))
+}
+
+async fn fork(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .fork_thread(&thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("fork was refused"))
+}
+
+async fn thread_settings(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    Json(body): Json<SettingsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let selected_model = body.model.clone();
+    let selected_effort = body.effort.clone();
+    let mut patch = serde_json::Map::new();
+    if let Some(model) = selected_model
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+    {
+        patch.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = selected_effort
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+    {
+        patch.insert("effort".into(), json!(effort));
+    }
+    if let Some(mode) = body.mode {
+        if !matches!(mode.as_str(), "plan" | "default") {
+            return Err(ApiError::bad_request("unsupported collaboration mode"));
+        }
+        let model = selected_model.ok_or_else(|| {
+            ApiError::bad_request("model is required when selecting a collaboration mode")
+        })?;
+        patch.insert("collaborationMode".into(), json!({"mode": mode, "settings": {"model": model, "reasoning_effort": selected_effort}}));
+    }
+    if patch.is_empty() {
+        return Err(ApiError::bad_request("no supported settings were provided"));
+    }
+    state
+        .client
+        .thread_settings(&thread, Value::Object(patch))
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("session settings were refused"))
+}
+
+async fn turn_settings(
+    State(state): State<AppState>,
+    Path((thread, turn)): Path<(String, String)>,
+    Json(body): Json<SettingsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let mut patch = serde_json::Map::new();
+    if let Some(model) = body.model {
+        patch.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = body.effort {
+        patch.insert("effort".into(), json!(effort));
+    }
+    if patch.is_empty() {
+        return Err(ApiError::bad_request(
+            "no supported turn settings were provided",
+        ));
+    }
+    state
+        .client
+        .turn_settings(&thread, &turn, Value::Object(patch))
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("active turn settings were refused"))
+}
+
+async fn goal_get(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .goal_get(&thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("goal is unavailable"))
+}
+
+async fn goal_set(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    Json(body): Json<GoalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body
+        .objective
+        .as_deref()
+        .is_some_and(|value| value.len() > 65_536)
+    {
+        return Err(ApiError::bad_request("goal objective is too long"));
+    }
+    let params = json!({"objective": body.objective, "status": body.status, "tokenBudget": body.token_budget});
+    state
+        .client
+        .goal_set(&thread, params)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("goal update was refused"))
+}
+
+async fn goal_clear(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .client
+        .goal_clear(&thread)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("goal clear was refused"))
+}
+
+async fn review(
+    State(state): State<AppState>,
+    Path(thread): Path<String>,
+    Json(body): Json<ReviewRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let target = match body.target.as_str() {
+        "uncommittedChanges" => json!({"type": "uncommittedChanges"}),
+        "baseBranch" => {
+            json!({"type": "baseBranch", "branch": body.value.ok_or_else(|| ApiError::bad_request("base branch is required"))?})
+        }
+        "commit" => {
+            json!({"type": "commit", "sha": body.value.ok_or_else(|| ApiError::bad_request("commit is required"))?})
+        }
+        "custom" => {
+            json!({"type": "custom", "instructions": body.value.ok_or_else(|| ApiError::bad_request("review instructions are required"))?})
+        }
+        _ => return Err(ApiError::bad_request("unsupported review target")),
+    };
+    state
+        .client
+        .review_start(&thread, target)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("review was refused"))
 }
 
 async fn start_turn(

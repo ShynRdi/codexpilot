@@ -4,6 +4,8 @@ CodexPilot is a self-hosted, single-user mobile PWA for the existing Codex CLI a
 
 Phase 0 and Phase 1 are complete. Phase 2/direct-access Phase 3 implementation is on the development branch and remains subject to the live HTTPS/iPhone gate. Unloaded-session resume is intentionally deferred to Phase 4 because the documented protocol does not provide safe ownership and concurrent-writer guarantees.
 
+The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, and read-only skills/MCP metadata. See [the Phase 4 audit](docs/PHASE_04_REPORT.md).
+
 ## Run the application
 
 Keep the existing Codex daemon and TUI running. Build the frontend and release binary, then start the one service:
@@ -53,3 +55,5 @@ scripts/verify-pwa.sh
 ```
 
 `--socket PATH` or `CODEXPILOT_SOCKET` overrides the existing daemon socket. Use only disposable workspaces for mutating verification. See [ROADMAP](ROADMAP.md), [acceptance](docs/ACCEPTANCE.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), and [Phase 0/1 report](docs/PHASE_01_REPORT.md). Cloud relay, Tailscale, hosted deployment, multi-host operation, and other alternative connection methods are deferred.
+
+Native safety limits are deliberate: stored-session resume, remote approval responses, global Codex configuration changes, arbitrary shell execution, file uploads, and background push notifications are not exposed. All uncertain mutations require reconciliation rather than automatic retry, and native approvals remain with the Codex TUI.
