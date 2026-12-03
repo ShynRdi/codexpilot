@@ -220,6 +220,7 @@ function Conversation({ session, commands, onBack, onToast, onRefresh }: { sessi
   const loadApprovals = useCallback(async () => { if (!session.loadedOnDaemon) { setApprovals([]); return; } try { const data = await api<{ approvals: ApprovalRequest[] }>(`/sessions/${encodeURIComponent(threadId)}/approvals`); setApprovals(data.approvals || []); } catch { setApprovals([]); } }, [session.loadedOnDaemon, threadId]);
   useEffect(() => { setLive(undefined); setActiveTurn(""); setStream(""); setActivities([]); setApprovals([]); shouldStick.current = true; void load(); void loadApprovals(); }, [load, loadApprovals]);
   useEffect(() => () => attachmentsRef.current.forEach((attachment) => URL.revokeObjectURL(attachment.url)), []);
+  useEffect(() => { if (fileInputRef.current) fileInputRef.current.accept = "image/jpeg,image/png,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json"; }, []);
   useEffect(() => {
     if (!session.loadedOnDaemon) return;
     let closed = false; let retryTimer: number | undefined; let delay = 500; let socket: WebSocket | undefined;
