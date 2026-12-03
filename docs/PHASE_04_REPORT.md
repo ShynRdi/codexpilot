@@ -62,3 +62,30 @@ Phase 4C adds a centralized authenticated approval inbox, bounded Quick Find for
 The test inventory was reconciled before implementation. Commit `f52fd60` contained 13 unit/binary tests plus 7 mock integration tests (20 total). The merged Phase 4B commit `fb56c9d` contains 17 unit/binary tests plus the same 7 mock integration tests (24 total). No tests were removed or accidentally excluded; the reported change from 20 to 17 compared unit/binary tests with the earlier all-in total. Phase 4C preserves that coverage and adds focused checks during the final validation run.
 
 Phase 4C does not claim safe unloaded-session recovery: the 0.173.0 daemon still does not provide a daemon-wide loaded-thread ownership or explicit unload guarantee. Reliable background Web Push and multi-device authentication remain deferred. Existing device credentials, HTTPS, Caddy and native daemon state are preserved.
+
+## iOS UI release-gate fix
+
+Date: 2026-12-04. This focused fix addresses defects found during physical iPhone PWA use without changing the backend protocol, authentication, HTTPS, Caddy configuration, native daemon, or device credentials.
+
+Confirmed root causes:
+
+- The version-matched `ModelListResponse` exposes `supportedReasoningEfforts` as objects (`reasoningEffort` and `description`), but the old selector rendered each object with `String()`, producing `[object Object]` and invalid settings values.
+- Long native titles, paths, previews, and code identifiers were allowed to size implicit grid/flex tracks. Several nested list tracks therefore became wider than the mobile viewport.
+- Mobile screen padding and nested scrolling did not reserve one consistent safe-area-aware bottom region, and the model dialog did not have a bounded internal list with a persistent action footer.
+
+Fixes delivered:
+
+- Added a typed, version-matched model catalog normalizer with exact model and reasoning identifiers, native defaults, descriptions, compatibility reconciliation, and malformed-value rejection.
+- Replaced the model selector with a searchable, compact picker and accessible reasoning options. The future-turn request is validated and sends native values such as `{ "model": "gpt-5.2", "effort": "high" }`.
+- Added structural `min-width: 0`, `minmax(0, 1fr)`, wrapping, truncation, bounded code scrolling, and responsive width constraints across session, activity, workspace, approval, notification, queue, attachment, conversation, and dialog surfaces.
+- Made the mobile screen bottom inset safe-area-aware, kept the bottom navigation reachable, and bounded the model dialog to the dynamic viewport with a sticky action footer.
+- Bumped the service-worker shell cache to `codexpilot-shell-v7-ios-ui`.
+
+Automated evidence:
+
+- `./node_modules/.bin/tsc --noEmit`: PASS.
+- `corepack npm run build`: PASS.
+- `corepack npm run test:responsive`: PASS at 320, 375, 390, 402, 414, 430, mobile landscape (844×390), tablet (768×1024), and desktop (1280×900) using Chromium. The fixture uses long session/path/message/code data, structured native reasoning objects, and asserts page width, descendant bounds, critical controls, rendered labels, and the exact outgoing model/settings payload.
+- WebKit was not installed on the Debian host, so no WebKit PASS is claimed. Physical iPhone verification remains an operator gate.
+
+The screenshot harness produced local inspection artifacts for the authenticated conversation, model picker, and desktop layout. These artifacts are intentionally outside the repository and contain only disposable fixture data. The remaining physical check is to reload the installed PWA once so it receives the new shell cache, then verify the model picker and final settings scroll on the already trusted/paired device; no re-pairing or certificate change is required.
