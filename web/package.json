@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "dev": "vite"
+    "dev": "vite",
+    "test:responsive": "node scripts/responsive-regression.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

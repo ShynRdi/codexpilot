@@ -46,3 +46,27 @@ Then open the same trusted HTTPS URL in iPhone Safari, enter pairing if needed, 
 The selected direct listener is configured outside Git through Caddy's user service: Caddy listens only on the operator-selected private interface and proxies to loopback Rust. On the target host, Caddy's locally managed CA issued a leaf certificate whose critical SAN is the confirmed private IP. `curl --cacert <public-root.crt> https://<private-ip>:8443/healthz` returned the service health document; the protected sessions endpoint returned 401 without pairing; and the HTTPS WebSocket upgrade path also returned 401 without pairing. Caddy and CodexPilot are both enabled user services.
 
 The physical iPhone gate remains manual: transfer only the public root certificate, verify the recorded SHA-256 fingerprint, install the profile, enable full trust for the root in iOS settings, connect the existing VPN, pair the device, and add the HTTPS URL to the Home Screen. This is not claimed as completed without the operator's device.
+
+## Phase 4C focused checks
+
+After a release build, the focused checks are:
+
+```sh
+corepack npm --prefix web run build
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+git diff --check
+```
+
+The Phase 4C UI surfaces are conservative: Approval Center is read/navigation-only until the exact conversation connection owns the request; Quick Find searches live sessions and the allow-listed command registry without indexing transcripts; the local queue requires an explicit per-item Run once action and stops on uncertainty; foreground notices are status-only and local. Do not claim unloaded-session recovery, reliable background push, or multi-device authentication without new native and device evidence.
+
+## iOS UI release-gate regression
+
+The focused frontend regression command is:
+
+```sh
+corepack npm --prefix web run test:responsive
+```
+
+It serves the production build with disposable authenticated fixtures and checks page-level horizontal bounds, overflowing descendants, critical control bounds, screen navigation, the structured reasoning-effort display, and the exact future-turn settings request. The checked Chromium matrix is 320, 375, 390, 402, 414, 430, mobile landscape, tablet, and desktop. WebKit is not installed on the Debian validation host; physical iPhone verification is therefore reported separately and is not inferred from Chromium.

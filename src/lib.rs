@@ -302,6 +302,19 @@ impl Client {
             .unwrap_or_default()
     }
 
+    pub fn all_pending_approvals(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .map(|state| {
+                state
+                    .pending_approvals
+                    .values()
+                    .map(approval_event)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub async fn respond_approval(
         &self,
         request_id: Value,

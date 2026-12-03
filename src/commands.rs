@@ -292,6 +292,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         Some("Equivalent to the exact-turn interrupt control.")
     ),
     command!(
+        "queue",
+        "Manage this session's manual local task queue",
+        "Productivity",
+        CommandSupport::ClientSide,
+        true,
+        true,
+        false,
+        false,
+        Some("Queued tasks are stored locally and execute only after explicit confirmation.")
+    ),
+    command!(
         "resume",
         "Resume a stored session",
         "Session",
@@ -391,5 +402,16 @@ mod tests {
                 .support,
             CommandSupport::ClientSide
         );
+    }
+
+    #[test]
+    fn queue_is_explicitly_local_and_non_mutating() {
+        let queue = COMMANDS
+            .iter()
+            .find(|command| command.name == "queue")
+            .unwrap();
+        assert_eq!(queue.support, CommandSupport::ClientSide);
+        assert!(!queue.mutating);
+        assert!(queue.limitation.unwrap().contains("explicit confirmation"));
     }
 }
