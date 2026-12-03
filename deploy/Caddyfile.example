@@ -1,0 +1,15 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	storage file_system {$CODEXPILOT_CADDY_DATA}
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$CODEXPILOT_HTTPS_ADDR} {
+	bind {$CODEXPILOT_HTTPS_BIND}
+	tls internal
+	reverse_proxy 127.0.0.1:8787
+}

@@ -2,7 +2,7 @@
 
 ## Trust boundary
 
-The Unix socket and Codex daemon are local, user-owned resources. CodexPilot does not bind a network listener, expose an HTTP API, start or restart the daemon, read the Codex state database directly, scrape terminal output, or execute shell commands on behalf of a session.
+The Unix socket and Codex daemon are local, user-owned resources. CodexPilot now has one optional HTTP(S) listener for the authenticated PWA, but it binds loopback by default, never exposes the raw daemon, and never executes shell commands on behalf of a session. A private-interface bind is an explicit operator configuration choice.
 
 ## Approval and sandbox policy
 
@@ -20,4 +20,8 @@ Session output can include prompts, responses, file paths, and approval details.
 
 ## Remaining risks
 
-The local Unix socket is still a privileged control surface for the owning user. A malicious same-user process could impersonate or observe a client. Remote access, pairing, authentication, authorization, audit logging, and revocation are Phase 3 work and must not be added implicitly during Phase 0/1.
+The local Unix socket is still a privileged control surface for the owning user. A malicious same-user process could impersonate or observe a client. The PWA uses a mode-0600 pairing configuration, an HttpOnly SameSite cookie or explicit bearer token, pairing rate limiting, same-origin checks for browser mutations, security response headers, no-store API responses, exact thread/turn validation and device-token revocation. When TLS terminates at the configured Caddy reverse proxy, `CODEXPILOT_SECURE_COOKIES=true` makes the backend emit Secure cookies even though its daemon-facing listener remains HTTP loopback. Service-worker caching is restricted to static shell assets; API responses and conversations are never cached. Direct HTTP on a private address is authenticated but is not trusted HTTPS and must not be represented as complete iPhone PWA acceptance.
+
+Caddy uses a persistent user-scoped storage directory for its locally managed CA and leaf keys. Only the public root certificate may be exported. The CA private key, leaf private key, pairing config and device token remain local and outside Git. Caddy's admin API is disabled, the proxy binds to one configured private interface, and no port-80 redirect listener is intentionally configured.
+
+The pairing code is printed only by the local service process. Do not put it in shell history, screenshots, issue comments or repository files. Cloud relay, Tailscale, public exposure, multi-host authorization and unattended approval routing remain out of scope.

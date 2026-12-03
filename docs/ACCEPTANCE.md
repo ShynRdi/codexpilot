@@ -26,3 +26,23 @@ The new-session command is explicit and may be used to prepare a disposable sess
 
 ## Evidence
 Record date, CLI version, build/test outcomes, method names, PASS/FAIL, and redacted thread ID consistency in a local report. Do not commit real paths, prompts, socket tokens, raw events, or actual session IDs. Only update ROADMAP after passing tests. Offline resume is deliberately deferred to Phase 4 because ownership and concurrent-writer guarantees are unavailable; this is a scope decision, not implemented functionality.
+
+## PWA and direct-access acceptance
+
+The production frontend is built with `corepack npm --prefix web run build` and served by the Rust release binary with `codexpilot serve`. `scripts/verify-pwa.sh` checks health, pairing, authenticated discovery, exact workspace grouping and, with `CODEXEXPILOT_PWA_TASK_TEST=1`, creates a 0700 disposable workspace/session, submits one harmless task through the HTTP API, reads completion history, and archives only that exact thread.
+
+The remaining operator gate is consolidated:
+
+```sh
+CODEXPILOT_BASE_URL=https://WORKSTATION_NAME_OR_PRIVATE_IP \
+CODEXPILOT_PAIRING_CODE=PAIRING_CODE_FROM_LOCAL_SERVICE \
+CODEXEXPILOT_PWA_TASK_TEST=1 scripts/verify-pwa.sh
+```
+
+Then open the same trusted HTTPS URL in iPhone Safari, enter pairing if needed, confirm real discovery/history, use only a disposable workspace for a task, verify streaming/steering/interruption, and use Share → Add to Home Screen. Plain HTTP on a private IP or an untrusted self-signed certificate is not a PASS. The operator must verify the selected private interface and VPN route; no firewall or VPN setting was changed.
+
+## Direct HTTPS evidence
+
+The selected direct listener is configured outside Git through Caddy's user service: Caddy listens only on the operator-selected private interface and proxies to loopback Rust. On the target host, Caddy's locally managed CA issued a leaf certificate whose critical SAN is the confirmed private IP. `curl --cacert <public-root.crt> https://<private-ip>:8443/healthz` returned the service health document; the protected sessions endpoint returned 401 without pairing; and the HTTPS WebSocket upgrade path also returned 401 without pairing. Caddy and CodexPilot are both enabled user services.
+
+The physical iPhone gate remains manual: transfer only the public root certificate, verify the recorded SHA-256 fingerprint, install the profile, enable full trust for the root in iOS settings, connect the existing VPN, pair the device, and add the HTTPS URL to the Home Screen. This is not claimed as completed without the operator's device.

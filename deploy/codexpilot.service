@@ -1,0 +1,17 @@
+[Unit]
+Description=CodexPilot local session web control
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Work/codexpilot
+ExecStart=%h/Work/codexpilot/target/release/codexpilot serve
+EnvironmentFile=-%h/.config/codexpilot/codexpilot.env
+Environment=HOME=%h
+Environment=CODEX_HOME=%h/.codex
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

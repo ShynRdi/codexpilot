@@ -6,9 +6,9 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 |---|---|---|
 | 0 | Technical Proof of Concept | PASS — disposable real-host two-client acceptance complete |
 | 1 | Core Engine | PASS — automated and real-host lifecycle gates complete |
-| 2 | Mobile PWA | Planned |
-| 3 | Remote Access & Security | Planned |
-| 4 | Advanced Features | Planned |
+| 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
+| 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
+| 4 | Advanced Features | IN PROGRESS — version-matched native command slice implemented; P1/P2 capability gates remain |
 | 5 | Open Source Release | Planned |
 
 ## Phase 0 — Technical Proof of Concept
@@ -33,13 +33,27 @@ Operator log, Debian 13, Codex CLI/app-server 0.172.0, initial source commit `81
 Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests PASS; concurrent request correlation, notification interleaving, cursor-loop protection, RPC errors, identity checks, explicit new-thread behavior, stale-turn refusal, malformed transport, clean disconnect, no retry after an uncertain mutation response, and fail-closed server requests are covered. The disposable real-host harness passed on the hardened PR: explicit creation, loaded discovery, bootstrap, exact cross-client attachment, completed output, bidirectional events, exact steer, exact interrupt with interrupted completion, stale-turn rejection, observer disconnect with original-client availability, and read-only legacy history. `thread/start` zero-turn cross-client resume is rejected by the 0.172.0 daemon, so the harness bootstraps one harmless completed turn before attachment; this is documented rather than hidden. Unloaded-session resume remains intentionally refused and is deferred to Phase 4. See docs/PHASE_01_REPORT.md.
 
 ## Phase 2 — Mobile PWA
-- Axum API boundary and authenticated event stream, React/TypeScript/Vite PWA, responsive directory/session dashboard, chat and task controls, history and diffs. No remote exposure until security gate.
+- [x] Axum API boundary and authenticated, exact-thread WebSocket event stream.
+- [x] React/TypeScript/Vite/Tailwind PWA with manifest, standalone metadata, service worker and application icons.
+- [x] Responsive directory/session dashboard, history, markdown/code messages, tool activity, task send, exact-turn steer and interrupt, stored-history read-only state.
+- [x] Single Rust service serves the compiled frontend and proxies only documented daemon operations.
+- [ ] Real iPhone Safari acceptance over the selected VPN interface and trusted HTTPS certificate.
 
 ## Phase 3 — Remote Access & Security
-- Private transport, HTTPS, pairing/authentication, scoped access, approval handling, audit and revocation, threat model and abuse tests. Never expose raw daemon or bypass native approvals.
+- [x] Loopback-by-default binding, explicit private-interface configuration, pairing authentication, authenticated API/WebSocket, same-origin mutation checks, rate limiting, revocation, security headers and minimal audit events.
+- [x] Native approval routing remains fail-closed; raw daemon and shell endpoints are not exposed.
+- [x] Operator-selected private interface, trusted local-CA reverse proxy, IP-SAN verification and persistent HTTPS service.
+- [ ] Physical iPhone root trust, VPN reachability, pairing and Add to Home Screen acceptance.
+- Alternative cloud/relay/Tailscale connection methods remain deferred; no hosted service or paid dependency is required.
 
 ## Phase 4 — Advanced Features
-- Multi-host, notifications, Git, task queue, usage, reconnect/reconciliation, durable event handling, and unloaded-session resume only after ownership and concurrent-writer guarantees exist.
+- [x] Audit installed Codex CLI/app-server 0.173.0 and generate version-matched schemas.
+- [x] Add typed allow-listed command registry and searchable authenticated command palette.
+- [x] Add native model/reasoning discovery, future-turn settings, status/usage, compaction, plan mode, goals, rename, fork and review controls.
+- [x] Keep approvals fail-closed and offline resume disabled; document exact protocol and ownership limitations.
+- [ ] Add verified remote approval routing, file explorer/attachments, Git changes panel and background notifications after their security gates are demonstrated.
+- [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
+- Multi-host, hosted relay, task queue and alternative connection methods remain deferred.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.
