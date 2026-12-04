@@ -8,7 +8,7 @@ Status: final publication-gate preparation on a follow-up branch from merged PR 
 - Rust: 44 tests passed (16 library, 21 server, 7 mock Unix-socket integration); `cargo fmt`, locked Clippy and locked release build passed.
 - Frontend: TypeScript, Vite production build, public JavaScript syntax, built JavaScript syntax, 11/11 push scenarios, real Chromium Service Worker lifecycle and 11/11 responsive Chromium states passed.
 - Npm advisory query: `0 vulnerabilities` at validation time.
-- Final release artifact after the security remediation: `codexpilot-v1.0.0-linux-x86_64.tar.gz`, 5,838,030 bytes, SHA-256 `5243bc419c77da085d4184b06bcea4f4c2e01eeb44cc6f38c4db774cf70e23a6`.
+- Final release artifact after the security remediation: `codexpilot-v1.0.0-linux-x86_64.tar.gz`, 5,836,661 bytes, SHA-256 `59b660babcb48cd53eee936c0b1b8e77ed44fc2b205fb165910bbc7251f2ab07`.
 - `release-manifest.json`, `LICENSE`, `NOTICE`, release notes and third-party metadata are included. Archive verification, extraction-safety checks, clean isolated install, repeat install, version output, invalid-checksum rejection, synthetic service lifecycle, state preservation and purge refusal passed.
 - `codexpilot --version`, `doctor`, lifecycle command surface, checksum installer and portable user service template are implemented. The live deployment was not replaced or restarted.
 
