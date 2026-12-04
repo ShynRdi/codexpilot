@@ -6,8 +6,13 @@ scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 prefix="$root/opt"; bindir="$root/bin"; service_dir="$root/service"; config="$root/state/config.json"; mkdir -p "$(dirname "$config")"
 "$scripts_dir/install.sh" --artifact "$archive" --checksums "$checksums" --prefix "$prefix" --bin-dir "$bindir" --service-dir "$service_dir" --no-service
 printf '%s\n' '{"synthetic":"preserve-me"}' > "$config"
+# Simulate an older installed layout before the in-place upgrade.
+printf '%s\n' '0.9.0' > "$prefix/current/VERSION"
+printf '%s\n' 'legacy-marker' > "$prefix/current/legacy-marker"
 "$scripts_dir/install.sh" --artifact "$archive" --checksums "$checksums" --prefix "$prefix" --bin-dir "$bindir" --service-dir "$service_dir" --no-service
 test "$(cat "$config")" = '{"synthetic":"preserve-me"}'
+test "$(cat "$prefix/current/VERSION")" = '1.0.0'
+test ! -e "$prefix/current/legacy-marker"
 fake="$root/fake"; mkdir -p "$fake"
 cat > "$fake/systemctl" <<'EOF'
 #!/usr/bin/env bash
