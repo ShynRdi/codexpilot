@@ -9,11 +9,11 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
 | 4 | Advanced Features | IN PROGRESS — Phase 4C reliability/productivity controls implemented; unloaded ownership and background delivery remain gated |
-| 4F | Intelligence & Observability | IN PROGRESS — native telemetry, local analytics, usage center and host/productivity observability |
+| 4F | Intelligence & Observability | IMPLEMENTED — native telemetry, local analytics, usage center and host/productivity observability; physical Usage visual acceptance remains separately tracked |
 | 4G | Engineering Productivity | IMPLEMENTED — local prompt library, durable manual workflows, read-only GitHub metadata, shortcuts and productivity navigation; agent hierarchy remains protocol-limited |
 | 4G.1 | Productivity Completion | IMPLEMENTED — read-only GitHub PR/CI metadata, exact-thread manual workflow steps, durable checkpoints, exact Quick Find navigation and version-matched native agent audit; physical/device gates remain separate |
-| 4H | Connected Ecosystem | IN PROGRESS — multi-device trust, direct host directory and conservative notification subscription support; physical push delivery and unified multi-host control remain gated |
-| 4I | Final Quality Gate | Planned — security, performance, mobile regression and release-readiness evidence |
+| 4H | Connected Ecosystem | IMPLEMENTED — multi-device trust, direct host directory and standards-based Web Push; closed-PWA/native-event evidence and unified multi-host control remain gated/deferred |
+| 4I | Final Quality Gate | IN PROGRESS — security remediation, release matrix, performance evidence and deployment validation on the focused quality-gate branch |
 | 5 | Open Source Release | Planned — begins only after Phase 4I approval |
 
 ## Phase 0 — Technical Proof of Concept
