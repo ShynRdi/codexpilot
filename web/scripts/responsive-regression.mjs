@@ -167,6 +167,8 @@ const server = createServer(async (request, response) => {
   if (url.pathname === "/api/auth/devices") return json(response, { devices: [{ id: "fixture-device", name: "Fixture iPhone", createdAt: 1796342400, lastSeen: 1796342400, current: true }], limit: 8 });
   if (url.pathname === "/api/host") return json(response, { hostId: "fixture-host", hostName: "Fixture workstation", codexProtocolVersion: "0.173.0", secureOrigin: true });
   if (url.pathname === "/api/auth/security-events") return json(response, { events: [{ event: "device_paired", at: 1796342400, deviceId: "fixture-device" }] });
+  if (url.pathname === "/api/auth/push/status") return json(response, { supported: true, secureOrigin: true, vapid: { configured: true, subjectConfigured: true, publicKey: "fixture-public-key" }, subscription: { subscribed: false }, preferences: { enabled: true, completed: true, failed: true, approval: true, goal: true, usage: true } });
+  if (url.pathname === "/api/auth/push/preferences") return json(response, { preferences: { enabled: true, completed: true, failed: true, approval: true, goal: true, usage: true } });
   if (url.pathname === "/api/sessions") return json(response, { workspaces });
   if (url.pathname === "/api/capabilities") return json(response, { commands: [] });
   if (url.pathname === "/api/models") return json(response, models);

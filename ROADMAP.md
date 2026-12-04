@@ -61,7 +61,7 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Add centralized same-connection approval inbox, bounded Quick Find, per-session draft preservation and a manual local task queue with explicit one-shot execution.
 - [x] Add foreground status-change notifications with local deduplication; no sensitive content is sent outside the authenticated application.
 - [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
-- [ ] Verify reliable background Web Push and multi-device authentication before exposing either capability.
+- [x] Implement opt-in standards-based Web Push sender with persistent VAPID keys, strict endpoint policy and generic native-event payloads; physical delivery remains an operator gate.
 - Multi-host, hosted relay, automatic task queues and alternative connection methods remain deferred.
 
 ## Phase 4F — Intelligence & Observability
@@ -103,7 +103,7 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Add authenticated device management, additional-device pairing, individual revocation, revoke-other and explicit revoke-all operations.
 - [x] Close authenticated event WebSockets after device revocation and keep native Codex turns independent from browser trust changes.
 - [x] Add persistent host identity metadata and a local host directory that switches direct HTTPS origins without proxying or sharing credentials.
-- [x] Add authenticated, allow-listed push subscription storage and a privacy-preserving service-worker notification handler; delivery remains experimental until VAPID and physical iPhone delivery are verified.
+- [x] Add authenticated, allow-listed push subscription storage, persistent VAPID key management, encrypted generic server-side event delivery and a privacy-preserving service-worker handler; physical iPhone delivery remains an operator gate.
 - [x] Add device, host, connectivity, notification and security-activity UI surfaces while preserving the existing premium mobile layout.
 - [x] Add focused migration, credential isolation, pairing, endpoint validation and existing regression coverage.
 - [ ] Verify additional-device pairing and revocation on the deployed iPhone, physical closed-PWA push delivery, and any second real host; these remain operator gates.
