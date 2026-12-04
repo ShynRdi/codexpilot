@@ -36,3 +36,13 @@ performance passes.
 No performance bottleneck requiring a code change was demonstrated. The
 application retains bounded pagination, bounded subprocesses, bounded push
 concurrency and bounded telemetry retention.
+
+## Phase 5 release-preparation measurements
+
+The v1.0.0 package build produced a 5,832,919-byte Linux x86_64 archive in
+the isolated release workspace. Archive verification, checksum verification,
+two local installer runs and invalid-checksum rejection passed. A read-only
+runtime benchmark was attempted against the default loopback health endpoint,
+but no CodexPilot service was active in the release-preparation environment;
+the refused connection is recorded rather than converted into a performance
+number. No native daemon or model request was made for this benchmark.

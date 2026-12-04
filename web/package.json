@@ -1,10 +1,11 @@
 {
   "name": "codexpilot-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "build": "vite build",
+    "typecheck": "tsc --noEmit",
     "dev": "vite",
     "test:responsive": "node scripts/responsive-regression.mjs",
     "test:push": "node scripts/push-subscription-regression.mjs",

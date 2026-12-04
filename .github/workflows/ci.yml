@@ -18,8 +18,14 @@ jobs:
           node-version: 20
       - run: find web/public -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
       - run: corepack npm --prefix web ci --ignore-scripts
+      - run: corepack npm --prefix web run typecheck
       - run: corepack npm --prefix web run build
       - run: find web/dist -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
+      - run: node --check web/public/sw.js
+      - run: node --check web/dist/sw.js
+      - run: corepack npm --prefix web run test:push
+      - run: corepack npm --prefix web run test:service-worker
+      - run: corepack npm --prefix web run test:responsive
       - run: cargo fmt --all -- --check
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings

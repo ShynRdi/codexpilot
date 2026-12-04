@@ -2,7 +2,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use codexpilot::{is_server_request, relevant_event, Client};
 use serde_json::Value;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod server;
@@ -22,7 +27,7 @@ enum Command {
     /// List stored and live sessions, grouped by exact cwd.
     Sessions,
     /// Read one session without loading it.
-    Status { thread: String },
+    Status { thread: Option<String> },
     /// Read paginated history, newest turn first.
     History { thread: String },
     /// Attach only to a thread already loaded on this daemon.
@@ -35,6 +40,20 @@ enum Command {
     },
     /// Explicitly archive one exact thread, intended for disposable cleanup.
     Archive { thread: String },
+    /// Start the CodexPilot user service. Never starts the native Codex daemon.
+    Start,
+    /// Stop the CodexPilot user service. Native Codex is not touched.
+    Stop,
+    /// Restart only the CodexPilot user service.
+    Restart,
+    /// Inspect local installation readiness without exposing secrets.
+    Doctor,
+    /// Print the local operator's current one-time pairing code, if available.
+    Pair,
+    /// Update is intentionally explicit and artifact-driven; no remote script is executed.
+    Update,
+    /// Stop CodexPilot and preserve user data. Purging requires a separately reviewed procedure.
+    Uninstall,
     /// Serve the authenticated mobile web application and proxy the existing daemon.
     Serve {
         /// TCP address. Loopback is the safe default; choose a private interface explicitly for LAN/VPN use.
@@ -63,6 +82,9 @@ fn output(v: &Value) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if is_management(&args.command) {
+        return management_command(&args.command).await;
+    }
     let path = match args.socket {
         Some(path) => path,
         None => {
@@ -82,7 +104,9 @@ async fn main() -> Result<()> {
             serde_json::json!({"handshake":"ok","loadedIds":client.loaded().await?})
         ),
         Command::Sessions => output(&client.sessions().await?),
-        Command::Status { thread } => output(&client.read(&thread).await?),
+        Command::Status {
+            thread: Some(thread),
+        } => output(&client.read(&thread).await?),
         Command::History { thread } => output(&Value::Array(client.history(&thread).await?)),
         Command::New { cwd } => output(&client.start_thread(cwd.as_deref()).await?),
         Command::Archive { thread } => {
@@ -142,6 +166,193 @@ async fn main() -> Result<()> {
             }
             client.disconnect().await?;
         }
+        _ => unreachable!("management commands are handled before daemon connection"),
+    }
+    Ok(())
+}
+
+fn is_management(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Start
+            | Command::Stop
+            | Command::Restart
+            | Command::Doctor
+            | Command::Pair
+            | Command::Update
+            | Command::Uninstall
+            | Command::Status { thread: None }
+    )
+}
+
+async fn management_command(command: &Command) -> Result<()> {
+    match command {
+        Command::Start | Command::Stop | Command::Restart => {
+            let action = match command { Command::Start => "start", Command::Stop => "stop", _ => "restart" };
+            run_fixed("systemctl", &["--user", action, "codexpilot.service"]).await
+        }
+        Command::Status { thread: None } => {
+            run_fixed("systemctl", &["--user", "--no-pager", "--plain", "status", "codexpilot.service"]).await
+        }
+        Command::Doctor => doctor().await,
+        Command::Pair => print_pairing_code(),
+        Command::Update => bail!("automatic update is disabled; download a verified release artifact and run scripts/install.sh --artifact PATH --checksums PATH"),
+        Command::Uninstall => {
+            run_fixed("systemctl", &["--user", "disable", "--now", "codexpilot.service"]).await?;
+            println!("CodexPilot service stopped and disabled; configuration, credentials, databases and native Codex data were preserved.");
+            Ok(())
+        }
+        _ => unreachable!("management command dispatch"),
+    }
+}
+
+async fn run_fixed(program: &str, args: &[&str]) -> Result<()> {
+    let status = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+        .await
+        .with_context(|| format!("run {program}"))?;
+    if !status.success() {
+        bail!("{program} exited with {status}");
+    }
+    Ok(())
+}
+
+async fn doctor() -> Result<()> {
+    let socket = std::env::var_os("CODEXPILOT_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .map(|p| p.join("app-server-control/app-server-control.sock"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|p| PathBuf::from(p).join(".codex/app-server-control/app-server-control.sock"))
+        });
+    let web_dir = std::env::var_os("CODEXPILOT_WEB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("web/dist"));
+    let config = std::env::var_os("CODEXPILOT_CONFIG")
+        .map(PathBuf::from)
+        .or_else(default_config_path);
+    println!(
+        "platform: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("codexpilot: {}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "codex: {}",
+        command_version("codex")
+            .await
+            .unwrap_or_else(|| "unavailable".to_owned())
+    );
+    println!(
+        "service status: {}",
+        command_status("systemctl", &["--user", "is-active", "codexpilot.service"])
+            .await
+            .unwrap_or_else(|| "unavailable".to_owned())
+    );
+    println!(
+        "bind: {}",
+        std::env::var("CODEXPILOT_BIND").unwrap_or_else(|_| "127.0.0.1:8787 (default)".to_owned())
+    );
+    println!(
+        "native socket: {}",
+        socket.as_deref().is_some_and(Path::exists)
+    );
+    println!("service assets: {}", web_dir.join("index.html").is_file());
+    println!("config: {}", config.as_deref().is_some_and(Path::exists));
+    println!(
+        "config permissions: {}",
+        config.as_deref().map(safe_permissions).unwrap_or(false)
+    );
+    println!(
+        "push subject configured: {}",
+        std::env::var_os("CODEXPILOT_VAPID_SUBJECT").is_some()
+    );
+    println!(
+        "https readiness: {}",
+        std::env::var_os("CODEXPILOT_TLS_CERT").is_some()
+            && std::env::var_os("CODEXPILOT_TLS_KEY").is_some()
+    );
+    Ok(())
+}
+
+async fn command_version(program: &str) -> Option<String> {
+    let output = tokio::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty() && value.len() < 120 && !value.contains('/')).then_some(value)
+}
+
+async fn command_status(program: &str, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()
+        && value.len() < 40
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        }))
+    .then_some(value)
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|p| p.join("codexpilot/config.json"))
+}
+
+fn safe_permissions(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o077 == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+fn print_pairing_code() -> Result<()> {
+    let path = std::env::var_os("CODEXPILOT_CONFIG")
+        .map(PathBuf::from)
+        .or_else(default_config_path)
+        .context("configuration path unavailable")?;
+    let value: Value = serde_json::from_slice(
+        &fs::read(&path)
+            .with_context(|| format!("read local configuration at {}", path.display()))?,
+    )
+    .context("invalid CodexPilot configuration")?;
+    let pairing = value
+        .get("pairing")
+        .or_else(|| value.get("pairingCode"))
+        .context("no active pairing challenge; start CodexPilot to create one")?;
+    let code = pairing
+        .get("code")
+        .or_else(|| pairing.get("pairingCode"))
+        .and_then(Value::as_str)
+        .context("pairing challenge has no code")?;
+    println!("Pairing code (local operator only): {code}");
+    if let Some(expires) = pairing.get("expiresAt").and_then(Value::as_i64) {
+        println!("Expires at (unix): {expires}");
     }
     Ok(())
 }
