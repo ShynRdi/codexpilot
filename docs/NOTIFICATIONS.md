@@ -18,6 +18,12 @@ Use an operator-controlled `mailto:` subject or HTTPS subject in the untracked s
 
 Without this setting, subscription registration remains possible but delivery is reported as `unavailable` and the UI shows that sender setup is required.
 
+## iOS subscription diagnostics
+
+The Enable action is explicitly user initiated and calls `Notification.requestPermission()` before any awaited work when permission is still undecided. It reports each bounded stage: browser capability, permission, service-worker readiness, existing-subscription lookup, browser push-service subscription, device registration and verification. Native browser operations are bounded in the UI; a late browser result is observed without an automatic retry or a second backend registration. Service-worker registration failures are surfaced in the diagnostics panel instead of being discarded.
+
+The panel reports only sanitized state—secure context, standalone mode, permission, worker/controller availability, PushManager, subscription presence, VAPID public-key availability, current stage and elapsed time. It never displays endpoints, encryption keys, credentials or VAPID private material. A different existing application-server key is left untouched and explained to the operator.
+
 ## Events and privacy
 
 The server sends generic payloads for verified native `turn/completed`, `turn/failed`, same-connection `pilot/approval/request`, and native `thread/goal/updated` events whose goal status is `complete`. Account usage warnings are not sent because no verified server-side warning source is currently wired. Duplicate event identities are suppressed per process and retained in a bounded per-subscription delivery history.

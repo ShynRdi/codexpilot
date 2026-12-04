@@ -17,6 +17,7 @@
 - Existing RPC, authentication, origin, approval, telemetry, productivity and Unix-socket integration tests: PASS.
 - Responsive Chromium: 11/11 viewport states passed, including the new ecosystem screens. WebKit is unavailable on the Debian host.
 - Fresh inspected screenshots: `/tmp/codexpilot-devices.png`, `/tmp/codexpilot-hosts.png`, `/tmp/codexpilot-notifications.png`, `/tmp/codexpilot-connectivity.png`, `/tmp/codexpilot-security.png`.
+- iOS subscription hotfix: bounded stage diagnostics, service-worker failure visibility, existing-key reconciliation, synchronous duplicate-click protection and service-worker cache v14. Browser action regression: 11/11 scenarios passed.
 
 ## Classification
 
@@ -28,6 +29,7 @@
 - Server-side native event delivery: IMPLEMENTED for verified completion, failure, same-connection approval and native complete-goal events. Usage warnings remain unavailable because no verified server-side warning source is wired.
 - Web Push subscription lifecycle and privacy handler: IMPLEMENTED and responsive-tested. Push-service `submitted` outcomes are not physical-device proof.
 - Closed-PWA/background iPhone delivery: OPERATOR PENDING. It requires explicit permission, subject configuration and physical-device evidence.
+- Physical iPhone subscription flow after the hotfix: OPERATOR PENDING. Chromium proves recovery from rejected and never-resolving stages; it cannot prove WebKit permission prompts or Apple push-service reachability.
 - Relay and alternative adapters: BLOCKED/DEFERRED under the zero-cost and no-public-infrastructure constraints.
 
 ## Deployment

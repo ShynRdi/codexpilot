@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v13-web-push-delivery";
+const CACHE = "codexpilot-shell-v14-ios-push-diagnostics";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {

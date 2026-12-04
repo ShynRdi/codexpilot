@@ -55,6 +55,7 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { fallbackCommands, NativeCommand } from "./lib/nativeCommands";
 import { defaultModel, effortIsSupported, modelForSelection, NativeModel, normalizeModelCatalog, readableEffortLabel } from "./lib/modelCatalog";
+import { ServiceWorkerSnapshot, serviceWorkerRegistration, serviceWorkerSnapshot, subscribeToServiceWorker } from "./lib/serviceWorker";
 
 type Json = Record<string, any>;
 type StatusKind = "idle" | "running" | "approval" | "error" | "disconnected" | "unknown";
@@ -361,6 +362,79 @@ type PushStatus = {
   preferences: { enabled: boolean; completed: boolean; failed: boolean; approval: boolean; goal: boolean; usage: boolean };
 };
 
+type PushStage = "Checking browser capabilities" | "Requesting notification permission" | "Checking service worker" | "Retrieving existing subscription" | "Connecting to browser push service" | "Registering device subscription" | "Verifying subscription" | "Enabled" | "Failed" | "Timed out";
+type PushDiagnostics = {
+  secureContext: boolean;
+  standalone: boolean;
+  permission: NotificationPermission;
+  serviceWorker: ServiceWorkerSnapshot;
+  pushManager: boolean;
+  existingSubscription: boolean | null;
+  vapidAvailable: boolean;
+  operation: PushStage;
+  elapsedMs: number;
+  note?: string;
+};
+
+class PushTimeout extends Error {
+  constructor(readonly stage: PushStage) { super(`${stage} timed out`); this.name = "PushTimeout"; }
+}
+
+function sanitizedPushError(error: unknown, fallback: string) {
+  const name = error instanceof DOMException ? error.name : error instanceof Error ? error.name : "Error";
+  const raw = error instanceof Error ? error.message : fallback;
+  const message = raw.replace(/https?:\/\/[^\s]+/gi, "[redacted URL]").replace(/[\r\n]+/g, " ").slice(0, 180);
+  return { name: name.slice(0, 80), message: message || fallback };
+}
+
+function pushStandalone() {
+  return window.matchMedia("(display-mode: standalone)").matches || Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+}
+
+function initialPushDiagnostics(status: PushStatus | null, worker: ServiceWorkerSnapshot): PushDiagnostics {
+  return {
+    secureContext: window.isSecureContext,
+    standalone: pushStandalone(),
+    permission: "Notification" in window ? Notification.permission : "denied",
+    serviceWorker: worker,
+    pushManager: "PushManager" in window,
+    existingSubscription: null,
+    vapidAvailable: Boolean(status?.vapid.publicKey),
+    operation: "Checking browser capabilities",
+    elapsedMs: 0,
+  };
+}
+
+function boundedNative<T>(promise: Promise<T>, stage: PushStage, timeoutMs: number, onLate?: (value: T) => void) {
+  let settled = false;
+  const guarded = promise.then((value) => {
+    if (settled) onLate?.(value);
+    return value;
+  });
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => { settled = true; reject(new PushTimeout(stage)); }, timeoutMs);
+    guarded.then((value) => { if (settled) return; settled = true; window.clearTimeout(timer); resolve(value); }, (error) => { if (settled) return; settled = true; window.clearTimeout(timer); reject(error); });
+  });
+}
+
+function boundedApi<T>(path: string, init: RequestInit, stage: PushStage, timeoutMs: number) {
+  const controller = new AbortController();
+  let settled = false;
+  const request = api<T>(path, { ...init, signal: controller.signal });
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => { settled = true; controller.abort(); reject(new PushTimeout(stage)); }, timeoutMs);
+    request.then((value) => { if (settled) return; settled = true; window.clearTimeout(timer); resolve(value); }, (error) => { if (settled) return; settled = true; window.clearTimeout(timer); reject(error); });
+  });
+}
+
+function compatibleSubscription(subscription: PushSubscription, expected: Uint8Array) {
+  const actual = (subscription.options as PushSubscriptionOptions & { applicationServerKey?: BufferSource }).applicationServerKey;
+  if (!actual) return true;
+  const view = actual instanceof ArrayBuffer ? null : actual as ArrayBufferView;
+  const bytes = actual instanceof ArrayBuffer ? new Uint8Array(actual) : new Uint8Array(view!.buffer as ArrayBuffer, view!.byteOffset, view!.byteLength);
+  return bytes.length === expected.length && bytes.every((value, index) => value === expected[index]);
+}
+
 function decodeBase64Url(value: string) {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((value.length + 3) % 4);
   const binary = window.atob(normalized);
@@ -370,23 +444,62 @@ function decodeBase64Url(value: string) {
 function NotificationsScreen({ onBack }: { onBack: () => void }) {
   const [status, setStatus] = useState<PushStatus | null>(null);
   const [permission, setPermission] = useState<NotificationPermission>(() => "Notification" in window ? Notification.permission : "denied");
+  const [worker, setWorker] = useState<ServiceWorkerSnapshot>(() => serviceWorkerSnapshot());
+  const [diagnostics, setDiagnostics] = useState<PushDiagnostics>(() => initialPushDiagnostics(null, serviceWorkerSnapshot()));
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [message, setMessage] = useState("");
+  const operationRef = useRef(0); const busyRef = useRef(false); const timedOutOperationRef = useRef(0); const startedAtRef = useRef(0);
   const supported = "Notification" in window && "serviceWorker" in navigator && "PushManager" in window;
-  const load = useCallback(async () => { try { setStatus(await api<PushStatus>("/auth/push/status")); } catch (caught) { setError(caught instanceof Error ? caught.message : "Push status unavailable"); } }, []);
+  const load = useCallback(async () => { try { const next = await api<PushStatus>("/auth/push/status"); setStatus(next); setDiagnostics((current) => ({ ...current, vapidAvailable: Boolean(next.vapid.publicKey), permission: "Notification" in window ? Notification.permission : "denied" })); } catch (caught) { setError(caught instanceof Error ? caught.message : "Push status unavailable"); } }, []);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { const unsubscribe = subscribeToServiceWorker((next) => { setWorker(next); setDiagnostics((current) => ({ ...current, serviceWorker: next })); }); void serviceWorkerRegistration().catch(() => undefined); return unsubscribe; }, []);
+  useEffect(() => { if (!busy) return; const timer = window.setInterval(() => setDiagnostics((current) => ({ ...current, elapsedMs: Math.round(performance.now() - startedAtRef.current) })), 100); return () => window.clearInterval(timer); }, [busy]);
   const enable = async () => {
-    if (!supported || !window.isSecureContext) { setError("Push requires an installed PWA on a trusted HTTPS origin."); return; }
-    setBusy(true); setError(""); setMessage("");
+    if (busy || busyRef.current) return;
+    const operation = ++operationRef.current; startedAtRef.current = performance.now(); timedOutOperationRef.current = 0;
+    const update = (nextOperation: PushStage, patch: Partial<PushDiagnostics> = {}) => { if (operation === operationRef.current) setDiagnostics((current) => ({ ...current, ...patch, operation: nextOperation, elapsedMs: Math.round(performance.now() - startedAtRef.current) })); };
+    busyRef.current = true; setDiagnostics(initialPushDiagnostics(status, worker)); setBusy(true); setError(""); setMessage("");
     try {
-      const nextPermission = await Notification.requestPermission(); setPermission(nextPermission);
-      if (nextPermission !== "granted") throw new Error("Notification permission was not granted.");
-      const vapid = status?.vapid.publicKey; if (!vapid) throw new Error("The host has not published a VAPID application key.");
-      const registration = await navigator.serviceWorker.ready;
-      const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeBase64Url(vapid) });
-      await api("/auth/push", { method: "POST", body: JSON.stringify(subscription.toJSON()) });
-      setMessage("This device is subscribed. Delivery still depends on the configured VAPID subject and browser push service."); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not enable notifications"); }
-    finally { setBusy(false); }
+      update("Checking browser capabilities", { secureContext: window.isSecureContext, standalone: pushStandalone(), pushManager: "PushManager" in window, permission: "Notification" in window ? Notification.permission : "denied", vapidAvailable: Boolean(status?.vapid.publicKey) });
+      if (!supported || !window.isSecureContext) throw new Error("Push requires Push API on a trusted HTTPS origin.");
+      if (!status?.vapid.publicKey) throw new Error("The host has not published a VAPID application key.");
+      let nextPermission = Notification.permission;
+      if (nextPermission === "default") {
+        update("Requesting notification permission");
+        nextPermission = await boundedNative(Notification.requestPermission(), "Requesting notification permission", 12_000);
+      }
+      setPermission(nextPermission); update("Checking service worker", { permission: nextPermission });
+      if (nextPermission !== "granted") throw new Error("Notification permission was not granted. Check the iPhone notification settings for CodexPilot.");
+      const registered = await boundedNative(serviceWorkerRegistration(), "Checking service worker", 12_000);
+      const registration = registered.active ? registered : await boundedNative(navigator.serviceWorker.ready, "Checking service worker", 12_000);
+      const nextWorker = serviceWorkerSnapshot(); setWorker(nextWorker); update("Retrieving existing subscription", { serviceWorker: nextWorker });
+      if (!registration.pushManager) throw new Error("The active service worker does not expose PushManager.");
+      const expectedKey = decodeBase64Url(status.vapid.publicKey);
+      let subscription = await boundedNative(registration.pushManager.getSubscription(), "Retrieving existing subscription", 8_000);
+      update("Retrieving existing subscription", { existingSubscription: Boolean(subscription) });
+      if (subscription && !compatibleSubscription(subscription, expectedKey)) throw new Error("An existing browser subscription uses a different application key. It was left unchanged; reset it from iPhone site notification settings before trying again.");
+      if (!subscription) {
+        update("Connecting to browser push service");
+        const subscriptionPromise = registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: expectedKey });
+        subscription = await boundedNative(subscriptionPromise, "Connecting to browser push service", 20_000, (late) => {
+          if (timedOutOperationRef.current === operation) setDiagnostics((current) => ({ ...current, existingSubscription: true, note: "The browser completed subscription creation after the deadline. No registration was retried; press Enable again to reconcile it." }));
+          return late;
+        });
+        update("Connecting to browser push service", { existingSubscription: true });
+      }
+      update("Registering device subscription");
+      await boundedApi("/auth/push", { method: "POST", body: JSON.stringify(subscription.toJSON()) }, "Registering device subscription", 10_000);
+      update("Verifying subscription");
+      const verified = await boundedApi<PushStatus>("/auth/push/status", {}, "Verifying subscription", 8_000);
+      setStatus(verified); setPermission(nextPermission); update("Enabled", { vapidAvailable: Boolean(verified.vapid.publicKey), existingSubscription: true });
+      setMessage("This device is subscribed. Delivery still depends on the browser push service and configured VAPID sender.");
+    } catch (caught) {
+      const timedOut = caught instanceof PushTimeout;
+      if (timedOut) timedOutOperationRef.current = operation;
+      const detail = sanitizedPushError(caught, timedOut ? `${(caught as PushTimeout).stage} timed out` : "Could not enable notifications");
+      const failedStage = timedOut ? "Timed out" : "Failed";
+      setDiagnostics((current) => ({ ...current, operation: failedStage, elapsedMs: Math.round(performance.now() - startedAtRef.current), note: detail.message }));
+      setError(`${timedOut ? `${(caught as PushTimeout).stage} timed out` : detail.message} (${detail.name}).`);
+    } finally { if (operation === operationRef.current) { busyRef.current = false; setBusy(false); } }
   };
   const unsubscribe = async () => {
     setBusy(true); setError(""); setMessage("");
@@ -397,7 +510,8 @@ function NotificationsScreen({ onBack }: { onBack: () => void }) {
   const test = async () => { setBusy(true); setError(""); setMessage(""); try { const result = await api<{ outcome: { status: string; detail?: string } }>("/auth/push/test", { method: "POST" }); setMessage(`Test delivery: ${result.outcome.status}${result.outcome.detail ? ` · ${result.outcome.detail}` : ""}`); await load(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Test delivery failed"); } finally { setBusy(false); } };
   const updatePreferences = async (key: keyof PushStatus["preferences"], value: boolean) => { if (!status) return; const preferences = { ...status.preferences, [key]: value }; setStatus({ ...status, preferences }); try { await api("/auth/push/preferences", { method: "PUT", body: JSON.stringify(preferences) }); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not save notification preferences"); await load(); } };
   const sub = status?.subscription;
-  return <section className="screen ecosystem-screen notifications-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><BellRing size={13} /> NOTIFICATIONS</div><h1>Attention, gently.</h1><p>Background delivery is opt-in, encrypted and generic. Permission is requested only when you choose Enable.</p></div>{error && <ErrorBanner message={error} onRetry={() => { setError(""); void load(); }} />}{message && <div className="info-card"><Check size={18} /><div><strong>{message}</strong></div></div>}<div className="push-status-grid"><div className="setting-card ecosystem-setting"><div className="setting-leading"><span className="setting-icon"><Bell size={17} /></span><span><strong>Browser support</strong><small>{supported && window.isSecureContext ? "Push API available on this trusted origin." : "Requires Push API and trusted HTTPS."}</small></span></div><span className={`status-chip ${supported && window.isSecureContext ? "idle" : "warning"}`}>{supported && window.isSecureContext ? "Available" : "Unavailable"}</span></div><div className="setting-card ecosystem-setting"><div className="setting-leading"><span className="setting-icon"><ShieldCheck size={17} /></span><span><strong>VAPID sender</strong><small>{status?.vapid.subjectConfigured ? "Application subject configured." : "Operator subject is not configured."}</small></span></div><span className={`status-chip ${status?.vapid.configured ? "idle" : "warning"}`}>{status?.vapid.configured ? "Ready" : "Setup needed"}</span></div></div><div className="setting-card ecosystem-setting push-control"><div className="setting-leading"><span className="setting-icon"><Smartphone size={17} /></span><span><strong>{sub?.subscribed ? "This device is subscribed" : "Enable on this device"}</strong><small>{permission === "denied" ? "Permission is denied in browser settings." : sub?.subscribed ? "Subscription is bound to this authenticated device." : "Ask iPhone for permission, then register this device subscription."}</small></span></div>{sub?.subscribed ? <div className="button-row"><button className="secondary-button" onClick={() => void test()} disabled={busy}>Send test</button><button className="secondary-button" onClick={() => void unsubscribe()} disabled={busy}>Unsubscribe</button></div> : <button className="primary-button compact-button" onClick={() => void enable()} disabled={busy || !supported}>{busy ? "Working…" : "Enable"}</button>}</div>{status && <div className="setting-card preference-card"><div className="section-heading"><h2>Notification preferences</h2><span className="muted">This device</span></div>{([ ["enabled", "All notifications"], ["completed", "Task completed"], ["failed", "Task failed"], ["approval", "Approval requested"], ["goal", "Goal completed"], ["usage", "Usage warnings"] ] as const).map(([key, label]) => <label className="preference-row" key={key}><span>{label}</span><input type="checkbox" checked={status.preferences[key]} onChange={(event) => void updatePreferences(key, event.target.checked)} /></label>)}</div>}<div className="info-card"><ShieldCheck size={18} /><div><strong>Private payloads only</strong><p>CodexPilot sends generic event kinds only. Prompts, commands, source, paths, session IDs, credentials and approval actions never appear in a push payload. Tapping a notification only opens the authenticated app.</p></div></div><p className="screen-footnote">A successful push-service response means submitted, not that an iPhone displayed the notification. Set <code>CODEXPILOT_VAPID_SUBJECT</code> to an operator-owned <code>mailto:</code> or HTTPS subject before testing delivery.</p></section>;
+  const diagnosticRows = [["Secure context", diagnostics.secureContext ? "Yes" : "No"], ["Standalone PWA", diagnostics.standalone ? "Yes" : "No"], ["Permission", diagnostics.permission], ["Service worker", diagnostics.serviceWorker.state], ["Active worker", diagnostics.serviceWorker.active ? "Yes" : "No"], ["Controller", diagnostics.serviceWorker.controller ? "Yes" : "No"], ["PushManager", diagnostics.pushManager ? "Yes" : "No"], ["Existing subscription", diagnostics.existingSubscription === null ? "Not checked" : diagnostics.existingSubscription ? "Available" : "None"], ["VAPID public key", diagnostics.vapidAvailable ? "Available" : "Unavailable"], ["Elapsed", `${(diagnostics.elapsedMs / 1000).toFixed(1)}s`]];
+  return <section className="screen ecosystem-screen notifications-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><BellRing size={13} /> NOTIFICATIONS</div><h1>Attention, gently.</h1><p>Background delivery is opt-in, encrypted and generic. Permission is requested only when you choose Enable.</p></div>{error && <ErrorBanner message={error} onRetry={() => { setError(""); void load(); }} />}{message && <div className="info-card"><Check size={18} /><div><strong>{message}</strong></div></div>}<div className="push-status-grid"><div className="setting-card ecosystem-setting"><div className="setting-leading"><span className="setting-icon"><Bell size={17} /></span><span><strong>Browser support</strong><small>{supported && window.isSecureContext ? "Push API available on this trusted origin." : "Requires Push API and trusted HTTPS."}</small></span></div><span className={`status-chip ${supported && window.isSecureContext ? "idle" : "warning"}`}>{supported && window.isSecureContext ? "Available" : "Unavailable"}</span></div><div className="setting-card ecosystem-setting"><div className="setting-leading"><span className="setting-icon"><ShieldCheck size={17} /></span><span><strong>VAPID sender</strong><small>{status?.vapid.subjectConfigured ? "Application subject configured." : "Operator subject is not configured."}</small></span></div><span className={`status-chip ${status?.vapid.configured ? "idle" : "warning"}`}>{status?.vapid.configured ? "Ready" : "Setup needed"}</span></div></div><div className="setting-card ecosystem-setting push-control"><div className="setting-leading"><span className="setting-icon"><Smartphone size={17} /></span><span><strong>{sub?.subscribed ? "This device is subscribed" : "Enable on this device"}</strong><small>{permission === "denied" ? "Permission is denied in browser settings." : sub?.subscribed ? "Subscription is bound to this authenticated device." : "Ask iPhone for permission, then register this device subscription."}</small></span></div>{sub?.subscribed ? <div className="button-row"><button className="secondary-button" onClick={() => void test()} disabled={busy}>Send test</button><button className="secondary-button" onClick={() => void unsubscribe()} disabled={busy}>Unsubscribe</button></div> : <button className="primary-button compact-button" onClick={() => void enable()} disabled={busy || !supported || !status?.vapid.publicKey} aria-busy={busy}>{busy ? `${diagnostics.operation}…` : "Enable"}</button>}</div><details className="push-diagnostics" open={busy || diagnostics.operation === "Failed" || diagnostics.operation === "Timed out"}><summary><span><CircleAlert size={15} /> Subscription diagnostics</span><strong className={diagnostics.operation === "Enabled" ? "diagnostic-success" : diagnostics.operation === "Failed" || diagnostics.operation === "Timed out" ? "diagnostic-error" : ""}>{diagnostics.operation}</strong></summary><div className="diagnostic-grid">{diagnosticRows.map(([label, value]) => <span key={label}><small>{label}</small><strong>{value}</strong></span>)}</div>{diagnostics.serviceWorker.scope && <p className="diagnostic-note">Service-worker scope is available. Registration errors are shown here without exposing subscription data.</p>}{diagnostics.note && <p className="diagnostic-note">{diagnostics.note}</p>}</details>{status && <div className="setting-card preference-card"><div className="section-heading"><h2>Notification preferences</h2><span className="muted preference-device-label">This device</span></div>{([["enabled", "All notifications"], ["completed", "Task completed"], ["failed", "Task failed"], ["approval", "Approval requested"], ["goal", "Goal completed"], ["usage", "Usage warnings"]] as const).map(([key, label]) => <label className="preference-row" key={key}><span>{label}</span><input type="checkbox" checked={status.preferences[key]} onChange={(event) => void updatePreferences(key, event.target.checked)} /></label>)}</div>}<div className="info-card"><ShieldCheck size={18} /><div><strong>Private payloads only</strong><p>CodexPilot sends generic event kinds only. Prompts, commands, source, paths, session IDs, credentials and approval actions never appear in a push payload. Tapping a notification only opens the authenticated app.</p></div></div><p className="screen-footnote">A successful push-service response means submitted, not that an iPhone displayed the notification. Set <code>CODEXPILOT_VAPID_SUBJECT</code> to an operator-owned <code>mailto:</code> or HTTPS subject before testing delivery.</p></section>;
 }
 
 function ConnectivityScreen({ onBack }: { onBack: () => void }) {

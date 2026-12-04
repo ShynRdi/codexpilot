@@ -136,4 +136,12 @@ Operator checklist:
 5. If testing notifications, grant permission explicitly and record only whether the browser accepted it. Closed-PWA/background delivery remains unverified unless observed on the physical iPhone.
 6. For actual delivery, set an operator-owned `CODEXPILOT_VAPID_SUBJECT` in the untracked systemd environment, restart only CodexPilot, enable notifications on the current device, use Send test, and record the sanitized outcome (`submitted`, `rejected`, `expired` or `unavailable`).
 
+The Web Push subscription regression is exercised through the actual Enable interaction:
+
+```sh
+corepack npm --prefix web run test:push
+```
+
+It covers successful registration, permission denial and timeout, service-worker failure and readiness timeout, existing-subscription reuse, browser rejection and timeout, late completion, backend response delay and duplicate clicks. These are browser fixtures; they do not replace physical iPhone delivery evidence.
+
 Do not claim unified multi-host control, relay support or physical notification delivery from browser fixtures or a `submitted` push-service response alone.

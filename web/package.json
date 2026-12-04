@@ -6,7 +6,8 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite",
-    "test:responsive": "node scripts/responsive-regression.mjs"
+    "test:responsive": "node scripts/responsive-regression.mjs",
+    "test:push": "node scripts/push-subscription-regression.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
