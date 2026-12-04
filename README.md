@@ -4,7 +4,7 @@ CodexPilot is a self-hosted, single-user mobile PWA for the existing Codex CLI a
 
 Phase 0 and Phase 1 are complete. Phase 2/direct-access Phase 3 remain operational on the deployed branch. Phase 4B adds explicit exact-thread resume, same-connection native approval responses, validated image input, a workspace-safe file surface and read-only Git changes inspection; daemon-wide ownership is still intentionally not assumed.
 
-The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, read-only skills/MCP metadata, a centralized approval inbox, Quick Find, per-session drafts and a conservative manual task queue. See [the Phase 4 audit](docs/PHASE_04_REPORT.md).
+The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, read-only skills/MCP metadata, a centralized approval inbox, Quick Find, per-session drafts and a conservative manual task queue. Phase 4F adds a metadata-only local SQLite telemetry store and a dedicated Usage Center for native account limits, locally observed token usage, model/workspace activity, context signals and host health. See [the Phase 4 audit](docs/PHASE_04_REPORT.md) and [the Phase 4F report](docs/PHASE_04F_REPORT.md).
 
 ## Run the application
 
@@ -40,6 +40,10 @@ The private root certificate and Caddy storage stay outside Git. Never copy or e
 The UI discovers loaded and stored sessions, groups exact working directories, keeps same-directory sessions distinct, reads history, streams native events, submits tasks, steers and interrupts only the exact observed active turn, and shows tool activity and markdown/code output where the protocol exposes it. Stored sessions remain read-only until an explicit exact-thread resume. Command/file approval cards can answer only requests owned by the current authenticated Pilot connection; permission requests and other-client requests remain display-only. Pilot never auto-approves or retries an uncertain mutation.
 
 Pairing protects API and WebSocket routes, state-changing browser requests enforce same-origin checks, authentication is rate-limited, responses are non-cacheable, and service-worker caching is restricted to static shell assets. The service binds loopback by default and does not alter firewall, VPN, daemon, sandbox, or approval configuration.
+
+### Usage and observability
+
+Open **Usage** from the primary navigation to see native rate-limit windows and reset times, locally observed per-turn token totals, daily/model/workspace breakdowns, context information reported by the native thread, and read-only workstation health. Native account data and local observations are intentionally separate. The telemetry database is created beside the configured service state, uses mode `0600`, and stores only derived metadata; prompts, responses, credentials, uploaded files and raw tool output are excluded. Collection is partial by design until CodexPilot has observed the relevant events, and historical account backfill is not claimed.
 
 ## CLI and verification
 

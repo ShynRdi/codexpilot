@@ -15,6 +15,7 @@ use tokio::{
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
 pub mod commands;
+pub mod telemetry;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_PAGE_COUNT: usize = 1_000;
@@ -372,7 +373,7 @@ impl Client {
         Ok(())
     }
 
-    fn is_connected(&self) -> bool {
+    pub fn is_connected(&self) -> bool {
         self.state
             .lock()
             .map(|state| state.connected)

@@ -61,6 +61,21 @@ git diff --check
 
 The Phase 4C UI surfaces are conservative: Approval Center is read/navigation-only until the exact conversation connection owns the request; Quick Find searches live sessions and the allow-listed command registry without indexing transcripts; the local queue requires an explicit per-item Run once action and stops on uncertainty; foreground notices are status-only and local. Do not claim unloaded-session recovery, reliable background push, or multi-device authentication without new native and device evidence.
 
+## Phase 4F intelligence and observability
+
+The Phase 4F frontend build and fixture acceptance command is:
+
+```sh
+corepack npm --prefix web run build
+corepack npm --prefix web run test:responsive
+```
+
+The Usage Center consumes the authenticated `/api/telemetry` endpoint. The endpoint refreshes only documented native read operations, bounds the requested range to one year, and records derived metadata in a local mode-0600 SQLite store. It does not read or write Codex databases. Native account limits, native daily usage and locally observed `thread/tokenUsage/updated` events are shown as separate sources.
+
+The telemetry assertions cover duplicate turn notifications, non-overlapping token categories, multi-bucket rate-limit identity, structured native fixture data, range rendering and mobile bounds. A real-host read-only check should compare the displayed native `account/rateLimits/read` and `account/usage/read` payloads with the Usage Center on a disposable or otherwise read-only operator session. Do not mutate a real project session. Token-usage event attribution is partial when the native notification omits an account ID; the UI and report must retain the partial-coverage label.
+
+No historical usage backfill, automatic compaction, spending action, model switching, or limit reset is implemented. Host disk metrics are reported unavailable when no safe unprivileged sampler is configured. WebKit and physical iPhone verification remain separate operator gates when unavailable on the Debian host.
+
 ## iOS UI release-gate regression
 
 The focused frontend regression command is:

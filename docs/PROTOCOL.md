@@ -26,6 +26,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 | `fs/readDirectory`, `fs/readFile`, `fs/getMetadata` | Read workspace metadata/content | Derived from exact thread cwd; traversal, symlinks and sensitive names rejected |
 | `model/list` | Discover model catalog and reasoning options | Read-only |
 | `account/usage/read`, `account/rateLimits/read` | Read usage metadata | Read-only; unavailable values are not estimated |
+| `thread/tokenUsage/updated` | Observe per-thread/per-turn token usage | Ingested by exact `(threadId, turnId)` source identity; cached and reasoning fields remain subsets |
 | `skills/list`, `mcpServerStatus/list` | Read native workspace integrations | Read-only |
 | `turn/start` | Submit a prompt to an idle loaded thread | Prompt and returned turn ID validated |
 | `turn/steer` | Add input to an active turn | Requires exact observed turn ID and sends `expectedTurnId` |
@@ -52,6 +53,7 @@ The Rust service serves `web/dist` and exposes only these operations under `/api
 - `GET /healthz` — process health only; no session data.
 - `GET /api/auth/state`, `POST /api/auth/pair`, `POST /api/auth/revoke` — one-device pairing and revocation.
 - `GET /api/capabilities`, `GET /api/models`, `GET /api/usage`, `GET /api/skills`, `GET /api/mcp` — allow-listed native capability metadata.
+- `GET /api/telemetry?from=UNIX&to=UNIX` — authenticated native usage/rate-limit refresh plus local metadata-only analytics; range is bounded to one year.
 - `GET /api/sessions`, `GET /api/sessions/:thread`, `GET /api/sessions/:thread/history` — discovery, status and read-only history.
 - `POST /api/sessions`, `POST /api/sessions/:thread/attach`, `POST /api/sessions/:thread/resume`, `POST /api/sessions/:thread/archive` — explicit lifecycle actions.
 - `GET /api/approvals`, `GET /api/sessions/:thread/approvals`, `POST /api/sessions/:thread/approvals/respond` — centralized and per-thread same-connection native command/file approval cards and one-shot decisions. The global view is display/navigation only; responses remain bound to the owning thread connection.
