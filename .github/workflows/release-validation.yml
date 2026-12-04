@@ -38,8 +38,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          /tmp/gitleaks/gitleaks git --redact --no-banner --exit-code 1 --log-opts="--all --full-history" .
-          /tmp/gitleaks/gitleaks dir --redact --no-banner --exit-code 1 .
+          set +e
+          /tmp/gitleaks/gitleaks git --redact --no-banner --exit-code 1 --report-format json --report-path /tmp/gitleaks-history.json --log-opts="--all --full-history" .
+          history_status=$?
+          /tmp/gitleaks/gitleaks dir --redact --no-banner --exit-code 1 --report-format json --report-path /tmp/gitleaks-tree.json .
+          tree_status=$?
+          set -e
+          for report in /tmp/gitleaks-history.json /tmp/gitleaks-tree.json; do
+            if test -s "$report"; then
+              jq 'map({RuleID, Description, File, Commit, StartLine, EndLine, Tags})' "$report" || true
+            fi
+          done
+          test "$history_status" -eq 0 -a "$tree_status" -eq 0
   rust-advisories:
     runs-on: ubuntu-latest
     steps:
