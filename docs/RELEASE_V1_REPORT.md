@@ -8,7 +8,7 @@ Status: final publication-gate preparation on a follow-up branch from merged PR 
 - Rust: 44 tests passed (16 library, 21 server, 7 mock Unix-socket integration); `cargo fmt`, locked Clippy and locked release build passed.
 - Frontend: TypeScript, Vite production build, public JavaScript syntax, built JavaScript syntax, 11/11 push scenarios, real Chromium Service Worker lifecycle and 11/11 responsive Chromium states passed.
 - Npm advisory query: `0 vulnerabilities` at validation time.
-- Final release artifact after the security remediation: `codexpilot-v1.0.0-linux-x86_64.tar.gz`, 5,836,661 bytes, SHA-256 `59b660babcb48cd53eee936c0b1b8e77ed44fc2b205fb165910bbc7251f2ab07`.
+- Final release artifact from commit `d40d01434617e5a835a0a84d941807c0750ae2d5`: `codexpilot-v1.0.0-linux-x86_64.tar.gz`, 5,836,677 bytes, SHA-256 `a7559bab1a354aca0edb51ba54de0123fac27521b241d3e0ea200d949d6f622a`.
 - `release-manifest.json`, `LICENSE`, `NOTICE`, release notes and third-party metadata are included. Archive verification, extraction-safety checks, clean isolated install, repeat install, version output, invalid-checksum rejection, synthetic service lifecycle, state preservation and purge refusal passed.
 - `codexpilot --version`, `doctor`, lifecycle command surface, checksum installer and portable user service template are implemented. The live deployment was not replaced or restarted.
 
@@ -16,7 +16,11 @@ Status: final publication-gate preparation on a follow-up branch from merged PR 
 
 The current tracked tree contains no credentials, pairing codes, VAPID private keys, CA keys, databases, raw transcripts or debug dumps found by manual inspection and conservative secret-pattern checks. Gitleaks v8.30.1 identified one non-secret RFC 6455 WebSocket challenge in historical `scripts/verify-pwa.sh` (commit `f999c78d`); the literal was removed from the current tree and the exact historical false positive is narrowly allowlisted in `.gitleaks.toml`. The operator conditionally accepted only the previously identified private IP in `21cf12c`, `65b56f8` and `913ff56`.
 
-The reachable Git history is 49 commits with no tags. The workstation private address is present in reachable historical commits `21cf12c`, `65b56f8` and `913ff56`. This is a public-release privacy blocker. No history rewrite or credential rotation was attempted. The owner must either authorize a carefully reviewed history-remediation plan or explicitly accept the exposure before publication.
+The reachable Git history is 49 commits with no tags. The workstation private
+address is present in reachable historical commits `21cf12c`, `65b56f8` and
+`913ff56`; this is the only identified historical privacy disclosure and is
+conditionally accepted by the operator. No history rewrite or credential
+rotation was attempted.
 
 ## License and supply chain
 
@@ -32,6 +36,11 @@ The existing private HTTPS deployment and device trust were preserved. A read-on
 
 ## Publication decision
 
-**NO-GO — PUBLICATION BLOCKERS REMAIN pending the final CI run for this remediation commit.**
+Final CI run `47413080299` passed Gitleaks, RustSec, cargo-deny, npm audit,
+packaging and lifecycle validation.
 
-**READY FOR PUBLICATION APPROVAL** if the follow-up Gitleaks, RustSec and cargo-deny CI jobs pass. The operator-approved private-IP disposition, Apache-2.0 licensing, package lifecycle checks and npm advisory gate are complete. The v1.0.0 tag, public release and repository visibility change remain blocked until explicit final authorization; no publication has occurred.
+**READY FOR PUBLICATION APPROVAL.** All engineering gates passed. The
+operator-approved private-IP disposition, Apache-2.0 licensing, package
+lifecycle checks and npm advisory gate are complete. The v1.0.0 tag, public
+release and repository visibility change remain blocked until explicit final
+authorization; no publication has occurred.

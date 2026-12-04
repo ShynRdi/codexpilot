@@ -18,9 +18,8 @@ moved from the unmaintained `web-push`/`jwt-simple` chain to the maintained
 explicitly records the transitive `CDLA-Permissive-2.0` license used by
 `webpki-roots`.
 
-The final CI run is authoritative for the current RustSec and cargo-deny
-database snapshots. No advisory is ignored and no blind dependency upgrade
-was performed.
+Final CI run `47413080299` passed the current RustSec and cargo-deny checks
+with no ignored advisories. No blind dependency upgrade was performed.
 
 The direct Rust dependency inventory is recorded by `Cargo.lock`; the direct
 frontend inventory is recorded by `web/package-lock.json`. The checked-in
