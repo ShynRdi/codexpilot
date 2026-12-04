@@ -24,13 +24,17 @@ use std::{
     path::{Component, Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
 use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
-use codexpilot::{commands, relevant_event, ApprovalDecision, Client, CODEX_PROTOCOL_VERSION};
+use codexpilot::{
+    commands, relevant_event,
+    telemetry::{RateLimitResponse, TelemetryStore},
+    ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
+};
 
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
@@ -52,6 +56,7 @@ struct AppState {
     events: broadcast::Sender<Value>,
     auth: Arc<AuthState>,
     attachments: Arc<AttachmentStore>,
+    telemetry: Arc<TelemetryStore>,
 }
 
 struct AttachmentStore {
@@ -375,21 +380,28 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         );
     }
     let auth = Arc::new(AuthState {
-        path: config_path,
+        path: config_path.clone(),
         config: Mutex::new(auth_config),
         attempts: Mutex::new(HashMap::new()),
         secure_cookie,
     });
     let attachments = Arc::new(AttachmentStore::new()?);
+    let telemetry = Arc::new(TelemetryStore::open(
+        config_path.with_file_name("telemetry.sqlite3"),
+    )?);
     let (events, _) = broadcast::channel(2048);
     let mut daemon_events = client.events();
     let event_tx = events.clone();
     let event_attachments = Arc::clone(&attachments);
+    let event_telemetry = Arc::clone(&telemetry);
     tokio::spawn(async move {
         loop {
             match daemon_events.recv().await {
                 Ok(event) => {
                     event_attachments.cleanup_event(&event);
+                    if let Err(error) = event_telemetry.record_event(&event) {
+                        eprintln!("codexpilot_audit event=telemetry_ingest_error kind={error:#}");
+                    }
                     let _ = event_tx.send(event);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -408,6 +420,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         events,
         auth,
         attachments,
+        telemetry,
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -440,6 +453,7 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/capabilities", get(capabilities))
         .route("/models", get(models))
         .route("/usage", get(usage))
+        .route("/telemetry", get(telemetry))
         .route("/skills", get(skills))
         .route("/mcp", get(mcp))
         .route("/sessions", get(sessions).post(new_session))
@@ -609,10 +623,15 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
 }
 
 async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    state.client.sessions().await.map(Json).map_err(|error| {
+    let sessions = state.client.sessions().await.map_err(|error| {
         eprintln!("codexpilot_audit event=sessions_error kind={error:#}");
         ApiError::backend()
-    })
+    })?;
+    state
+        .telemetry
+        .record_sessions(&sessions)
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(sessions))
 }
 
 async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -639,7 +658,128 @@ async fn usage(
         .account_rate_limits()
         .await
         .map_err(|_| ApiError::backend())?;
+    let account_id =
+        if let Ok(response) = serde_json::from_value::<RateLimitResponse>(rates.clone()) {
+            let account_id = response.account_id.clone();
+            let _ = state.telemetry.record_rate_limits(&response);
+            account_id
+        } else {
+            None
+        };
+    let _ = state
+        .telemetry
+        .record_native_usage(account_id.as_deref(), &usage);
     Ok(Json(json!({"usage": usage, "rateLimits": rates})))
+}
+
+#[derive(Debug, Deserialize)]
+struct TelemetryQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+async fn telemetry(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<TelemetryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let to = query.to.unwrap_or_else(unix_now);
+    let from = query.from.unwrap_or(to.saturating_sub(7 * 24 * 60 * 60));
+    if from < 0 || to <= from || to.saturating_sub(from) > 366 * 24 * 60 * 60 {
+        return Err(ApiError::bad_request(
+            "telemetry range must be positive and at most 366 days",
+        ));
+    }
+    let usage = state
+        .client
+        .account_usage(None)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    let rates = state
+        .client
+        .account_rate_limits()
+        .await
+        .map_err(|_| ApiError::backend())?;
+    let account_id = rates.get("accountId").and_then(Value::as_str);
+    if let Ok(response) = serde_json::from_value::<RateLimitResponse>(rates.clone()) {
+        state
+            .telemetry
+            .record_rate_limits(&response)
+            .map_err(|_| ApiError::backend())?;
+    }
+    state
+        .telemetry
+        .record_native_usage(account_id, &usage)
+        .map_err(|_| ApiError::backend())?;
+    let sessions = state
+        .client
+        .sessions()
+        .await
+        .map_err(|_| ApiError::backend())?;
+    state
+        .telemetry
+        .record_sessions(&sessions)
+        .map_err(|_| ApiError::backend())?;
+    let analytics = state
+        .telemetry
+        .overview(from, to)
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({
+        "protocolVersion": CODEX_PROTOCOL_VERSION,
+        "collectedAt": unix_now(),
+        "native": {"usage": usage, "rateLimits": rates},
+        "analytics": analytics,
+        "host": host_snapshot(&state, &sessions),
+    })))
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn host_snapshot(state: &AppState, sessions: &Value) -> Value {
+    let session_count = sessions
+        .get("workspaces")
+        .and_then(Value::as_object)
+        .map(|workspaces| {
+            workspaces
+                .values()
+                .filter_map(Value::as_array)
+                .map(Vec::len)
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    let uptime_seconds = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|value| value.split_whitespace().next()?.parse::<f64>().ok());
+    let load_average_1m = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|value| value.split_whitespace().next()?.parse::<f64>().ok());
+    let memory = fs::read_to_string("/proc/meminfo").ok().map(|contents| {
+        let values = contents
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                let amount = value.split_whitespace().next()?.parse::<u64>().ok()?;
+                Some((key.to_owned(), amount * 1024))
+            })
+            .collect::<HashMap<_, _>>();
+        json!({"totalBytes": values.get("MemTotal"), "availableBytes": values.get("MemAvailable")})
+    });
+    json!({
+        "application": "running",
+        "applicationVersion": env!("CARGO_PKG_VERSION"),
+        "codexProtocolVersion": CODEX_PROTOCOL_VERSION,
+        "codexDaemonConnected": state.client.is_connected(),
+        "activeSessions": session_count,
+        "uptimeSeconds": uptime_seconds,
+        "loadAverage1m": load_average_1m,
+        "memory": memory,
+        "disk": {"status": "unavailable", "reason": "No portable unprivileged disk sampler is enabled"},
+        "telemetryStorageBytes": fs::metadata(state.telemetry.path()).map(|metadata| metadata.len()).unwrap_or(0),
+    })
 }
 
 async fn skills(

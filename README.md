@@ -4,7 +4,7 @@ CodexPilot is a self-hosted, single-user mobile PWA for the existing Codex CLI a
 
 Phase 0 and Phase 1 are complete. Phase 2/direct-access Phase 3 remain operational on the deployed branch. Phase 4B adds explicit exact-thread resume, same-connection native approval responses, validated image input, a workspace-safe file surface and read-only Git changes inspection; daemon-wide ownership is still intentionally not assumed.
 
-The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, read-only skills/MCP metadata, a centralized approval inbox, Quick Find, per-session drafts and a conservative manual task queue. See [the Phase 4 audit](docs/PHASE_04_REPORT.md).
+The Phase 4 native capability slice is now version-matched to the installed Codex 0.173.0 app-server. The authenticated PWA exposes a searchable native command palette, model/reasoning discovery, future-turn plan/model settings, usage/status, compaction, goals, rename, fork, review, read-only skills/MCP metadata, a centralized approval inbox, Quick Find, per-session drafts and a conservative manual task queue. Phase 4F adds a metadata-only local SQLite telemetry store and a dedicated Usage Center for native account limits, locally observed token usage, model/workspace activity, context signals and host health. See [the Phase 4 audit](docs/PHASE_04_REPORT.md) and [the Phase 4F report](docs/PHASE_04F_REPORT.md).
 
 ## Run the application
 
@@ -41,6 +41,10 @@ The UI discovers loaded and stored sessions, groups exact working directories, k
 
 Pairing protects API and WebSocket routes, state-changing browser requests enforce same-origin checks, authentication is rate-limited, responses are non-cacheable, and service-worker caching is restricted to static shell assets. The service binds loopback by default and does not alter firewall, VPN, daemon, sandbox, or approval configuration.
 
+### Usage and observability
+
+Open **Usage** from the primary navigation to see native rate-limit windows and reset times, native account history summaries, locally observed per-turn token totals, daily/model/workspace breakdowns, context information reported by the native thread, and read-only workstation health. Native account data and local observations are intentionally separate. The telemetry database is created beside the configured service state, uses mode `0600`, and stores only derived metadata; prompts, responses, credentials, uploaded files and raw tool output are excluded. Local usage keeps one coherent native snapshot per exact account/thread/turn identity, marks counter regressions incomplete, and never treats missing telemetry as zero. Collection remains partial when the daemon does not emit a supported event; native historical totals are never backfilled into the local ledger.
+
 ## CLI and verification
 
 ```sh
@@ -55,5 +59,15 @@ scripts/verify-pwa.sh
 ```
 
 `--socket PATH` or `CODEXPILOT_SOCKET` overrides the existing daemon socket. Use only disposable workspaces for mutating verification. See [ROADMAP](ROADMAP.md), [acceptance](docs/ACCEPTANCE.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), and [Phase 0/1 report](docs/PHASE_01_REPORT.md). Cloud relay, Tailscale, hosted deployment, multi-host operation, and other alternative connection methods are deferred.
+
+For Phase 4F's sanitized native telemetry comparison, use the read-only harness with a disposable directory:
+
+```sh
+workspace=$(mktemp -d /tmp/codexpilot-phase4f-readonly-XXXXXX)
+cargo run --locked --bin phase04f_telemetry_acceptance -- --workspace "$workspace" --read-only
+rmdir "$workspace"
+```
+
+The harness does not create a session in read-only mode and prints no account IDs, thread IDs, paths or raw daemon payloads. The mutation mode is reserved for a dedicated disposable workspace and one harmless no-tools turn.
 
 Native safety limits are deliberate: unloaded-session ownership has not been certified against daemon-wide concurrent ownership, so resume never implicitly starts a turn and reconciles exact identity. Image inputs use native `localImage` files with bounded temporary storage; selected UTF-8 text formats use an explicitly labeled text-input fallback. The read-only changes panel runs a fixed, bounded Git command with isolated configuration. The local queue is manual-only, per-session, durable in browser storage and stops on uncertainty; it never auto-executes or retries. Foreground status notifications are local to the open PWA; reliable background push and multi-device authentication are not exposed.

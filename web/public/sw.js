@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v8-ios-keyboard";
+const CACHE = "codexpilot-shell-v9-phase4f-telemetry";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {

@@ -9,7 +9,11 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 2 | Mobile PWA | IMPLEMENTED — automated build and trusted direct HTTPS service; physical iPhone acceptance remains pending |
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
 | 4 | Advanced Features | IN PROGRESS — Phase 4C reliability/productivity controls implemented; unloaded ownership and background delivery remain gated |
-| 5 | Open Source Release | Planned |
+| 4F | Intelligence & Observability | IN PROGRESS — native telemetry, local analytics, usage center and host/productivity observability |
+| 4G | Engineering Productivity | Planned — prompt library, workflows, read-only GitHub center and productivity navigation |
+| 4H | Connected Ecosystem | Planned — multi-device trust, optional multi-host boundaries and verified background notifications |
+| 4I | Final Quality Gate | Planned — security, performance, mobile regression and release-readiness evidence |
+| 5 | Open Source Release | Planned — begins only after Phase 4I approval |
 
 ## Phase 0 — Technical Proof of Concept
 - [x] Confirm an existing running managed daemon and a TUI socket connection on target Linux host (operator diagnostics).
@@ -58,6 +62,19 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [ ] Enable unloaded-session resume only after native ownership and concurrent-writer guarantees are established.
 - [ ] Verify reliable background Web Push and multi-device authentication before exposing either capability.
 - Multi-host, hosted relay, automatic task queues and alternative connection methods remain deferred.
+
+## Phase 4F — Intelligence & Observability
+- [x] Parse the installed 0.173.0 token-usage, account-usage and multi-bucket rate-limit schemas with typed DTOs.
+- [x] Persist bounded telemetry metadata in a mode-0600 SQLite store with migrations, indexes and duplicate-safe turn observations.
+- [x] Expose authenticated Usage Center data for native limits, locally observed tokens, daily/model/workspace breakdowns and host health.
+- [x] Show context telemetry when the native thread reports compatible context measurements; never derive occupancy from lifetime totals.
+- [x] Provide bounded native refresh, coverage labels and high-limit warnings without changing models, spending credits or retrying mutations.
+- [x] Add mobile-responsive usage charts and explicit metadata-only telemetry disclosure.
+- [x] Add focused telemetry unit coverage for duplicate events, non-overlapping token categories and multi-bucket separation.
+- [x] Real-daemon read-only verification of native plan, distinct rate-limit bucket normalization, used/remaining percentages, window duration, reset epoch, daily usage bucket count and normalized persistence.
+- [x] Representative real `thread/tokenUsage/updated` notification on one bounded disposable turn; schema-correct identity matching, parsing, duplicate handling, persistence and workspace/model attribution passed.
+- [ ] Physical iPhone visual acceptance of the Usage Center; Chromium responsive coverage is automated, WebKit is unavailable on the Debian host.
+- [x] Verified native historical account source semantics: date-keyed daily buckets and lifetime/peak/streak summary remain separate from local event analytics; no historical backfill is inferred into the local ledger.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

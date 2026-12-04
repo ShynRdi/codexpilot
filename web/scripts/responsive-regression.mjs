@@ -31,6 +31,12 @@ const history = [{ turn: { items: [
   { type: "userMessage", text: "Please inspect this very long request with an unbroken token: " + "x".repeat(280) },
   { type: "agentMessage", text: "# Fixture response\n\n| Column | Value |\n| --- | --- |\n| Workspace | `/tmp/a-very-long-path` |\n\n```rust\n" + "let long_identifier_".repeat(30) + ";\n```" },
 ] } }];
+const telemetry = {
+  collectedAt: 1796342400,
+  native: { usage: { summary: { lifetimeTokens: 12400 } }, rateLimits: { accountId: "fixture-account", rateLimitsByLimitId: { primary: { limitId: "primary", limitName: "Primary", planType: "plus", primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: 1796346000 }, secondary: { usedPercent: 18, windowDurationMins: 10080, resetsAt: 1796947200 } } } } },
+  analytics: { coverage: { partial: false }, totals: { totalTokens: 1240, inputTokens: 900, outputTokens: 340, turns: 3 }, daily: [{ date: "2026-12-03", tokens: 820, turns: 2 }, { date: "2026-12-04", tokens: 420, turns: 1 }], byModel: [{ model: "gpt-5.2", tokens: 1240, turns: 3 }], byWorkspace: [{ workspace: "codexpilot-ui-fixture", tokens: 1240, turns: 3 }] },
+  host: { application: "running", codexProtocolVersion: "0.173.0", codexDaemonConnected: true, activeSessions: 1, uptimeSeconds: 7200, memory: { availableBytes: 1073741824 }, telemetryStorageBytes: 65536 },
+};
 
 const fixtureHtml = `<!doctype html><meta charset="utf-8"><title>CodexPilot responsive regression</title><style>html,body{margin:0;overflow:hidden;background:#101013;color:#f5f3fa;font:14px system-ui}#result{white-space:pre-wrap;padding:16px}#app{display:block;width:100vw;height:100vh;border:0}</style><pre id="result">running</pre><iframe id="app" src="/" title="CodexPilot fixture"></iframe><script>
 const result = document.querySelector('#result');
@@ -83,11 +89,20 @@ async function screen(label, selector, text) { clickText(selector, text); await 
 async function run() {
   await until(() => Boolean(doc().querySelector('.app-shell')), 'authenticated app shell');
   await sleep(250);
+  if (new URL(location.href).searchParams.has('usage-screenshot')) {
+    clickText('.mobile-tabs .nav-button', 'Usage');
+    await sleep(800);
+    result.style.display = 'none';
+    return;
+  }
   reportOverflow('home');
   reportMobileEditors('home');
   await screen('workspaces', '.mobile-tabs .nav-button', 'Workspaces');
   reportMobileEditors('workspaces');
   await screen('activity', '.mobile-tabs .nav-button', 'Activity');
+  await screen('usage', '.mobile-tabs .nav-button', 'Usage');
+  reportOverflow('usage');
+  reportMobileEditors('usage');
   await screen('settings', '.mobile-tabs .nav-button', 'Settings');
   reportOverflow('settings-final');
   await screen('home-again', '.mobile-tabs .nav-button', 'Home');
@@ -126,6 +141,7 @@ const server = createServer(async (request, response) => {
   if (url.pathname === "/api/sessions") return json(response, { workspaces });
   if (url.pathname === "/api/capabilities") return json(response, { commands: [] });
   if (url.pathname === "/api/models") return json(response, models);
+  if (url.pathname === "/api/telemetry") return json(response, telemetry);
   if (url.pathname.endsWith("/history")) return json(response, history);
   if (url.pathname === "/api/approvals") return json(response, { approvals: [] });
   if (url.pathname.endsWith("/approvals")) return json(response, { approvals: [] });
@@ -162,7 +178,8 @@ server.listen(0, "127.0.0.1", () => {
           await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", `--screenshot=/tmp/codexpilot-${viewport.name}.png`, "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=${viewport.width}&height=${viewport.height}&screenshot=1`]);
         }
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-model-picker.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&model-screenshot=1`]);
-        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-desktop.png"] }));
+        await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-usage.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&usage-screenshot=1`]);
+        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-desktop.png"] }));
         server.close();
         return;
       }
