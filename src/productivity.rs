@@ -49,6 +49,7 @@ pub struct WorkflowStepInput {
 }
 
 type PromptDuplicateSource = (String, String, Option<String>, Option<String>, i64);
+type WorkflowExecutionRow = (Option<String>, Option<String>, String, i64, String);
 
 pub struct ProductivityStore {
     connection: Mutex<Connection>,
@@ -443,6 +444,194 @@ impl ProductivityStore {
         Ok(Value::Array(rows))
     }
 
+    pub fn begin_step(&self, execution_id: &str, step: i64) -> Result<Value> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
+        let row: Option<WorkflowExecutionRow> = connection
+            .query_row(
+                "SELECT thread_id,workspace,status,current_step,snapshot_json FROM workflow_executions WHERE id=?",
+                params![execution_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        let Some((thread_id, workspace, status, current_step, snapshot_json)) = row else {
+            anyhow::bail!("workflow execution not found")
+        };
+        let Some(thread_id) = thread_id else {
+            anyhow::bail!("workflow execution has no exact native thread")
+        };
+        if !["pending", "ready"].contains(&status.as_str()) {
+            anyhow::bail!("workflow execution is not ready for a native step")
+        }
+        if step != current_step {
+            anyhow::bail!("workflow step is stale or out of order")
+        }
+        let snapshot: Value = serde_json::from_str(&snapshot_json)?;
+        let Some(step_value) = snapshot["steps"]
+            .as_array()
+            .and_then(|steps| steps.get(step as usize))
+        else {
+            anyhow::bail!("workflow step not found")
+        };
+        let step_id = step_value["id"].as_str().unwrap_or("step");
+        let instructions = step_value["instructions"].as_str().unwrap_or_default();
+        let checkpoint = step_value["checkpoint"].as_bool().unwrap_or(false);
+        let now = now();
+        let transaction = connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE workflow_executions SET status='running',updated_at=? WHERE id=? AND status IN ('pending','ready') AND current_step=?",
+            params![now, execution_id, step],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("workflow step was already claimed")
+        }
+        transaction.execute(
+            "INSERT INTO workflow_checkpoints(execution_id,step_id,status,updated_at) VALUES(?,?,?,?) ON CONFLICT(execution_id,step_id) DO UPDATE SET status=excluded.status,turn_id=NULL,note=NULL,updated_at=excluded.updated_at",
+            params![execution_id, step_id, "running", now],
+        )?;
+        transaction.commit()?;
+        Ok(
+            json!({"executionId": execution_id, "threadId": thread_id, "workspace": workspace, "step": step, "stepId": step_id, "instructions": instructions, "checkpoint": checkpoint, "status": "running"}),
+        )
+    }
+
+    pub fn bind_step_turn(&self, execution_id: &str, step: i64, turn_id: &str) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
+        let snapshot_json: String = connection
+            .query_row(
+                "SELECT snapshot_json FROM workflow_executions WHERE id=?",
+                params![execution_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution not found"))?;
+        let snapshot: Value = serde_json::from_str(&snapshot_json)?;
+        let step_id = snapshot["steps"]
+            .as_array()
+            .and_then(|steps| steps.get(step as usize))
+            .and_then(|value| value["id"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("workflow step not found"))?;
+        let changed = connection.execute(
+            "UPDATE workflow_checkpoints SET turn_id=?,updated_at=? WHERE execution_id=? AND step_id=? AND status='running'",
+            params![turn_id, now(), execution_id, step_id],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("workflow step ownership was lost")
+        }
+        Ok(())
+    }
+
+    pub fn mark_execution_uncertain(
+        &self,
+        execution_id: &str,
+        step: i64,
+        note: &str,
+    ) -> Result<()> {
+        self.advance_execution(execution_id, "uncertain", step, Some(note))?;
+        Ok(())
+    }
+
+    pub fn update_step(
+        &self,
+        execution_id: &str,
+        step: i64,
+        status: &str,
+        note: Option<&str>,
+    ) -> Result<Value> {
+        if !["completed", "cancelled", "awaiting-operator"].contains(&status) {
+            anyhow::bail!("invalid operator step status")
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
+        let snapshot_json: String = connection
+            .query_row(
+                "SELECT snapshot_json FROM workflow_executions WHERE id=?",
+                params![execution_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("workflow execution not found"))?;
+        let snapshot: Value = serde_json::from_str(&snapshot_json)?;
+        let step_value = snapshot["steps"]
+            .as_array()
+            .and_then(|steps| steps.get(step as usize))
+            .ok_or_else(|| anyhow::anyhow!("workflow step not found"))?;
+        let step_id = step_value["id"].as_str().unwrap_or("step");
+        let next_step = step + 1;
+        let final_status = if status == "completed"
+            && snapshot["steps"]
+                .as_array()
+                .is_some_and(|steps| next_step >= steps.len() as i64)
+        {
+            "completed"
+        } else {
+            status
+        };
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE workflow_executions SET status=?,current_step=?,updated_at=? WHERE id=?",
+            params![
+                final_status,
+                if status == "completed" {
+                    next_step
+                } else {
+                    step
+                },
+                now(),
+                execution_id
+            ],
+        )?;
+        transaction.execute("INSERT INTO workflow_checkpoints(execution_id,step_id,status,note,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(execution_id,step_id) DO UPDATE SET status=excluded.status,note=excluded.note,updated_at=excluded.updated_at", params![execution_id, step_id, status, note, now()])?;
+        transaction.commit()?;
+        Ok(
+            json!({"executionId": execution_id, "step": step, "status": final_status, "stepStatus": status, "currentStep": if status == "completed" { next_step } else { step }}),
+        )
+    }
+
+    pub fn record_native_event(&self, thread_id: &str, turn_id: &str, method: &str) -> Result<()> {
+        let terminal = match method {
+            "turn/completed" => "completed",
+            "turn/failed" => "failed",
+            "turn/interrupted" => "interrupted",
+            _ => return Ok(()),
+        };
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
+        let match_row: Option<(String, String, String, i64)> = connection
+            .query_row(
+                "SELECT e.id,c.step_id,c.status,e.current_step FROM workflow_executions e JOIN workflow_checkpoints c ON c.execution_id=e.id WHERE e.thread_id=? AND c.turn_id=? LIMIT 1",
+                params![thread_id, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((execution_id, step_id, _, current_step)) = match_row else {
+            return Ok(());
+        };
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute("UPDATE workflow_checkpoints SET status=?,updated_at=? WHERE execution_id=? AND step_id=?", params![terminal, now(), execution_id, step_id])?;
+        let execution_status = if terminal == "completed" {
+            "awaiting-operator"
+        } else {
+            terminal
+        };
+        transaction.execute(
+            "UPDATE workflow_executions SET status=?,updated_at=? WHERE id=?",
+            params![execution_status, now(), execution_id],
+        )?;
+        transaction.commit()?;
+        let _ = current_step;
+        Ok(())
+    }
+
     pub fn advance_execution(
         &self,
         execution_id: &str,
@@ -625,7 +814,11 @@ fn local_id(prefix: &str) -> String {
 mod tests {
     use super::*;
     fn tempdir() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("codexpilot-productivity-test-{}", now()));
+        let path = std::env::temp_dir().join(format!(
+            "codexpilot-productivity-test-{}-{}",
+            now(),
+            NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
@@ -687,5 +880,34 @@ mod tests {
             store.list_executions().unwrap().as_array().unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn native_step_claim_reconciles_once_by_turn_identity() {
+        let directory = tempdir();
+        let store = ProductivityStore::open(directory.join("productivity.sqlite3")).unwrap();
+        let workflow_id = store.list_workflows().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let execution = store
+            .start_execution(&workflow_id, Some("thread-exact"), Some("/workspace"))
+            .unwrap();
+        let execution_id = execution["id"].as_str().unwrap();
+        let prepared = store.begin_step(execution_id, 0).unwrap();
+        assert_eq!(prepared["threadId"], "thread-exact");
+        store.bind_step_turn(execution_id, 0, "turn-exact").unwrap();
+        store
+            .record_native_event("thread-exact", "turn-exact", "turn/completed")
+            .unwrap();
+        assert_eq!(
+            store.list_executions().unwrap()[0]["status"],
+            "awaiting-operator"
+        );
+        assert!(store.begin_step(execution_id, 0).is_err());
+        store
+            .update_step(execution_id, 0, "completed", Some("confirmed"))
+            .unwrap();
+        assert_eq!(store.list_executions().unwrap()[0]["currentStep"], 1);
     }
 }

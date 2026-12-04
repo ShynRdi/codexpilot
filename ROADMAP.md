@@ -11,6 +11,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 4 | Advanced Features | IN PROGRESS — Phase 4C reliability/productivity controls implemented; unloaded ownership and background delivery remain gated |
 | 4F | Intelligence & Observability | IN PROGRESS — native telemetry, local analytics, usage center and host/productivity observability |
 | 4G | Engineering Productivity | IMPLEMENTED — local prompt library, durable manual workflows, read-only GitHub metadata, shortcuts and productivity navigation; agent hierarchy remains protocol-limited |
+| 4G.1 | Productivity Completion | IMPLEMENTED — read-only GitHub PR/CI metadata, exact-thread manual workflow steps, durable checkpoints, exact Quick Find navigation and version-matched native agent audit; physical/device gates remain separate |
 | 4H | Connected Ecosystem | Planned — multi-device trust, optional multi-host boundaries and verified background notifications |
 | 4I | Final Quality Gate | Planned — security, performance, mobile regression and release-readiness evidence |
 | 5 | Open Source Release | Planned — begins only after Phase 4I approval |
@@ -85,6 +86,16 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Add Agent Monitor capability disclosure; Codex 0.173.0 does not expose a stable agent hierarchy through CodexPilot's allow-listed event surface, so no agent relationships or metrics are fabricated.
 - [x] Preserve Phase 4F telemetry, authentication, native session identity and all iOS responsive protections.
 - [ ] Real authorized GitHub repository acceptance and physical iPhone acceptance remain operator gates; WebKit is unavailable on the Debian build host.
+
+## Phase 4G.1 — Productivity Completion
+- [x] Extend the verified GitHub workspace integration with bounded read-only pull request, CI, issue and release metadata through the local authenticated GitHub CLI.
+- [x] Execute one workflow step explicitly against the exact selected thread, persist the returned turn ID, reconcile terminal native events and fail closed on uncertain outcomes.
+- [x] Persist operator checkpoints transactionally and reject duplicate claims or stale workflow-step execution.
+- [x] Extend Quick Find with live sessions and the typed command registry; navigate results to exact session, prompt and workflow identities.
+- [x] Audit Codex 0.173.0 agent metadata and subagent event schemas; expose only sanitized read-only records and keep unsupported controls disabled.
+- [x] Preserve Phase 4F telemetry, authentication, iOS layout protections and mode-0600 local stores.
+- [x] Run 34 Rust tests, TypeScript/build, Clippy and 11/11 Chromium responsive states.
+- [ ] Real disposable native workflow-step execution and physical iPhone acceptance remain operator gates; WebKit is unavailable on the Debian build host.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

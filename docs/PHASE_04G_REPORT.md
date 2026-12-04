@@ -28,3 +28,5 @@ Productivity content is not telemetry and does not contain raw conversations or 
 ## Deployment
 
 The release frontend and Rust binary are deployable through the existing CodexPilot service. Native Codex is not restarted and existing device authentication/certificates are preserved. Additional hosting cost: ZERO.
+
+Phase 4G.1 completion details are recorded separately in [PHASE_04G1_REPORT.md](PHASE_04G1_REPORT.md); this original report remains the baseline Phase 4G evidence.

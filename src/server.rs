@@ -214,15 +214,24 @@ struct ProductivityQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkflowExecutionRequest {
     thread_id: Option<String>,
     workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkflowExecutionUpdate {
     status: String,
     current_step: i64,
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowStepUpdate {
+    status: String,
     note: Option<String>,
 }
 
@@ -432,6 +441,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let event_tx = events.clone();
     let event_attachments = Arc::clone(&attachments);
     let event_telemetry = Arc::clone(&telemetry);
+    let event_productivity = Arc::clone(&productivity);
     tokio::spawn(async move {
         loop {
             match daemon_events.recv().await {
@@ -439,6 +449,22 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
                     event_attachments.cleanup_event(&event);
                     if let Err(error) = event_telemetry.record_event(&event) {
                         eprintln!("codexpilot_audit event=telemetry_ingest_error kind={error:#}");
+                    }
+                    if let (Some(thread_id), Some(turn_id)) = (
+                        event["params"]["threadId"]
+                            .as_str()
+                            .or_else(|| event["params"]["turn"]["threadId"].as_str()),
+                        event["params"]["turnId"]
+                            .as_str()
+                            .or_else(|| event["params"]["turn"]["id"].as_str()),
+                    ) {
+                        if let Err(error) = event_productivity.record_native_event(
+                            thread_id,
+                            turn_id,
+                            event["method"].as_str().unwrap_or_default(),
+                        ) {
+                            eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
+                        }
                     }
                     let _ = event_tx.send(event);
                 }
@@ -529,6 +555,14 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route(
             "/productivity/executions/{id}",
             put(productivity_execution_update),
+        )
+        .route(
+            "/productivity/executions/{id}/steps/{step}/execute",
+            post(productivity_execution_step_execute),
+        )
+        .route(
+            "/productivity/executions/{id}/steps/{step}",
+            put(productivity_execution_step_update),
         )
         .route("/productivity/preferences", get(productivity_preferences))
         .route(
@@ -965,6 +999,74 @@ async fn productivity_execution_update(
         .map_err(|_| ApiError::bad_request("workflow execution transition is invalid"))
 }
 
+async fn productivity_execution_step_execute(
+    State(state): State<AppState>,
+    Path((execution_id, step)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let step = step
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request("workflow step is invalid"))?;
+    let prepared = state
+        .productivity
+        .begin_step(&execution_id, step)
+        .map_err(|_| ApiError::bad_request("workflow step is not ready"))?;
+    let thread_id = prepared["threadId"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("workflow execution has no thread"))?;
+    let instructions = prepared["instructions"].as_str().unwrap_or_default();
+    let turn = match state.client.start_turn(thread_id, instructions).await {
+        Ok(turn) => turn,
+        Err(_) => {
+            let _ = state.productivity.mark_execution_uncertain(
+                &execution_id,
+                step,
+                "native task result is uncertain; reconcile the exact session before continuing",
+            );
+            return Err(ApiError::bad_request("workflow step result is uncertain"));
+        }
+    };
+    let Some(turn_id) = turn["turn"]["id"].as_str() else {
+        let _ = state.productivity.mark_execution_uncertain(
+            &execution_id,
+            step,
+            "native turn started but the response contained no exact turn identity",
+        );
+        return Err(ApiError::bad_request(
+            "native response had no turn identity",
+        ));
+    };
+    if state
+        .productivity
+        .bind_step_turn(&execution_id, step, turn_id)
+        .is_err()
+    {
+        let _ = state.productivity.mark_execution_uncertain(
+            &execution_id,
+            step,
+            "native turn started but local workflow ownership could not be persisted",
+        );
+        return Err(ApiError::bad_request("workflow ownership is uncertain"));
+    }
+    Ok(Json(
+        json!({"executionId": execution_id, "step": step, "turnId": turn_id, "threadId": thread_id, "status": "running"}),
+    ))
+}
+
+async fn productivity_execution_step_update(
+    State(state): State<AppState>,
+    Path((execution_id, step)): Path<(String, String)>,
+    Json(input): Json<WorkflowStepUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let step = step
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request("workflow step is invalid"))?;
+    state
+        .productivity
+        .update_step(&execution_id, step, &input.status, input.note.as_deref())
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow checkpoint transition is invalid"))
+}
+
 async fn productivity_preferences(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     state
         .productivity
@@ -1004,15 +1106,47 @@ async fn productivity_search(
     if query.len() > 128 {
         return Err(ApiError::bad_request("search query is too long"));
     }
-    state
+    let mut results = state
         .productivity
         .search(&query)
-        .map(Json)
-        .map_err(|_| ApiError::backend())
+        .map_err(|_| ApiError::backend())?
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let needle = query.to_lowercase();
+    if let Ok(sessions) = state.client.sessions().await {
+        for (cwd, entries) in sessions["workspaces"].as_object().into_iter().flatten() {
+            for entry in entries.as_array().into_iter().flatten() {
+                let title = entry["thread"]["name"]
+                    .as_str()
+                    .or_else(|| entry["thread"]["title"].as_str())
+                    .unwrap_or("Codex session");
+                if format!("{title} {cwd}").to_lowercase().contains(&needle) {
+                    results.push(json!({"kind":"session","id":entry["thread"]["id"],"label":title,"detail":cwd}));
+                }
+                if results.len() >= 40 {
+                    break;
+                }
+            }
+            if results.len() >= 40 {
+                break;
+            }
+        }
+    }
+    for command in commands::registry() {
+        if format!("{} {}", command.name, command.description)
+            .to_lowercase()
+            .contains(&needle)
+        {
+            results.push(json!({"kind":"command","id":command.name,"label":format!("/{}", command.name),"detail":command.description}));
+        }
+    }
+    results.truncate(50);
+    Ok(Json(Value::Array(results)))
 }
 
 async fn productivity_agents(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if query
@@ -1022,10 +1156,70 @@ async fn productivity_agents(
     {
         return Err(ApiError::bad_request("thread identity is invalid"));
     }
+    let Some(thread_id) = query.thread.as_deref() else {
+        return Err(ApiError::bad_request("a session is required"));
+    };
+    let thread = state
+        .client
+        .read(thread_id)
+        .await
+        .map_err(|_| ApiError::bad_request("session is unavailable"))?;
+    let mut agents = Vec::new();
+    if thread["agentThreadId"].as_str().is_some()
+        || thread["parentThreadId"].as_str().is_some()
+        || thread["attachedToThreadId"].as_str().is_some()
+    {
+        agents.push(json!({
+            "threadId": thread["id"],
+            "parentThreadId": thread["parentThreadId"].as_str().or_else(|| thread["attachedToThreadId"].as_str()),
+            "agentThreadId": thread["agentThreadId"],
+            "agentNickname": thread["agentNickname"],
+            "agentRole": thread["agentRole"],
+            "source": "thread metadata"
+        }));
+    }
+    let history = state
+        .client
+        .history(thread_id)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    for turn in history.iter().take(50) {
+        let items = turn["turn"]["items"]
+            .as_array()
+            .or_else(|| turn["items"].as_array())
+            .into_iter()
+            .flatten();
+        for item in items {
+            match item["type"].as_str() {
+                Some("subAgentActivity") => agents.push(json!({
+                    "type": "subAgentActivity",
+                    "id": item["id"],
+                    "kind": item["kind"],
+                    "agentThreadId": item["agentThreadId"],
+                    "agentPath": item["agentPath"],
+                    "model": item["model"],
+                    "reasoningEffort": item["reasoningEffort"]
+                })),
+                Some("collabAgentToolCall") => agents.push(json!({
+                    "type": "collabAgentToolCall",
+                    "id": item["id"],
+                    "tool": item["tool"],
+                    "status": item["status"],
+                    "senderThreadId": item["senderThreadId"],
+                    "receiverThreadIds": item["receiverThreadIds"],
+                    "agentsStates": item["agentsStates"],
+                    "model": item["model"],
+                    "reasoningEffort": item["reasoningEffort"]
+                })),
+                _ => {}
+            }
+        }
+    }
     Ok(Json(json!({
-        "supported": false,
-        "agents": [],
-        "reason": "Codex 0.173.0 does not expose a stable agent identity hierarchy through CodexPilot's allow-listed event surface"
+        "supported": true,
+        "schema": "Codex 0.173.0 Thread metadata, subAgentActivity and collabAgentToolCall",
+        "agents": agents,
+        "controls": {"supported": false, "reason": "Agent actions are read-only until native ownership semantics are verified"}
     })))
 }
 
@@ -1063,15 +1257,115 @@ async fn productivity_github(
     )
     .await
     .unwrap_or_default();
+    let repository = remote["fullName"].as_str().unwrap_or_default();
+    let github_cli = command_available("gh");
+    let pull_requests = if github_cli {
+        gh_json(
+            &[
+                "pr",
+                "list",
+                "--repo",
+                repository,
+                "--limit",
+                "20",
+                "--json",
+                "number,title,state,isDraft,url,reviewDecision,statusCheckRollup,updatedAt",
+            ],
+            256 * 1024,
+        )
+        .await
+    } else {
+        None
+    };
+    let checks = if github_cli {
+        gh_json(
+            &[
+                "run",
+                "list",
+                "--repo",
+                repository,
+                "--limit",
+                "20",
+                "--json",
+                "databaseId,name,status,conclusion,workflowName,url,createdAt,updatedAt,headBranch",
+            ],
+            256 * 1024,
+        )
+        .await
+    } else {
+        None
+    };
+    let issues = if github_cli {
+        gh_json(
+            &[
+                "issue",
+                "list",
+                "--repo",
+                repository,
+                "--limit",
+                "20",
+                "--json",
+                "number,title,state,url,updatedAt,labels",
+            ],
+            128 * 1024,
+        )
+        .await
+    } else {
+        None
+    };
+    let release = if github_cli {
+        gh_json(
+            &[
+                "release",
+                "view",
+                "--repo",
+                repository,
+                "--json",
+                "tagName,name,isDraft,isPrerelease,publishedAt,url",
+            ],
+            64 * 1024,
+        )
+        .await
+    } else {
+        None
+    };
     Ok(Json(json!({
         "available": true,
         "repository": remote,
         "branch": branch,
         "status": status,
-        "githubCli": command_available("gh"),
+        "githubCli": github_cli,
+        "pullRequests": pull_requests.unwrap_or_else(|| json!([])),
+        "checks": checks.unwrap_or_else(|| json!([])),
+        "issues": issues.unwrap_or_else(|| json!([])),
+        "release": release.unwrap_or(Value::Null),
         "readOnly": true,
-        "message": "Repository metadata is available. Pull requests and CI require an authenticated local GitHub CLI."
+        "message": if github_cli { "Repository, pull request, issue and CI metadata was read through the authenticated local GitHub CLI. No mutation command is exposed." } else { "Repository metadata is available. Pull requests and CI require an authenticated local GitHub CLI." }
     })))
+}
+
+async fn gh_json(args: &[&str], max_bytes: usize) -> Option<Value> {
+    let mut command = Command::new("/usr/bin/gh");
+    let output = timeout(
+        Duration::from_secs(8),
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_PAGER", "cat")
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() || output.stdout.len() > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn command_available(command: &str) -> bool {
