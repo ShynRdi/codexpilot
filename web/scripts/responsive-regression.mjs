@@ -37,6 +37,8 @@ const telemetry = {
   analytics: { coverage: { partial: false }, totals: { totalTokens: 1240, inputTokens: 900, outputTokens: 340, turns: 3 }, daily: [{ date: "2026-12-03", tokens: 820, turns: 2 }, { date: "2026-12-04", tokens: 420, turns: 1 }], byModel: [{ model: "gpt-5.2", tokens: 1240, turns: 3 }], byWorkspace: [{ workspace: "codexpilot-ui-fixture", tokens: 1240, turns: 3 }] },
   host: { application: "running", codexProtocolVersion: "0.173.0", codexDaemonConnected: true, activeSessions: 1, uptimeSeconds: 7200, memory: { availableBytes: 1073741824 }, telemetryStorageBytes: 65536 },
 };
+const productivityPrompts = [{ id: "fixture-prompt", title: "Feature implementation", body: "Implement {{feature}} in {{workspace}}.", category: "Feature", tags: ["build"], builtin: true }];
+const productivityWorkflows = [{ id: "fixture-workflow", name: "Feature development", description: "A careful manual workflow.", builtin: true, steps: [{ id: "step-1", title: "Inspect", instructions: "Inspect the selected workspace.", checkpoint: true }, { id: "step-2", title: "Verify", instructions: "Run the focused checks.", checkpoint: true }] }];
 
 const fixtureHtml = `<!doctype html><meta charset="utf-8"><title>CodexPilot responsive regression</title><style>html,body{margin:0;overflow:hidden;background:#101013;color:#f5f3fa;font:14px system-ui}#result{white-space:pre-wrap;padding:16px}#app{display:block;width:100vw;height:100vh;border:0}</style><pre id="result">running</pre><iframe id="app" src="/" title="CodexPilot fixture"></iframe><script>
 const result = document.querySelector('#result');
@@ -95,15 +97,24 @@ async function run() {
     result.style.display = 'none';
     return;
   }
+  if (new URL(location.href).searchParams.has('prompt-screenshot')) {
+    clickText('.mobile-tabs .nav-button', 'More'); await sleep(160); clickText('.more-card', 'Prompt library'); await sleep(700); result.style.display = 'none'; return;
+  }
+  if (new URL(location.href).searchParams.has('workflow-screenshot')) {
+    clickText('.mobile-tabs .nav-button', 'More'); await sleep(160); clickText('.more-card', 'Workflows'); await sleep(700); result.style.display = 'none'; return;
+  }
   reportOverflow('home');
   reportMobileEditors('home');
-  await screen('workspaces', '.mobile-tabs .nav-button', 'Workspaces');
+  await screen('workspaces', '.mobile-tabs .nav-button', 'Projects');
   reportMobileEditors('workspaces');
   await screen('activity', '.mobile-tabs .nav-button', 'Activity');
   await screen('usage', '.mobile-tabs .nav-button', 'Usage');
   reportOverflow('usage');
   reportMobileEditors('usage');
-  await screen('settings', '.mobile-tabs .nav-button', 'Settings');
+  await screen('more', '.mobile-tabs .nav-button', 'More');
+  reportOverflow('more');
+  clickText('.more-card', 'Settings');
+  await sleep(120);
   reportOverflow('settings-final');
   await screen('home-again', '.mobile-tabs .nav-button', 'Home');
   const session = doc().querySelector('.recent-list .session-row-card'); if (!session) throw new Error('Missing fixture session'); session.click();
@@ -142,6 +153,12 @@ const server = createServer(async (request, response) => {
   if (url.pathname === "/api/capabilities") return json(response, { commands: [] });
   if (url.pathname === "/api/models") return json(response, models);
   if (url.pathname === "/api/telemetry") return json(response, telemetry);
+  if (url.pathname === "/api/productivity/prompts") return json(response, productivityPrompts);
+  if (url.pathname === "/api/productivity/workflows") return json(response, productivityWorkflows);
+  if (url.pathname === "/api/productivity/executions") return json(response, []);
+  if (url.pathname === "/api/productivity/preferences") return json(response, { pinnedSessions: [], favoriteWorkspaces: [] });
+  if (url.pathname === "/api/productivity/agents") return json(response, { supported: false, agents: [], reason: "Fixture: native hierarchy unavailable" });
+  if (url.pathname === "/api/productivity/search") return json(response, []);
   if (url.pathname.endsWith("/history")) return json(response, history);
   if (url.pathname === "/api/approvals") return json(response, { approvals: [] });
   if (url.pathname.endsWith("/approvals")) return json(response, { approvals: [] });
@@ -179,7 +196,9 @@ server.listen(0, "127.0.0.1", () => {
         }
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-model-picker.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&model-screenshot=1`]);
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-usage.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&usage-screenshot=1`]);
-        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-desktop.png"] }));
+        await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-prompts.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&prompt-screenshot=1`]);
+        await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-workflows.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&workflow-screenshot=1`]);
+        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-prompts.png", "/tmp/codexpilot-workflows.png", "/tmp/codexpilot-desktop.png"] }));
         server.close();
         return;
       }

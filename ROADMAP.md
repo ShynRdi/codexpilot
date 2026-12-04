@@ -10,7 +10,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 3 | Remote Access & Security | IMPLEMENTED DIRECT ACCESS BASELINE — loopback default, restricted Caddy HTTPS, pairing/auth, CSRF/origin checks, revocation and fail-closed approvals; physical iPhone trust/reachability remains an operator gate |
 | 4 | Advanced Features | IN PROGRESS — Phase 4C reliability/productivity controls implemented; unloaded ownership and background delivery remain gated |
 | 4F | Intelligence & Observability | IN PROGRESS — native telemetry, local analytics, usage center and host/productivity observability |
-| 4G | Engineering Productivity | Planned — prompt library, workflows, read-only GitHub center and productivity navigation |
+| 4G | Engineering Productivity | IMPLEMENTED — local prompt library, durable manual workflows, read-only GitHub metadata, shortcuts and productivity navigation; agent hierarchy remains protocol-limited |
 | 4H | Connected Ecosystem | Planned — multi-device trust, optional multi-host boundaries and verified background notifications |
 | 4I | Final Quality Gate | Planned — security, performance, mobile regression and release-readiness evidence |
 | 5 | Open Source Release | Planned — begins only after Phase 4I approval |
@@ -75,6 +75,16 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Representative real `thread/tokenUsage/updated` notification on one bounded disposable turn; schema-correct identity matching, parsing, duplicate handling, persistence and workspace/model attribution passed.
 - [ ] Physical iPhone visual acceptance of the Usage Center; Chromium responsive coverage is automated, WebKit is unavailable on the Debian host.
 - [x] Verified native historical account source semantics: date-keyed daily buckets and lifetime/peak/streak summary remain separate from local event analytics; no historical backfill is inferred into the local ledger.
+
+## Phase 4G — Engineering Productivity
+- [x] Add a separate mode-0600 productivity SQLite store with transactional migrations for prompts, workflow templates/executions, checkpoints, pinned sessions, favorite workspaces and recent local preferences.
+- [x] Add authenticated Prompt Library CRUD, duplication, search, favorites/tags/categories, built-in templates, explicit variable resolution, insertion into the composer and sanitized JSON export.
+- [x] Add authenticated manual Workflow Builder with built-in engineering workflows, durable execution snapshots, explicit checkpoints and conservative state transitions; native turns remain operator-submitted and are never automatically retried.
+- [x] Add read-only GitHub Center metadata from a verified workspace origin and fixed Git invocation; GitHub PR/CI details remain unavailable when the authorized local GitHub CLI is absent.
+- [x] Add local favorites, pinned sessions and bounded productivity Quick Find results without modifying native Codex history.
+- [x] Add Agent Monitor capability disclosure; Codex 0.173.0 does not expose a stable agent hierarchy through CodexPilot's allow-listed event surface, so no agent relationships or metrics are fabricated.
+- [x] Preserve Phase 4F telemetry, authentication, native session identity and all iOS responsive protections.
+- [ ] Real authorized GitHub repository acceptance and physical iPhone acceptance remain operator gates; WebKit is unavailable on the Debian build host.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

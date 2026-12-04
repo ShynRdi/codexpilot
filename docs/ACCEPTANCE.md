@@ -95,3 +95,9 @@ corepack npm --prefix web run test:responsive
 ```
 
 It serves the production build with disposable authenticated fixtures and checks page-level horizontal bounds, overflowing descendants, critical control bounds, screen navigation, the structured reasoning-effort display, the exact future-turn settings request, computed mobile editor font sizes, one conversation header, functional search, keyboard-like composer bounds, and Latest/composer separation. The checked Chromium matrix is 320, 375, 390, 402, 414, 430, reduced-height keyboard-like viewports, mobile landscape, tablet, and desktop. WebKit is not installed on the Debian validation host; physical iPhone keyboard and safe-area verification is therefore reported separately and is not inferred from Chromium.
+
+## Phase 4G engineering productivity
+
+Automated evidence on the Phase 4G branch includes Rust store/server tests, TypeScript compilation, Vite production build and the existing responsive fixture. The store tests cover default seeding, prompt round trips, explicit variable-bearing bodies, manual workflow execution persistence and checkpoint transitions. Server tests cover GitHub remote allow-list parsing. The responsive fixture remains the source of truth for the existing 11 viewport states; new productivity screens use the same mobile-safe CSS primitives and authenticated API boundary.
+
+The real-daemon surface is unchanged: productivity routes do not start, resume, steer or interrupt Codex turns. A real authorized GitHub repository and physical iPhone visual acceptance are operator gates. Agent hierarchy is BLOCKED by the installed 0.173.0 protocol surface and is reported as unavailable rather than simulated.

@@ -7,7 +7,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
@@ -36,6 +36,10 @@ use codexpilot::{
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
 
+#[path = "productivity.rs"]
+mod productivity;
+use productivity::{ProductivityStore, PromptInput, WorkflowInput};
+
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_LIMIT: usize = 5;
@@ -57,6 +61,7 @@ struct AppState {
     auth: Arc<AuthState>,
     attachments: Arc<AttachmentStore>,
     telemetry: Arc<TelemetryStore>,
+    productivity: Arc<ProductivityStore>,
 }
 
 struct AttachmentStore {
@@ -189,6 +194,36 @@ struct ApprovalDecisionRequest {
 #[derive(Debug, Deserialize)]
 struct FileQuery {
     path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreferencePath {
+    kind: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreferenceRequest {
+    pinned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductivityQuery {
+    q: Option<String>,
+    thread: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowExecutionRequest {
+    thread_id: Option<String>,
+    workspace: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowExecutionUpdate {
+    status: String,
+    current_step: i64,
+    note: Option<String>,
 }
 
 impl AttachmentStore {
@@ -389,6 +424,9 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let telemetry = Arc::new(TelemetryStore::open(
         config_path.with_file_name("telemetry.sqlite3"),
     )?);
+    let productivity = Arc::new(ProductivityStore::open(
+        config_path.with_file_name("productivity.sqlite3"),
+    )?);
     let (events, _) = broadcast::channel(2048);
     let mut daemon_events = client.events();
     let event_tx = events.clone();
@@ -421,6 +459,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         auth,
         attachments,
         telemetry,
+        productivity,
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -454,6 +493,51 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/models", get(models))
         .route("/usage", get(usage))
         .route("/telemetry", get(telemetry))
+        .route(
+            "/productivity/prompts",
+            get(productivity_prompts).post(productivity_prompt_create),
+        )
+        .route(
+            "/productivity/prompts/{id}",
+            put(productivity_prompt_update).delete(productivity_prompt_delete),
+        )
+        .route(
+            "/productivity/prompts/{id}/duplicate",
+            post(productivity_prompt_duplicate),
+        )
+        .route(
+            "/productivity/prompts/{id}/use",
+            post(productivity_prompt_use),
+        )
+        .route(
+            "/productivity/workflows",
+            get(productivity_workflows).post(productivity_workflow_create),
+        )
+        .route(
+            "/productivity/workflows/{id}",
+            put(productivity_workflow_update),
+        )
+        .route(
+            "/productivity/workflows/{id}/duplicate",
+            post(productivity_workflow_duplicate),
+        )
+        .route(
+            "/productivity/workflows/{id}/executions",
+            post(productivity_execution_start),
+        )
+        .route("/productivity/executions", get(productivity_executions))
+        .route(
+            "/productivity/executions/{id}",
+            put(productivity_execution_update),
+        )
+        .route("/productivity/preferences", get(productivity_preferences))
+        .route(
+            "/productivity/preferences/{kind}/{value}",
+            put(productivity_preference_set).delete(productivity_preference_delete),
+        )
+        .route("/productivity/search", get(productivity_search))
+        .route("/productivity/github", get(productivity_github))
+        .route("/productivity/agents", get(productivity_agents))
         .route("/skills", get(skills))
         .route("/mcp", get(mcp))
         .route("/sessions", get(sessions).post(new_session))
@@ -730,6 +814,300 @@ async fn telemetry(
         "analytics": analytics,
         "host": host_snapshot(&state, &sessions),
     })))
+}
+
+async fn productivity_prompts(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .list_prompts(query.q.as_deref())
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn productivity_prompt_create(
+    State(state): State<AppState>,
+    Json(input): Json<PromptInput>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .save_prompt(None, &input)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("prompt is invalid"))
+}
+
+async fn productivity_prompt_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<PromptInput>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .save_prompt(Some(&id), &input)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("prompt is invalid or read-only"))
+}
+
+async fn productivity_prompt_delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .productivity
+        .delete_prompt(&id)
+        .map_err(|_| ApiError::bad_request("prompt is unavailable or read-only"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn productivity_prompt_duplicate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .duplicate_prompt(&id)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("prompt is unavailable"))
+}
+
+async fn productivity_prompt_use(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .productivity
+        .mark_prompt_used(&id)
+        .map_err(|_| ApiError::bad_request("prompt is unavailable"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn productivity_workflows(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .list_workflows()
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn productivity_workflow_create(
+    State(state): State<AppState>,
+    Json(input): Json<WorkflowInput>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .save_workflow(None, &input)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow is invalid"))
+}
+
+async fn productivity_workflow_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<WorkflowInput>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .save_workflow(Some(&id), &input)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow is invalid or read-only"))
+}
+
+async fn productivity_workflow_duplicate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .duplicate_workflow(&id)
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow is unavailable"))
+}
+
+async fn productivity_execution_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<WorkflowExecutionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .start_execution(&id, input.thread_id.as_deref(), input.workspace.as_deref())
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow execution cannot be started"))
+}
+
+async fn productivity_executions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .list_executions()
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn productivity_execution_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<WorkflowExecutionUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    if input.current_step < 0 || input.current_step > 1000 {
+        return Err(ApiError::bad_request("workflow step is invalid"));
+    }
+    state
+        .productivity
+        .advance_execution(
+            &id,
+            &input.status,
+            input.current_step,
+            input.note.as_deref(),
+        )
+        .map(Json)
+        .map_err(|_| ApiError::bad_request("workflow execution transition is invalid"))
+}
+
+async fn productivity_preferences(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state
+        .productivity
+        .preferences()
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn productivity_preference_set(
+    State(state): State<AppState>,
+    Path(path): Path<PreferencePath>,
+    Json(input): Json<PreferenceRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .productivity
+        .set_pin(&path.kind, &path.value, input.pinned)
+        .map_err(|_| ApiError::bad_request("preference is invalid"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn productivity_preference_delete(
+    State(state): State<AppState>,
+    Path(path): Path<PreferencePath>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .productivity
+        .set_pin(&path.kind, &path.value, false)
+        .map_err(|_| ApiError::bad_request("preference is invalid"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn productivity_search(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let query = query.q.unwrap_or_default();
+    if query.len() > 128 {
+        return Err(ApiError::bad_request("search query is too long"));
+    }
+    state
+        .productivity
+        .search(&query)
+        .map(Json)
+        .map_err(|_| ApiError::backend())
+}
+
+async fn productivity_agents(
+    State(_state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query
+        .thread
+        .as_deref()
+        .is_some_and(|thread| thread.len() > 256)
+    {
+        return Err(ApiError::bad_request("thread identity is invalid"));
+    }
+    Ok(Json(json!({
+        "supported": false,
+        "agents": [],
+        "reason": "Codex 0.173.0 does not expose a stable agent identity hierarchy through CodexPilot's allow-listed event surface"
+    })))
+}
+
+async fn productivity_github(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(thread) = query.thread.as_deref() else {
+        return Err(ApiError::bad_request("a session is required"));
+    };
+    let root = workspace_path(&state, thread, ".").await?;
+    let remote = git_output(&root, &["remote", "get-url", "origin"])
+        .await
+        .ok();
+    let Some(remote) = remote.and_then(|remote| parse_github_remote(remote.trim())) else {
+        return Ok(Json(
+            json!({"available": false, "reason": "workspace has no verified GitHub origin"}),
+        ));
+    };
+    let branch = git_output(&root, &["branch", "--show-current"])
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let status = git_output(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=no",
+            "--",
+            ".",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    Ok(Json(json!({
+        "available": true,
+        "repository": remote,
+        "branch": branch,
+        "status": status,
+        "githubCli": command_available("gh"),
+        "readOnly": true,
+        "message": "Repository metadata is available. Pull requests and CI require an authenticated local GitHub CLI."
+    })))
+}
+
+fn command_available(command: &str) -> bool {
+    std::process::Command::new(command)
+        .arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn parse_github_remote(remote: &str) -> Option<Value> {
+    let normalized = remote.strip_suffix(".git").unwrap_or(remote);
+    let path = normalized
+        .strip_prefix("https://github.com/")
+        .or_else(|| normalized.strip_prefix("http://github.com/"))
+        .or_else(|| normalized.strip_prefix("git@github.com:"))?;
+    let mut parts = path.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some()
+        || owner.is_empty()
+        || name.is_empty()
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        return None;
+    }
+    Some(
+        json!({"owner": owner, "name": name, "fullName": format!("{owner}/{name}"), "url": format!("https://github.com/{owner}/{name}")}),
+    )
 }
 
 fn unix_now() -> i64 {
@@ -1650,5 +2028,20 @@ mod tests {
         assert!(is_sensitive_name("id_ed25519"));
         assert!(is_sensitive_name("client-secret.pem"));
         assert!(!is_sensitive_name("README.md"));
+    }
+
+    #[test]
+    fn github_remote_parser_accepts_only_github_repository_shapes() {
+        assert_eq!(
+            parse_github_remote("git@github.com:owner/repo.git").unwrap()["fullName"],
+            "owner/repo"
+        );
+        assert_eq!(
+            parse_github_remote("https://github.com/owner/repo").unwrap()["url"],
+            "https://github.com/owner/repo"
+        );
+        assert!(parse_github_remote("https://example.com/owner/repo").is_none());
+        assert!(parse_github_remote("https://github.com/owner/repo/extra").is_none());
+        assert!(parse_github_remote("https://github.com/owner/repo?token=secret").is_none());
     }
 }
