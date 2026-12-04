@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v10-phase4g-productivity";
+const CACHE = "codexpilot-shell-v11-phase4g1-productivity-completion";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {

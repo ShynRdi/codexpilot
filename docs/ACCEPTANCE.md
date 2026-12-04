@@ -101,3 +101,18 @@ It serves the production build with disposable authenticated fixtures and checks
 Automated evidence on the Phase 4G branch includes Rust store/server tests, TypeScript compilation, Vite production build and the existing responsive fixture. The store tests cover default seeding, prompt round trips, explicit variable-bearing bodies, manual workflow execution persistence and checkpoint transitions. Server tests cover GitHub remote allow-list parsing. The responsive fixture remains the source of truth for the existing 11 viewport states; new productivity screens use the same mobile-safe CSS primitives and authenticated API boundary.
 
 The real-daemon surface is unchanged: productivity routes do not start, resume, steer or interrupt Codex turns. A real authorized GitHub repository and physical iPhone visual acceptance are operator gates. Agent hierarchy is BLOCKED by the installed 0.173.0 protocol surface and is reported as unavailable rather than simulated.
+
+## Phase 4G.1 productivity completion
+
+The focused completion evidence is:
+
+```sh
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+corepack npm --prefix web run build
+corepack npm --prefix web run test:responsive
+```
+
+The automated suite contains 34 passing Rust tests, TypeScript compilation and 11/11 Chromium responsive states. New server coverage exercises the durable native-step claim/bind/reconcile path and refuses a second claim after a checkpoint is awaiting the operator. GitHub remote parsing remains allow-listed; the running service reads PR/CI/issue/release metadata only through fixed local `gh` commands. Quick Find result assertions preserve exact IDs for sessions, prompts and workflows. The native audit is schema-matched to Codex 0.173.0 and returns only sanitized agent metadata/event kinds.
+
+The remaining acceptance gates are intentionally separate: one operator-run disposable native workflow step through the deployed service, an authorized real GitHub workspace check, and physical iPhone visual acceptance. WebKit is unavailable on the Debian build host. No native daemon restart or real project mutation is required for the automated evidence.
