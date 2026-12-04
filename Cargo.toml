@@ -5,6 +5,7 @@ edition = "2021"
 default-run = "codexpilot"
 publish = false
 description = "Local multi-session control client for the Codex app-server daemon"
+license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"

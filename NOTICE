@@ -1,0 +1,14 @@
+CodexPilot
+
+CodexPilot is an independent project and is not affiliated with or endorsed
+by OpenAI.
+
+The checked-in Codex 0.173.0 protocol schemas under
+`docs/protocol/codex-0.173.0/` were generated from the official Codex
+app-server release tag `rust-v0.173.0`. The upstream Codex source identifies
+those artifacts as Apache-2.0 licensed. Source and license reference:
+https://github.com/openai/codex/tree/rust-v0.173.0
+
+Rust and npm dependencies retain their respective upstream licenses. See
+Cargo.lock, web/package-lock.json and the release dependency inventory for
+the exact versions. This NOTICE does not replace any upstream license text.

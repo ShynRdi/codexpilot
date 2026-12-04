@@ -4,4 +4,4 @@ This release packages the authenticated PWA, native Codex session controls, mode
 
 Compatibility requires a separately installed compatible Codex CLI/app-server. The supported release target is Linux x86_64 on Debian/Ubuntu-style systems. Unloaded-session ownership, other-client approvals, unified host proxying, full historical local telemetry and reliable closed-PWA delivery remain documented limitations.
 
-Release assets will be linked only after license approval, history privacy remediation and explicit publication authorization.
+The project license is Apache-2.0. Release assets remain unpublished until the final advisory scan, CI review and explicit publication authorization are complete.
