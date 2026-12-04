@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v12-phase4h-connected-ecosystem";
+const CACHE = "codexpilot-shell-v13-web-push-delivery";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {
@@ -31,7 +31,8 @@ self.addEventListener("push", (event) => {
     completed: "Codex task completed.",
     failed: "Codex needs your attention.",
     approval: "Codex needs your attention.",
-    usage: "Account usage is approaching its configured warning threshold."
+    usage: "Account usage is approaching its configured warning threshold.",
+    test: "CodexPilot test notification."
   };
   let kind = "completed";
   try { kind = JSON.parse(event.data?.text() || "{}").kind || kind; } catch {}

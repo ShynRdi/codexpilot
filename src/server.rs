@@ -40,6 +40,9 @@ use codexpilot::{
 #[path = "productivity.rs"]
 mod productivity;
 use productivity::{ProductivityStore, PromptInput, WorkflowInput};
+#[path = "push.rs"]
+mod push;
+use push::{PushKeys, PushSender, PushSubscriptionData, VapidState};
 
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
@@ -68,6 +71,7 @@ struct AppState {
     attachments: Arc<AttachmentStore>,
     telemetry: Arc<TelemetryStore>,
     productivity: Arc<ProductivityStore>,
+    push: Arc<PushSender>,
 }
 
 struct AttachmentStore {
@@ -97,6 +101,8 @@ struct AuthConfig {
     security_events: Vec<SecurityEvent>,
     #[serde(default)]
     push_subscriptions: Vec<PushSubscription>,
+    #[serde(default)]
+    push_preferences: HashMap<String, PushPreferences>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,9 +132,51 @@ struct SecurityEvent {
 struct PushSubscription {
     device_id: String,
     endpoint: String,
-    keys: Option<Value>,
+    keys: Option<PushKeys>,
     created_at: i64,
     last_seen: i64,
+    #[serde(default)]
+    last_attempt: Option<i64>,
+    #[serde(default)]
+    last_outcome: Option<String>,
+    #[serde(default)]
+    last_detail: Option<String>,
+    #[serde(default)]
+    delivered_events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushPreferences {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    completed: bool,
+    #[serde(default = "default_true")]
+    failed: bool,
+    #[serde(default = "default_true")]
+    approval: bool,
+    #[serde(default = "default_true")]
+    goal: bool,
+    #[serde(default = "default_true")]
+    usage: bool,
+}
+
+impl Default for PushPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            completed: true,
+            failed: true,
+            approval: true,
+            goal: true,
+            usage: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,7 +189,18 @@ struct DeviceNameRequest {
 #[serde(rename_all = "camelCase")]
 struct PushSubscriptionRequest {
     endpoint: String,
-    keys: Option<Value>,
+    keys: Option<PushKeys>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushPreferencesRequest {
+    enabled: bool,
+    completed: bool,
+    failed: bool,
+    approval: bool,
+    goal: bool,
+    usage: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,6 +561,8 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
 
     let config_path = options.config.unwrap_or(default_config_path()?);
     let auth_config = load_or_create_config(&config_path)?;
+    let vapid = VapidState::load_or_create(&config_path)?;
+    let push = Arc::new(PushSender::new(vapid)?);
     let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
     if let Some(pairing) = auth_config.pairing.as_ref() {
         eprintln!(
@@ -528,6 +589,8 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let event_attachments = Arc::clone(&attachments);
     let event_telemetry = Arc::clone(&telemetry);
     let event_productivity = Arc::clone(&productivity);
+    let event_push = Arc::clone(&push);
+    let event_auth = Arc::clone(&auth);
     tokio::spawn(async move {
         loop {
             match daemon_events.recv().await {
@@ -552,6 +615,13 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
                             eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
                         }
                     }
+                    if let Some(notification) = push_notification(&event) {
+                        let push = Arc::clone(&event_push);
+                        let auth = Arc::clone(&event_auth);
+                        tokio::spawn(async move {
+                            dispatch_push(push, auth, notification).await;
+                        });
+                    }
                     let _ = event_tx.send(event);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -572,6 +642,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         attachments,
         telemetry,
         productivity,
+        push,
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -611,6 +682,12 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/pairing", post(create_pairing))
         .route("/auth/security-events", get(security_events))
         .route("/auth/push", post(register_push).delete(remove_push))
+        .route("/auth/push/status", get(push_status))
+        .route(
+            "/auth/push/preferences",
+            get(push_preferences).put(update_push_preferences),
+        )
+        .route("/auth/push/test", post(test_push))
         .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
         .route("/models", get(models))
@@ -852,6 +929,7 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     config
         .push_subscriptions
         .retain(|subscription| subscription.device_id != device_id);
+    config.push_preferences.remove(&device_id);
     config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
     record_security_event(&mut config, "device_revoked", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
@@ -921,6 +999,7 @@ async fn revoke_device(
     config
         .push_subscriptions
         .retain(|subscription| subscription.device_id != id);
+    config.push_preferences.remove(&id);
     if config.devices.is_empty() {
         config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
     }
@@ -964,6 +1043,7 @@ async fn revoke_all_devices(
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
     config.devices.clear();
     config.push_subscriptions.clear();
+    config.push_preferences.clear();
     config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
     record_security_event(&mut config, "devices_revoked_all", Some(&current));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
@@ -1024,24 +1104,29 @@ async fn register_push(
     if !push_endpoint_allowed(&body.endpoint) || body.endpoint.len() > 2048 {
         return Err(ApiError::bad_request("push endpoint is not supported"));
     }
-    if body
+    let keys = body
         .keys
-        .as_ref()
-        .is_some_and(|keys| keys.to_string().len() > 4096)
-    {
-        return Err(ApiError::bad_request("push subscription is too large"));
-    }
+        .filter(valid_push_keys)
+        .ok_or_else(|| ApiError::bad_request("push subscription keys are invalid"))?;
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
     config.push_subscriptions.retain(|subscription| {
-        !(subscription.device_id == device_id && subscription.endpoint == body.endpoint)
+        subscription.device_id != device_id || subscription.endpoint == body.endpoint
     });
     config.push_subscriptions.push(PushSubscription {
         device_id: device_id.clone(),
         endpoint: body.endpoint,
-        keys: body.keys,
+        keys: Some(keys),
         created_at: now(),
         last_seen: now(),
+        last_attempt: None,
+        last_outcome: None,
+        last_detail: None,
+        delivered_events: Vec::new(),
     });
+    config
+        .push_preferences
+        .entry(device_id.clone())
+        .or_insert_with(PushPreferences::default);
     config.push_subscriptions.truncate(DEVICE_LIMIT * 4);
     record_security_event(&mut config, "push_subscription_added", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
@@ -1064,6 +1149,266 @@ async fn remove_push(
     record_security_event(&mut config, "push_subscription_removed", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     Ok(Json(json!({"removed": true})))
+}
+
+#[derive(Clone)]
+struct PushNotification {
+    id: String,
+    kind: &'static str,
+    payload: Vec<u8>,
+    topic: String,
+}
+
+fn push_notification(event: &Value) -> Option<PushNotification> {
+    let method = event.get("method")?.as_str()?;
+    let params = event.get("params").unwrap_or(&Value::Null);
+    let (kind, identity) = match method {
+        "turn/completed" | "turn/failed" => {
+            let thread = params.get("threadId").and_then(Value::as_str).or_else(|| {
+                params
+                    .get("turn")
+                    .and_then(|turn| turn.get("threadId"))
+                    .and_then(Value::as_str)
+            })?;
+            let turn = params.get("turnId").and_then(Value::as_str).or_else(|| {
+                params
+                    .get("turn")
+                    .and_then(|turn| turn.get("id"))
+                    .and_then(Value::as_str)
+            })?;
+            (
+                if method == "turn/completed" {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                format!("{thread}:{turn}"),
+            )
+        }
+        "pilot/approval/request" => {
+            let request_id = params.get("requestId")?;
+            ("approval", serde_json::to_string(request_id).ok()?)
+        }
+        "thread/goal/updated" => {
+            let status = params
+                .get("goal")
+                .and_then(|goal| goal.get("status"))
+                .and_then(Value::as_str)?;
+            if status != "complete" {
+                return None;
+            }
+            (
+                "goal",
+                format!(
+                    "{}:{}",
+                    params.get("threadId")?.as_str()?,
+                    params.get("turnId").unwrap_or(&Value::Null)
+                ),
+            )
+        }
+        _ => return None,
+    };
+    let id = format!("{method}:{identity}");
+    Some(PushNotification {
+        topic: push::topic_for(&id),
+        payload: serde_json::to_vec(&json!({"kind": kind})).ok()?,
+        id,
+        kind,
+    })
+}
+
+async fn dispatch_push(
+    push: Arc<PushSender>,
+    auth: Arc<AuthState>,
+    notification: PushNotification,
+) {
+    if !push.claim_event(&notification.id) {
+        return;
+    }
+    let candidates = {
+        let Ok(config) = auth.config.lock() else {
+            return;
+        };
+        config
+            .push_subscriptions
+            .iter()
+            .filter(|subscription| {
+                let preferences = config
+                    .push_preferences
+                    .get(&subscription.device_id)
+                    .cloned()
+                    .unwrap_or_default();
+                preferences.enabled
+                    && match notification.kind {
+                        "completed" => preferences.completed,
+                        "failed" => preferences.failed,
+                        "approval" => preferences.approval,
+                        "goal" => preferences.goal,
+                        _ => false,
+                    }
+                    && !subscription.delivered_events.contains(&notification.id)
+                    && subscription.keys.is_some()
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for subscription in candidates {
+        let Some(keys) = subscription.keys.clone() else {
+            continue;
+        };
+        let data = PushSubscriptionData {
+            endpoint: subscription.endpoint.clone(),
+            keys,
+        };
+        let outcome = push
+            .send(&data, &notification.payload, &notification.topic)
+            .await;
+        let Ok(mut config) = auth.config.lock() else {
+            continue;
+        };
+        if outcome.status == "expired" {
+            config.push_subscriptions.retain(|current| {
+                !(current.device_id == subscription.device_id
+                    && current.endpoint == subscription.endpoint)
+            });
+        } else if let Some(current) = config.push_subscriptions.iter_mut().find(|current| {
+            current.device_id == subscription.device_id && current.endpoint == subscription.endpoint
+        }) {
+            current.last_attempt = Some(now());
+            current.last_outcome = Some(outcome.status.clone());
+            current.last_detail = outcome.detail.clone();
+            if outcome.status == "submitted" {
+                current.delivered_events.push(notification.id.clone());
+                if current.delivered_events.len() > 64 {
+                    let remove = current.delivered_events.len() - 64;
+                    current.delivered_events.drain(0..remove);
+                }
+            }
+        }
+        let _ = save_config(&auth.path, &config);
+    }
+}
+
+async fn push_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    let subscription = config
+        .push_subscriptions
+        .iter()
+        .filter(|subscription| subscription.device_id == device_id)
+        .max_by_key(|subscription| subscription.last_seen)
+        .map(|subscription| {
+            json!({
+                "subscribed": true,
+                "lastAttempt": subscription.last_attempt,
+                "lastOutcome": subscription.last_outcome,
+                "lastDetail": subscription.last_detail,
+            })
+        })
+        .unwrap_or_else(|| json!({"subscribed": false}));
+    let preferences = config
+        .push_preferences
+        .get(&device_id)
+        .cloned()
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "supported": true,
+        "secureOrigin": state.auth.secure_cookie,
+        "vapid": {
+            "configured": state.push.vapid().configured(),
+            "subjectConfigured": state.push.vapid().subject_configured(),
+            "publicKey": state.push.vapid().public_key(),
+        },
+        "subscription": subscription,
+        "preferences": preferences,
+    })))
+}
+
+async fn push_preferences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({
+        "preferences": config.push_preferences.get(&device_id).cloned().unwrap_or_default()
+    })))
+}
+
+async fn update_push_preferences(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PushPreferencesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    let preferences = PushPreferences {
+        enabled: body.enabled,
+        completed: body.completed,
+        failed: body.failed,
+        approval: body.approval,
+        goal: body.goal,
+        usage: body.usage,
+    };
+    config
+        .push_preferences
+        .insert(device_id, preferences.clone());
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"preferences": preferences})))
+}
+
+async fn test_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let subscription = {
+        let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+        config
+            .push_subscriptions
+            .iter()
+            .filter(|subscription| subscription.device_id == device_id)
+            .max_by_key(|subscription| subscription.last_seen)
+            .cloned()
+            .ok_or_else(|| ApiError::conflict("this device has no active push subscription"))?
+    };
+    let keys = subscription
+        .keys
+        .clone()
+        .ok_or_else(|| ApiError::bad_request("push subscription keys are unavailable"))?;
+    let data = PushSubscriptionData {
+        endpoint: subscription.endpoint.clone(),
+        keys,
+    };
+    let outcome = state
+        .push
+        .send(
+            &data,
+            br#"{"kind":"test"}"#,
+            &push::topic_for(&format!("test:{}", now())),
+        )
+        .await;
+    let Ok(mut config) = state.auth.config.lock() else {
+        return Err(ApiError::backend());
+    };
+    if let Some(current) = config
+        .push_subscriptions
+        .iter_mut()
+        .find(|current| current.device_id == device_id && current.endpoint == subscription.endpoint)
+    {
+        current.last_attempt = Some(now());
+        current.last_outcome = Some(outcome.status.clone());
+        current.last_detail = outcome.detail.clone();
+    }
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"outcome": outcome})))
 }
 
 async fn host_info(
@@ -2621,6 +2966,13 @@ fn push_endpoint_allowed(endpoint: &str) -> bool {
     .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
+fn valid_push_keys(keys: &PushKeys) -> bool {
+    let p256dh = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&keys.p256dh);
+    let auth = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&keys.auth);
+    matches!(p256dh, Ok(value) if value.len() == 65)
+        && matches!(auth, Ok(value) if value.len() == 16)
+}
+
 fn default_config_path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -2660,6 +3012,7 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
             config.host_id = Some(config.host_id.unwrap_or(random_hex(16)?));
             config.security_events = Vec::new();
             config.push_subscriptions = Vec::new();
+            config.push_preferences = HashMap::new();
             save_config(path, &config)?;
         }
         if config.version == 0 {
@@ -2689,6 +3042,7 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         host_name: None,
         security_events: Vec::new(),
         push_subscriptions: Vec::new(),
+        push_preferences: HashMap::new(),
     };
     let mut config = config;
     config.pairing = Some(PairingChallenge {
@@ -2766,6 +3120,7 @@ mod tests {
                 host_name: None,
                 security_events: Vec::new(),
                 push_subscriptions: Vec::new(),
+                push_preferences: HashMap::new(),
             }),
             attempts: Mutex::new(HashMap::new()),
             secure_cookie: false,
@@ -2835,6 +3190,37 @@ mod tests {
             "http://web.push.apple.com/3/device/test"
         ));
         assert!(!push_endpoint_allowed("https://127.0.0.1/push"));
+    }
+
+    #[test]
+    fn native_push_events_are_generic_and_identity_bound() {
+        let event = json!({
+            "method": "turn/completed",
+            "params": {"threadId": "thread-a", "turn": {"id": "turn-a"}}
+        });
+        let notification = push_notification(&event).expect("completed turn notification");
+        assert_eq!(notification.kind, "completed");
+        assert_eq!(notification.id, "turn/completed:thread-a:turn-a");
+        assert_eq!(notification.payload, br#"{"kind":"completed"}"#);
+        assert!(!String::from_utf8_lossy(&notification.payload).contains("thread-a"));
+
+        let duplicate = push_notification(&event).expect("duplicate event parses");
+        assert_eq!(notification.id, duplicate.id);
+        assert_eq!(notification.topic, duplicate.topic);
+    }
+
+    #[test]
+    fn goal_notification_requires_native_complete_status() {
+        let active = json!({
+            "method": "thread/goal/updated",
+            "params": {"threadId": "thread-a", "goal": {"status": "active"}}
+        });
+        assert!(push_notification(&active).is_none());
+        let complete = json!({
+            "method": "thread/goal/updated",
+            "params": {"threadId": "thread-a", "goal": {"status": "complete"}}
+        });
+        assert_eq!(push_notification(&complete).unwrap().kind, "goal");
     }
 
     #[test]
