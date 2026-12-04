@@ -103,6 +103,11 @@ async function run() {
   if (new URL(location.href).searchParams.has('workflow-screenshot')) {
     clickText('.mobile-tabs .nav-button', 'More'); await sleep(160); clickText('.more-card', 'Workflows'); await sleep(700); result.style.display = 'none'; return;
   }
+  for (const [query, title] of [['device-screenshot', 'Devices'], ['host-screenshot', 'Hosts'], ['notification-screenshot', 'Notifications'], ['connectivity-screenshot', 'Connectivity'], ['security-screenshot', 'Security activity']]) {
+    if (new URL(location.href).searchParams.has(query)) {
+      clickText('.mobile-tabs .nav-button', 'More'); await sleep(160); clickText('.more-card', title); await sleep(700); result.style.display = 'none'; return;
+    }
+  }
   reportOverflow('home');
   reportMobileEditors('home');
   await screen('workspaces', '.mobile-tabs .nav-button', 'Projects');
@@ -113,6 +118,16 @@ async function run() {
   reportMobileEditors('usage');
   await screen('more', '.mobile-tabs .nav-button', 'More');
   reportOverflow('more');
+  for (const [label, title] of [['devices', 'Devices'], ['hosts', 'Hosts'], ['notifications', 'Notifications'], ['connectivity', 'Connectivity'], ['security', 'Security activity']]) {
+    clickText('.more-card', title);
+    await sleep(140);
+    reportOverflow(label);
+    reportMobileEditors(label);
+    const back = doc().querySelector('.back-link');
+    if (!back) throw new Error('Missing More back link for ' + label);
+    back.click();
+    await sleep(120);
+  }
   clickText('.more-card', 'Settings');
   await sleep(120);
   reportOverflow('settings-final');
@@ -149,6 +164,9 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url || "/", "http://127.0.0.1");
   if (url.pathname === "/responsive-fixture.html") { response.writeHead(200, { "content-type": "text/html" }); response.end(fixtureHtml); return; }
   if (url.pathname === "/api/auth/state") return json(response, { paired: true });
+  if (url.pathname === "/api/auth/devices") return json(response, { devices: [{ id: "fixture-device", name: "Fixture iPhone", createdAt: 1796342400, lastSeen: 1796342400, current: true }], limit: 8 });
+  if (url.pathname === "/api/host") return json(response, { hostId: "fixture-host", hostName: "Fixture workstation", codexProtocolVersion: "0.173.0", secureOrigin: true });
+  if (url.pathname === "/api/auth/security-events") return json(response, { events: [{ event: "device_paired", at: 1796342400, deviceId: "fixture-device" }] });
   if (url.pathname === "/api/sessions") return json(response, { workspaces });
   if (url.pathname === "/api/capabilities") return json(response, { commands: [] });
   if (url.pathname === "/api/models") return json(response, models);
@@ -198,7 +216,10 @@ server.listen(0, "127.0.0.1", () => {
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-usage.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&usage-screenshot=1`]);
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-prompts.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&prompt-screenshot=1`]);
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-workflows.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&workflow-screenshot=1`]);
-        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-prompts.png", "/tmp/codexpilot-workflows.png", "/tmp/codexpilot-desktop.png"] }));
+        for (const [name, query] of [["devices", "device-screenshot"], ["hosts", "host-screenshot"], ["notifications", "notification-screenshot"], ["connectivity", "connectivity-screenshot"], ["security", "security-screenshot"]]) {
+          await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", `--screenshot=/tmp/codexpilot-${name}.png`, "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&${query}=1`]);
+        }
+        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-prompts.png", "/tmp/codexpilot-workflows.png", "/tmp/codexpilot-devices.png", "/tmp/codexpilot-hosts.png", "/tmp/codexpilot-notifications.png", "/tmp/codexpilot-connectivity.png", "/tmp/codexpilot-security.png", "/tmp/codexpilot-desktop.png"] }));
         server.close();
         return;
       }

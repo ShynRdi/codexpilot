@@ -10,6 +10,7 @@ import {
   BookOpen,
   Bot,
   Bell,
+  BellRing,
   Check,
   ChevronDown,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   Copy,
   Folder,
   GitBranch,
+  Globe2,
   Gauge,
   History,
   Home,
@@ -34,6 +36,7 @@ import {
   Pin,
   RefreshCw,
   Server,
+  Shield,
   Search,
   Send,
   Settings,
@@ -41,6 +44,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Smartphone,
   Terminal,
   Wifi,
   WifiOff,
@@ -58,6 +62,7 @@ type SessionRow = { loadedOnDaemon: boolean; thread: Json };
 type SessionView = SessionRow & { cwd: string };
 type MessageData = { id: string; role: "user" | "assistant" | "tool"; text: string; label?: string };
 type Tab = "home" | "workspaces" | "activity" | "usage" | "more" | "settings" | "conversation";
+type MoreView = "home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings" | "devices" | "hosts" | "notifications" | "connectivity" | "security";
 type CapabilityResponse = { commands?: NativeCommand[] };
 type ApprovalRequest = { requestId: string | number; nativeMethod: string; threadId: string; turnId: string; itemId?: string; command?: string; cwd?: string; reason?: string; kind?: string; grantRoot?: string; availableDecisions?: string[]; respondable?: boolean };
 type DraftAttachment = { file: File; url: string };
@@ -145,7 +150,7 @@ function App() {
   const [pairError, setPairError] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">(() => (localStorage.getItem("codexpilot-theme") === "light" ? "light" : "dark"));
   const [tab, setTab] = useState<Tab>("home");
-  const [moreView, setMoreView] = useState<"home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings">("home");
+  const [moreView, setMoreView] = useState<MoreView>("home");
   const [moreFocus, setMoreFocus] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [newSessionOpen, setNewSessionOpen] = useState(false);
@@ -171,7 +176,7 @@ function App() {
   if (paired === null) return <Splash />;
   if (!paired) return <PairScreen error={pairError} onPair={pair} />;
   const activeTab = tab === "conversation" && selected ? "conversation" : tab;
-  const openMore = (view: typeof moreView) => { setMoreFocus(""); setMoreView(view); setTab("more"); };
+  const openMore = (view: MoreView) => { setMoreFocus(""); setMoreView(view); setTab("more"); };
   return <div className="app-shell"><DesktopNav active={activeTab} rows={sessionData.rows} selectedId={selectedId} onSelect={openSession} onNavigate={setTab} onNew={() => setNewSessionOpen(true)} /><main className={`main-panel ${activeTab === "conversation" ? "is-conversation" : ""}`}>{activeTab !== "conversation" && <AppHeader tab={activeTab} selected={selected?.thread} loading={sessionData.loading} error={sessionData.error} onRefresh={sessionData.refresh} onTheme={() => setTheme(theme === "dark" ? "light" : "dark")} theme={theme} />}{sessionData.error && activeTab !== "conversation" && <ErrorBanner message={sessionData.error} onRetry={sessionData.refresh} />}{activeTab === "conversation" && selected ? <Conversation session={selected} commands={commands} onBack={() => setTab("home")} onToast={setToast} onRefresh={sessionData.refresh} /> : activeTab === "home" ? <HomeScreen rows={sessionData.rows} loading={sessionData.loading} error={sessionData.error} onNew={() => setNewSessionOpen(true)} onOpen={openSession} onNavigate={setTab} /> : activeTab === "workspaces" ? <WorkspacesScreen groups={sessionData.groups} rows={sessionData.rows} onOpen={openSession} onNew={() => setNewSessionOpen(true)} /> : activeTab === "activity" ? <ActivityScreen rows={sessionData.rows} onOpen={openSession} /> : activeTab === "usage" ? <UsageScreen /> : activeTab === "more" ? <MoreScreen view={moreView} focusId={moreFocus} onView={openMore} rows={sessionData.rows} onOpen={openSession} theme={theme} onTheme={setTheme} paired={paired} onRevoke={revoke} /> : <SettingsScreen theme={theme} onTheme={setTheme} paired={paired} onRevoke={revoke} />}</main><MobileTabs active={activeTab} onNavigate={(next) => { if (next === "more") setMoreView("home"); setTab(next); }} />{newSessionOpen && <NewSession onClose={() => setNewSessionOpen(false)} onCreated={(id) => { setNewSessionOpen(false); openSession(id); void sessionData.refresh(); }} />}{toast && <div className="toast" role="status"><Check size={16} /> {toast}</div>}</div>;
 }
 
@@ -295,12 +300,17 @@ function formatRelative(seconds: number) { const elapsed = Math.max(0, Math.floo
 type PromptRecord = { id: string; title: string; body: string; description?: string; category?: string; tags?: string[]; favorite?: boolean; builtin?: boolean; lastUsedAt?: number };
 type WorkflowRecord = { id: string; name: string; description?: string; builtin?: boolean; steps: { id: string; title: string; instructions: string; checkpoint?: boolean }[] };
 
-function MoreScreen({ view, focusId, onView, rows, onOpen, theme, onTheme, paired, onRevoke }: { view: "home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings"; focusId: string; onView: (view: "home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings") => void; rows: SessionView[]; onOpen: (id: string) => void; theme: "dark" | "light"; onTheme: (theme: "dark" | "light") => void; paired: boolean; onRevoke: () => void }) {
+function MoreScreen({ view, focusId, onView, rows, onOpen, theme, onTheme, paired, onRevoke }: { view: MoreView; focusId: string; onView: (view: MoreView) => void; rows: SessionView[]; onOpen: (id: string) => void; theme: "dark" | "light"; onTheme: (theme: "dark" | "light") => void; paired: boolean; onRevoke: () => void }) {
   if (view === "prompts") return <PromptLibraryScreen focusId={focusId} onBack={() => onView("home")} onOpenPrompt={(body) => window.dispatchEvent(new CustomEvent("codexpilot:insert-composer", { detail: body }))} />;
   if (view === "workflows") return <WorkflowScreen focusId={focusId} rows={rows} onBack={() => onView("home")} />;
   if (view === "github") return <GithubScreen rows={rows} onBack={() => onView("home")} />;
   if (view === "agents") return <AgentMonitorScreen rows={rows} onBack={() => onView("home")} />;
   if (view === "favorites") return <FavoritesScreen rows={rows} onOpen={onOpen} onBack={() => onView("home")} />;
+  if (view === "devices") return <DeviceManagerScreen onBack={() => onView("home")} />;
+  if (view === "hosts") return <HostsScreen onBack={() => onView("home")} />;
+  if (view === "notifications") return <NotificationsScreen onBack={() => onView("home")} />;
+  if (view === "connectivity") return <ConnectivityScreen onBack={() => onView("home")} />;
+  if (view === "security") return <SecurityActivityScreen onBack={() => onView("home")} />;
   if (view === "settings") return <SettingsScreen theme={theme} onTheme={onTheme} paired={paired} onRevoke={onRevoke} />;
   const items = [
     ["prompts", <BookOpen size={20} />, "Prompt library", "Reusable prompts with explicit variables."],
@@ -308,10 +318,60 @@ function MoreScreen({ view, focusId, onView, rows, onOpen, theme, onTheme, paire
     ["github", <GitBranch size={20} />, "GitHub center", "Read-only repository and CI metadata."],
     ["agents", <Bot size={20} />, "Agent monitor", "Verified native agent events only."],
     ["favorites", <Pin size={20} />, "Pinned & recent", "Your local shortcuts, never native history."],
+    ["devices", <Smartphone size={20} />, "Devices", "Independent trusted-device access."],
+    ["hosts", <Globe2 size={20} />, "Hosts", "Switch between direct trusted origins."],
+    ["notifications", <BellRing size={20} />, "Notifications", "Foreground inbox and push readiness."],
+    ["connectivity", <Wifi size={20} />, "Connectivity", "Private HTTPS and VPN guidance."],
+    ["security", <Shield size={20} />, "Security activity", "Bounded local trust events."],
     ["settings", <Settings size={20} />, "Settings", "Appearance, connection and device access."],
   ] as const;
   return <section className="screen more-screen"><div className="screen-intro"><div className="intro-kicker"><Sparkles size={13} /> YOUR TOOLKIT</div><h1>More, when you need it.</h1><p>Small tools that help your engineering practice stay thoughtful and focused.</p></div><div className="more-grid">{items.map(([id, icon, title, detail]) => <button className="more-card" key={id} onClick={() => onView(id)}><span className="more-card-icon">{icon}</span><span><strong>{title}</strong><small>{detail}</small></span><ChevronRight size={17} /></button>)}</div><div className="more-note"><ShieldCheck size={15} /><span>Productivity data stays in a local 0600 SQLite store. Native Codex sessions remain untouched.</span></div></section>;
 }
+
+type DeviceRecord = { id: string; name: string; createdAt: number; lastSeen: number; current: boolean };
+
+function DeviceManagerScreen({ onBack }: { onBack: () => void }) {
+  const [devices, setDevices] = useState<DeviceRecord[]>([]); const [pairing, setPairing] = useState<Json | null>(null); const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  const load = useCallback(() => { void api<Json>("/auth/devices").then((data) => setDevices(Array.isArray(data.devices) ? data.devices : [])).catch((caught) => setError(caught instanceof Error ? caught.message : "Device list unavailable")); }, []);
+  useEffect(load, [load]);
+  const createPairing = async () => { setBusy(true); try { setPairing(await api<Json>("/auth/pairing", { method: "POST", body: JSON.stringify({}) })); setError(""); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not create pairing code"); } finally { setBusy(false); } };
+  const rename = async (device: DeviceRecord) => { const name = window.prompt("Device name", device.name); if (!name?.trim()) return; try { await api(`/auth/devices/${encodeURIComponent(device.id)}`, { method: "PUT", body: JSON.stringify({ name }) }); load(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not rename device"); } };
+  const revoke = async (device: DeviceRecord) => { if (!window.confirm(`Revoke ${device.name}? This cannot be undone on that device.`)) return; try { const result = await api<Json>(`/auth/devices/${encodeURIComponent(device.id)}`, { method: "DELETE" }); if (result.current) window.location.reload(); else load(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not revoke device"); } };
+  const revokeOthers = async () => { if (!window.confirm("Revoke every other trusted device?")) return; try { await api("/auth/devices/revoke-others", { method: "POST", body: JSON.stringify({}) }); load(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not revoke other devices"); } };
+  return <section className="screen ecosystem-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><Smartphone size={13} /> TRUSTED DEVICES</div><h1>Your devices, your call.</h1><p>Each device has its own credential. Revoking access never stops native Codex work.</p></div><div className="ecosystem-actions"><button className="primary-button" onClick={() => void createPairing()} disabled={busy}><Plus size={16} /> Pair another device</button>{devices.length > 1 && <button className="secondary-button" onClick={() => void revokeOthers()}>Revoke other devices</button>}</div>{pairing && <div className="pairing-code-card"><span className="card-kicker">ONE-TIME CODE · EXPIRES {new Date(Number(pairing.expiresAt) * 1000).toLocaleTimeString()}</span><strong>{pairing.pairingCode}</strong><p>Open CodexPilot on the new device at this host and enter this code. It will be consumed once.</p><button className="secondary-button" onClick={() => void navigator.clipboard?.writeText(String(pairing.pairingCode))}><Copy size={14} /> Copy code</button></div>}{error && <ErrorBanner message={error} onRetry={load} />}<div className="ecosystem-list">{devices.map((device) => <article className="ecosystem-card" key={device.id}><span className="ecosystem-icon"><Smartphone size={18} /></span><div><strong>{device.name}</strong><small>{device.current ? "This device" : "Trusted device"} · Paired {formatDate(device.createdAt)} · Seen {formatRelative(device.lastSeen)}</small></div><span className="ecosystem-card-actions"><button className="icon-button" onClick={() => void rename(device)} aria-label={`Rename ${device.name}`}><Settings size={15} /></button><button className="icon-button danger-icon" onClick={() => void revoke(device)} aria-label={`Revoke ${device.name}`}><X size={15} /></button></span></article>)}</div><p className="screen-footnote"><ShieldCheck size={14} /> Credentials are HttpOnly cookies and are never shown or stored in browser storage.</p></section>;
+}
+
+type HostEntry = { id: string; name: string; url: string; favorite: boolean; addedAt: number };
+
+function HostsScreen({ onBack }: { onBack: () => void }) {
+  const [host, setHost] = useState<Json | null>(null); const [hosts, setHosts] = useState<HostEntry[]>(() => readHosts()); const [error, setError] = useState("");
+  useEffect(() => { void api<Json>("/host").then(setHost).catch(() => setError("Current host information is unavailable")); }, []);
+  const persist = (next: HostEntry[]) => { setHosts(next); localStorage.setItem("codexpilot-host-directory", JSON.stringify(next)); };
+  const add = () => { const raw = window.prompt("Trusted HTTPS host URL", "https://"); if (!raw) return; const parsed = safeHostUrl(raw); if (!parsed) { setError("Use an HTTPS host URL without credentials, redirects or paths."); return; } const name = window.prompt("Host name", parsed.hostname) || parsed.hostname; persist([...hosts, { id: crypto.randomUUID?.() || `${Date.now()}`, name: name.trim().slice(0, 80), url: parsed.origin, favorite: false, addedAt: Date.now() }]); setError(""); };
+  const remove = (id: string) => { if (window.confirm("Remove this host from the local directory?")) persist(hosts.filter((item) => item.id !== id)); };
+  const toggle = (id: string) => persist(hosts.map((item) => item.id === id ? { ...item, favorite: !item.favorite } : item));
+  return <section className="screen ecosystem-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro split-intro"><div><div className="intro-kicker"><Globe2 size={13} /> HOST DIRECTORY</div><h1>Keep every workstation distinct.</h1><p>Hosts are direct HTTPS origins. CodexPilot never proxies or copies credentials between them.</p></div><button className="primary-button compact-button" onClick={add} aria-label="Add host"><Plus size={16} /><span>Add host</span></button></div>{host && <div className="host-identity-card"><span className="ecosystem-icon"><Server size={19} /></span><div><strong>{host.hostName}</strong><small>Current host · {host.hostId} · Codex {host.codexProtocolVersion}</small></div><span className="status-chip idle"><span className="status-dot idle" /> {host.secureOrigin ? "Secure" : "Loopback"}</span></div>}{error && <ErrorBanner message={error} onRetry={() => setError("")} />}<div className="ecosystem-list">{hosts.length ? hosts.map((item) => <article className="ecosystem-card" key={item.id}><span className="ecosystem-icon"><Globe2 size={18} /></span><div><strong>{item.name}</strong><small>{item.url} · Direct origin · status unknown until opened</small></div><span className="ecosystem-card-actions"><button className={item.favorite ? "selected icon-button" : "icon-button"} onClick={() => toggle(item.id)} aria-label={`Favorite ${item.name}`}><Pin size={15} /></button><a className="icon-button" href={item.url} aria-label={`Open ${item.name}`}><ArrowUpRight size={15} /></a><button className="icon-button danger-icon" onClick={() => remove(item.id)} aria-label={`Remove ${item.name}`}><X size={15} /></button></span></article>) : <EmptyState icon={<Globe2 size={23} />} title="No additional hosts" text="Add another trusted HTTPS origin when you deploy CodexPilot elsewhere." />}</div><p className="screen-footnote"><ShieldCheck size={14} /> A host switch changes origin and authentication context. Pair independently on the destination host.</p></section>;
+}
+
+function NotificationsScreen({ onBack }: { onBack: () => void }) {
+  const [enabled, setEnabled] = useState(() => localStorage.getItem("codexpilot-notifications") === "enabled");
+  const supported = "Notification" in window && "serviceWorker" in navigator && "PushManager" in window;
+  const toggle = async () => { if (!supported) return; const permission = await Notification.requestPermission(); const next = permission === "granted"; setEnabled(next); localStorage.setItem("codexpilot-notifications", next ? "enabled" : "disabled"); };
+  return <section className="screen ecosystem-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><BellRing size={13} /> NOTIFICATIONS</div><h1>Attention, gently.</h1><p>Foreground activity stays in the app. Background push is opt-in and remains experimental on private self-hosted origins.</p></div><div className="setting-card ecosystem-setting"><div className="setting-leading"><span className="setting-icon"><Bell size={17} /></span><span><strong>Notification permission</strong><small>{supported ? "The browser can request permission for this installed origin." : "This browser does not expose the Push API."}</small></span></div><button className="secondary-button" onClick={() => void toggle()} disabled={!supported}>{enabled ? "Enabled" : "Enable"}</button></div><div className="info-card"><ShieldCheck size={18} /><div><strong>Private payloads only</strong><p>CodexPilot never puts prompts, commands, source, paths, session IDs or credentials into notification payloads. Approval notifications open the app for ordinary authenticated review.</p></div></div><p className="screen-footnote">Reliable closed-PWA delivery has not been verified on the physical iPhone deployment. No push sender or paid notification service is configured.</p></section>;
+}
+
+function ConnectivityScreen({ onBack }: { onBack: () => void }) {
+  const secure = location.protocol === "https:"; return <section className="screen ecosystem-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><Wifi size={13} /> CONNECTION</div><h1>Private by default.</h1><p>CodexPilot connects directly to the selected host through your existing LAN or VPN.</p></div><div className="connection-summary"><div><span className={`status-dot ${secure ? "idle" : "warning"}`} /><strong>{secure ? "Trusted HTTPS origin" : "HTTP origin"}</strong><small>{location.origin}</small></div><span className="status-chip">{secure ? "Protected" : "Not suitable for iPhone PWA"}</span></div><div className="info-card"><ShieldCheck size={18} /><div><strong>Supported paths</strong><p>Direct private HTTPS and your existing private VPN are supported. Tailscale, WireGuard, external tunnels and relays remain operator-managed options; CodexPilot does not install or configure them.</p></div></div><p className="screen-footnote">Reachability is reported only after this origin responds. VPN state itself is not measurable from the browser.</p></section>;
+}
+
+function SecurityActivityScreen({ onBack }: { onBack: () => void }) {
+  const [events, setEvents] = useState<Json[]>([]); const [error, setError] = useState(""); useEffect(() => { void api<Json>("/auth/security-events").then((data) => setEvents(Array.isArray(data.events) ? data.events : [])).catch((caught) => setError(caught instanceof Error ? caught.message : "Security activity unavailable")); }, []);
+  return <section className="screen ecosystem-screen"><button className="back-link" onClick={onBack}><ArrowLeft size={16} /> More</button><div className="screen-intro"><div className="intro-kicker"><Shield size={13} /> SECURITY ACTIVITY</div><h1>Quietly accounted for.</h1><p>Bounded metadata about trust changes on this host. Secrets and native conversation data are excluded.</p></div>{error && <ErrorBanner message={error} onRetry={() => setError("")} />}<div className="security-event-list">{events.length ? events.map((event, index) => <article className="security-event" key={`${event.at}-${index}`}><span className="ecosystem-icon"><ShieldCheck size={16} /></span><div><strong>{String(event.event).replace(/_/g, " ")}</strong><small>{new Date(Number(event.at) * 1000).toLocaleString()}{event.deviceId ? ` · device ${shortId(String(event.deviceId))}` : ""}</small></div></article>) : <EmptyState icon={<Shield size={23} />} title="No recent trust events" text="Pairing, revocation and subscription changes will appear here." />}</div></section>;
+}
+
+function formatDate(seconds: number) { const value = new Date(Number(seconds) * 1000); return Number.isNaN(value.getTime()) ? "unknown date" : value.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }); }
+function readHosts(): HostEntry[] { try { const value = JSON.parse(localStorage.getItem("codexpilot-host-directory") || "[]"); return Array.isArray(value) ? value.filter((item) => item && typeof item.url === "string") : []; } catch { return []; } }
+function safeHostUrl(value: string): URL | null { try { const parsed = new URL(value.trim()); if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || !parsed.hostname) return null; return parsed; } catch { return null; } }
 
 function PromptLibraryScreen({ focusId, onBack, onOpenPrompt }: { focusId: string; onBack: () => void; onOpenPrompt: (body: string) => void }) {
   const [prompts, setPrompts] = useState<PromptRecord[]>([]); const [query, setQuery] = useState(""); const [busy, setBusy] = useState(true); const [error, setError] = useState(""); const importRef = useRef<HTMLInputElement>(null);

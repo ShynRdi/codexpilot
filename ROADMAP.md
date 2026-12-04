@@ -12,7 +12,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 4F | Intelligence & Observability | IN PROGRESS — native telemetry, local analytics, usage center and host/productivity observability |
 | 4G | Engineering Productivity | IMPLEMENTED — local prompt library, durable manual workflows, read-only GitHub metadata, shortcuts and productivity navigation; agent hierarchy remains protocol-limited |
 | 4G.1 | Productivity Completion | IMPLEMENTED — read-only GitHub PR/CI metadata, exact-thread manual workflow steps, durable checkpoints, exact Quick Find navigation and version-matched native agent audit; physical/device gates remain separate |
-| 4H | Connected Ecosystem | Planned — multi-device trust, optional multi-host boundaries and verified background notifications |
+| 4H | Connected Ecosystem | IN PROGRESS — multi-device trust, direct host directory and conservative notification subscription support; physical push delivery and unified multi-host control remain gated |
 | 4I | Final Quality Gate | Planned — security, performance, mobile regression and release-readiness evidence |
 | 5 | Open Source Release | Planned — begins only after Phase 4I approval |
 
@@ -96,6 +96,18 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Preserve Phase 4F telemetry, authentication, iOS layout protections and mode-0600 local stores.
 - [x] Run 34 Rust tests, TypeScript/build, Clippy and 11/11 Chromium responsive states.
 - [ ] Real disposable native workflow-step execution and physical iPhone acceptance remain operator gates; WebKit is unavailable on the Debian build host.
+
+## Phase 4H — Connected Ecosystem
+- [x] Add versioned authentication migration from the legacy single-device record, preserving the existing cookie through a hashed device verifier and a restrictive one-time backup.
+- [x] Add independently revocable device records, names, timestamps, pairing-code expiry/attempt limits, device limits and metadata-only security events.
+- [x] Add authenticated device management, additional-device pairing, individual revocation, revoke-other and explicit revoke-all operations.
+- [x] Close authenticated event WebSockets after device revocation and keep native Codex turns independent from browser trust changes.
+- [x] Add persistent host identity metadata and a local host directory that switches direct HTTPS origins without proxying or sharing credentials.
+- [x] Add authenticated, allow-listed push subscription storage and a privacy-preserving service-worker notification handler; delivery remains experimental until VAPID and physical iPhone delivery are verified.
+- [x] Add device, host, connectivity, notification and security-activity UI surfaces while preserving the existing premium mobile layout.
+- [x] Add focused migration, credential isolation, pairing, endpoint validation and existing regression coverage.
+- [ ] Verify additional-device pairing and revocation on the deployed iPhone, physical closed-PWA push delivery, and any second real host; these remain operator gates.
+- [ ] Unified simultaneous multi-host control and a relay remain deferred because browser origin and trust boundaries are not safely satisfied by a generic proxy.
 
 ## Phase 5 — Open Source Release
 - Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.

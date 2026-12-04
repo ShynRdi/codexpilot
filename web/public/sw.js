@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v11-phase4g1-productivity-completion";
+const CACHE = "codexpilot-shell-v12-phase4h-connected-ecosystem";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {
@@ -24,4 +24,32 @@ self.addEventListener("fetch", (event) => {
       return response;
     }).catch(() => caches.match(request).then((cached) => cached || caches.match("/"))),
   );
+});
+
+self.addEventListener("push", (event) => {
+  const allowed = {
+    completed: "Codex task completed.",
+    failed: "Codex needs your attention.",
+    approval: "Codex needs your attention.",
+    usage: "Account usage is approaching its configured warning threshold."
+  };
+  let kind = "completed";
+  try { kind = JSON.parse(event.data?.text() || "{}").kind || kind; } catch {}
+  const body = allowed[kind] || allowed.completed;
+  event.waitUntil(self.registration.showNotification("CodexPilot", {
+    body,
+    tag: `codexpilot-${kind}`,
+    data: { path: "/" },
+    icon: "/icon-192.svg",
+    badge: "/icon-192.svg"
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+    const current = windows.find((window) => window.url.startsWith(self.location.origin));
+    if (current) return current.focus();
+    return clients.openWindow(new URL("/", self.location.origin).toString());
+  }));
 });

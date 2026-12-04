@@ -15,6 +15,7 @@ use base64::Engine;
 use getrandom::fill as random_fill;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -43,6 +44,11 @@ use productivity::{ProductivityStore, PromptInput, WorkflowInput};
 const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_LIMIT: usize = 5;
+const AUTH_SCHEMA_VERSION: u32 = 2;
+const DEVICE_LIMIT: usize = 8;
+const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
+const PAIRING_ATTEMPT_LIMIT: u32 = 8;
+const TOKEN_TOUCH_INTERVAL: i64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
@@ -69,11 +75,89 @@ struct AttachmentStore {
     files: Mutex<HashMap<(String, String), Vec<PathBuf>>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AuthConfig {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
     pairing_code: String,
-    auth_token: Option<String>,
+    #[serde(default, rename = "auth_token", skip_serializing)]
+    legacy_auth_token: Option<String>,
+    #[serde(default, rename = "device_id", skip_serializing)]
+    legacy_device_id: Option<String>,
+    #[serde(default)]
+    devices: Vec<DeviceRecord>,
+    #[serde(default)]
+    pairing: Option<PairingChallenge>,
+    #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
+    host_name: Option<String>,
+    #[serde(default)]
+    security_events: Vec<SecurityEvent>,
+    #[serde(default)]
+    push_subscriptions: Vec<PushSubscription>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeviceRecord {
+    id: String,
+    name: String,
+    created_at: i64,
+    last_seen: i64,
+    token_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PairingChallenge {
+    code: String,
+    expires_at: i64,
+    attempts: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SecurityEvent {
+    event: String,
+    at: i64,
     device_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PushSubscription {
+    device_id: String,
+    endpoint: String,
+    keys: Option<Value>,
+    created_at: i64,
+    last_seen: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceNameRequest {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushSubscriptionRequest {
+    endpoint: String,
+    keys: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostNameRequest {
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicDevice {
+    id: String,
+    name: String,
+    created_at: i64,
+    last_seen: i64,
+    current: bool,
 }
 
 struct AuthState {
@@ -135,6 +219,8 @@ impl IntoResponse for ApiError {
 #[derive(Debug, Deserialize)]
 struct PairRequest {
     code: String,
+    #[serde(default, rename = "deviceName")]
+    device_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -417,10 +503,10 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let config_path = options.config.unwrap_or(default_config_path()?);
     let auth_config = load_or_create_config(&config_path)?;
     let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
-    if auth_config.auth_token.is_none() {
+    if let Some(pairing) = auth_config.pairing.as_ref() {
         eprintln!(
             "codexpilot_pairing_code={} (one-time local device pairing; do not share)",
-            auth_config.pairing_code
+            pairing.code
         );
     }
     let auth = Arc::new(AuthState {
@@ -515,6 +601,17 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/state", get(auth_state))
         .route("/auth/pair", post(pair))
         .route("/auth/revoke", post(revoke))
+        .route("/auth/devices", get(devices))
+        .route(
+            "/auth/devices/{id}",
+            put(rename_device).delete(revoke_device),
+        )
+        .route("/auth/devices/revoke-others", post(revoke_other_devices))
+        .route("/auth/devices/revoke-all", post(revoke_all_devices))
+        .route("/auth/pairing", post(create_pairing))
+        .route("/auth/security-events", get(security_events))
+        .route("/auth/push", post(register_push).delete(remove_push))
+        .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
         .route("/models", get(models))
         .route("/usage", get(usage))
@@ -679,7 +776,7 @@ async fn auth_state(State(state): State<AppState>) -> Json<Value> {
         .auth
         .config
         .lock()
-        .map(|config| config.auth_token.is_some())
+        .map(|config| !config.devices.is_empty())
         .unwrap_or(false);
     Json(json!({"paired": paired}))
 }
@@ -700,19 +797,45 @@ async fn pair(
         });
     }
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
-    if config.auth_token.is_some() {
+    if config.devices.len() >= DEVICE_LIMIT {
         return Err(ApiError::conflict(
-            "device is already paired; revoke it before pairing again",
+            "device limit reached; revoke an existing device",
         ));
     }
-    if body.code.trim() != config.pairing_code {
+    let Some(challenge) = config.pairing.as_mut() else {
+        return Err(ApiError::conflict("no active pairing code is available"));
+    };
+    if challenge.expires_at < now() || challenge.attempts >= PAIRING_ATTEMPT_LIMIT {
+        config.pairing = None;
+        save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+        return Err(ApiError::unauthorized());
+    }
+    if !constant_time_eq(
+        &hash_secret(body.code.trim()),
+        &hash_secret(&challenge.code),
+    ) {
+        challenge.attempts += 1;
+        if challenge.attempts >= PAIRING_ATTEMPT_LIMIT {
+            config.pairing = None;
+        }
+        record_security_event(&mut config, "pairing_failed", None);
+        save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
         return Err(ApiError::unauthorized());
     }
     let token = random_hex(32).map_err(|_| ApiError::backend())?;
-    config.auth_token = Some(token.clone());
-    config.device_id = Some(random_hex(12).map_err(|_| ApiError::backend())?);
+    let device_id = random_hex(12).map_err(|_| ApiError::backend())?;
+    let device = DeviceRecord {
+        id: device_id.clone(),
+        name: device_name(body.device_name.as_deref()),
+        created_at: now(),
+        last_seen: now(),
+        token_hash: hash_secret(&token),
+    };
+    config.devices.push(device);
+    config.pairing = None;
+    record_security_event(&mut config, "device_paired", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
-    eprintln!("codexpilot_audit event=pair_success");
+    eprintln!("codexpilot_audit event=device_paired");
     let mut response = Json(json!({"paired": true})).into_response();
     set_auth_cookie(response.headers_mut(), &token, state.auth.secure_cookie);
     Ok(response)
@@ -722,22 +845,252 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     if !origin_allowed(&headers) {
         return Err(ApiError::forbidden());
     }
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
-    config.auth_token = None;
-    config.device_id = None;
-    config.pairing_code = random_hex(5).map_err(|_| ApiError::backend())?;
+    config.devices.retain(|device| device.id != device_id);
+    config
+        .push_subscriptions
+        .retain(|subscription| subscription.device_id != device_id);
+    config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
+    record_security_event(&mut config, "device_revoked", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_revoked");
-    eprintln!(
-        "codexpilot_pairing_code={} (device revoked)",
-        config.pairing_code
-    );
+    if let Some(pairing) = config.pairing.as_ref() {
+        eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
+    }
     let mut response = Json(json!({"paired": false})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
     );
     Ok(response)
+}
+
+async fn devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    let devices = config
+        .devices
+        .iter()
+        .map(|device| PublicDevice {
+            id: device.id.clone(),
+            name: device.name.clone(),
+            created_at: device.created_at,
+            last_seen: device.last_seen,
+            current: device.id == current,
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"devices": devices, "limit": DEVICE_LIMIT})))
+}
+
+async fn rename_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<DeviceNameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    let device = config
+        .devices
+        .iter_mut()
+        .find(|device| device.id == id)
+        .ok_or_else(|| ApiError::bad_request("device is unavailable"))?;
+    device.name = device_name(body.name.as_deref());
+    record_security_event(&mut config, "device_renamed", Some(&id));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"ok": true, "current": current == id})))
+}
+
+async fn revoke_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    let before = config.devices.len();
+    config.devices.retain(|device| device.id != id);
+    if before == config.devices.len() {
+        return Err(ApiError::bad_request("device is unavailable"));
+    }
+    config
+        .push_subscriptions
+        .retain(|subscription| subscription.device_id != id);
+    if config.devices.is_empty() {
+        config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
+    }
+    record_security_event(&mut config, "device_revoked", Some(&id));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    if current == id {
+        if let Some(pairing) = config.pairing.as_ref() {
+            eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
+        }
+    }
+    let mut response = Json(json!({"revoked": true, "current": current == id})).into_response();
+    if current == id {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+        );
+    }
+    Ok(response)
+}
+
+async fn revoke_other_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    config.devices.retain(|device| device.id == current);
+    config
+        .push_subscriptions
+        .retain(|subscription| subscription.device_id == current);
+    record_security_event(&mut config, "devices_revoked_other", Some(&current));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"revoked": true, "currentDeviceId": current})))
+}
+
+async fn revoke_all_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    config.devices.clear();
+    config.push_subscriptions.clear();
+    config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
+    record_security_event(&mut config, "devices_revoked_all", Some(&current));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    if let Some(pairing) = config.pairing.as_ref() {
+        eprintln!(
+            "codexpilot_pairing_code={} (all devices revoked)",
+            pairing.code
+        );
+    }
+    let mut response = Json(json!({"paired": false})).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    );
+    Ok(response)
+}
+
+async fn create_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<DeviceNameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let current = authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    if config.devices.len() >= DEVICE_LIMIT {
+        return Err(ApiError::conflict(
+            "device limit reached; revoke an existing device",
+        ));
+    }
+    let challenge = new_pairing_challenge().map_err(|_| ApiError::backend())?;
+    let code = challenge.code.clone();
+    let expires_at = challenge.expires_at;
+    config.pairing = Some(challenge);
+    record_security_event(&mut config, "pairing_code_created", Some(&current));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    let _ = body;
+    Ok(Json(json!({"pairingCode": code, "expiresAt": expires_at})))
+}
+
+async fn security_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    Ok(Json(
+        json!({"events": config.security_events.iter().rev().take(100).collect::<Vec<_>>()}),
+    ))
+}
+
+async fn register_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscriptionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    if !push_endpoint_allowed(&body.endpoint) || body.endpoint.len() > 2048 {
+        return Err(ApiError::bad_request("push endpoint is not supported"));
+    }
+    if body
+        .keys
+        .as_ref()
+        .is_some_and(|keys| keys.to_string().len() > 4096)
+    {
+        return Err(ApiError::bad_request("push subscription is too large"));
+    }
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    config.push_subscriptions.retain(|subscription| {
+        !(subscription.device_id == device_id && subscription.endpoint == body.endpoint)
+    });
+    config.push_subscriptions.push(PushSubscription {
+        device_id: device_id.clone(),
+        endpoint: body.endpoint,
+        keys: body.keys,
+        created_at: now(),
+        last_seen: now(),
+    });
+    config.push_subscriptions.truncate(DEVICE_LIMIT * 4);
+    record_security_event(&mut config, "push_subscription_added", Some(&device_id));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(
+        json!({"stored": true, "delivery": "experimental", "backgroundDelivery": "not verified"}),
+    ))
+}
+
+async fn remove_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubscriptionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id =
+        authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    config.push_subscriptions.retain(|subscription| {
+        !(subscription.device_id == device_id && subscription.endpoint == body.endpoint)
+    });
+    record_security_event(&mut config, "push_subscription_removed", Some(&device_id));
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"removed": true})))
+}
+
+async fn host_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    let config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    Ok(Json(
+        json!({"hostId": config.host_id, "hostName": config.host_name.clone().or_else(|| std::env::var("CODEXPILOT_HOST_NAME").ok()).unwrap_or_else(|| "This workstation".to_owned()), "applicationVersion": env!("CARGO_PKG_VERSION"), "codexProtocolVersion": CODEX_PROTOCOL_VERSION, "secureOrigin": state.auth.secure_cookie}),
+    ))
+}
+
+async fn rename_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HostNameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
+    if body.name.trim().is_empty() || body.name.len() > 80 {
+        return Err(ApiError::bad_request("host name is invalid"));
+    }
+    let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
+    config.host_name = Some(body.name.trim().to_owned());
+    record_security_event(&mut config, "host_renamed", None);
+    save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -2048,41 +2401,42 @@ async fn events_ws(
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
+    let token = bearer(&headers)
+        .or_else(|| cookie(&headers))
+        .ok_or_else(ApiError::unauthorized)?;
     let events = state.events.subscribe();
-    Ok(ws.on_upgrade(move |socket| stream_events(socket, thread, events)))
+    Ok(ws.on_upgrade(move |socket| stream_events(socket, thread, events, state.auth, token)))
 }
 
 async fn stream_events(
     mut socket: WebSocket,
     thread: String,
     mut events: broadcast::Receiver<Value>,
+    auth: Arc<AuthState>,
+    token: String,
 ) {
+    let mut auth_check = tokio::time::interval(Duration::from_secs(2));
     loop {
-        match events.recv().await {
-            Ok(event) if relevant_event(&event, &thread) => {
-                if socket
-                    .send(Message::Text(event.to_string().into()))
-                    .await
-                    .is_err()
-                {
+        tokio::select! {
+            _ = auth_check.tick() => {
+                if !auth_token_valid(&token, &auth) {
+                    let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             }
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let gap = json!({
-                    "method": "pilot/event-gap",
-                    "params": {"threadId": thread, "message": "events were dropped; refresh session history"}
-                });
-                if socket
-                    .send(Message::Text(gap.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
+            event = events.recv() => {
+                match event {
+                    Ok(event) if relevant_event(&event, &thread) => {
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err() { break; }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let gap = json!({"method": "pilot/event-gap", "params": {"threadId": thread, "message": "events were dropped; refresh session history"}});
+                        if socket.send(Message::Text(gap.to_string().into())).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -2104,16 +2458,38 @@ impl AuthState {
 }
 
 fn authenticated(headers: &HeaderMap, auth: &AuthState) -> bool {
-    let Some(expected) = auth
-        .config
+    authenticated_device(headers, auth).is_some()
+}
+
+fn auth_token_valid(token: &str, auth: &AuthState) -> bool {
+    let token_hash = hash_secret(token);
+    auth.config
         .lock()
-        .ok()
-        .and_then(|config| config.auth_token.clone())
-    else {
-        return false;
-    };
-    bearer(headers).as_deref() == Some(expected.as_str())
-        || cookie(headers).as_deref() == Some(expected.as_str())
+        .map(|config| {
+            config
+                .devices
+                .iter()
+                .any(|device| constant_time_eq(&device.token_hash, &token_hash))
+        })
+        .unwrap_or(false)
+}
+
+fn authenticated_device(headers: &HeaderMap, auth: &AuthState) -> Option<String> {
+    let token = bearer(headers).or_else(|| cookie(headers))?;
+    let token_hash = hash_secret(&token);
+    let mut config = auth.config.lock().ok()?;
+    let device = config
+        .devices
+        .iter_mut()
+        .find(|device| constant_time_eq(&device.token_hash, &token_hash))?;
+    let id = device.id.clone();
+    if now().saturating_sub(device.last_seen) >= TOKEN_TOUCH_INTERVAL {
+        device.last_seen = now();
+        let snapshot = config.clone();
+        drop(config);
+        let _ = save_config(&auth.path, &snapshot);
+    }
+    Some(id)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -2184,6 +2560,67 @@ fn set_auth_cookie(headers: &mut HeaderMap, token: &str, secure: bool) {
     }
 }
 
+fn hash_secret(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut difference = (left.len() ^ right.len()) as u8;
+    for index in 0..left.len().max(right.len()) {
+        difference |=
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0);
+    }
+    difference == 0
+}
+
+fn device_name(value: Option<&str>) -> String {
+    let name = value.unwrap_or("CodexPilot device").trim();
+    if name.is_empty() {
+        return "CodexPilot device".to_owned();
+    }
+    name.chars().take(64).collect()
+}
+
+fn new_pairing_challenge() -> Result<PairingChallenge> {
+    Ok(PairingChallenge {
+        code: random_hex(5)?,
+        expires_at: now() + PAIRING_TTL.as_secs() as i64,
+        attempts: 0,
+    })
+}
+
+fn record_security_event(config: &mut AuthConfig, event: &str, device_id: Option<&str>) {
+    config.security_events.push(SecurityEvent {
+        event: event.to_owned(),
+        at: now(),
+        device_id: device_id.map(str::to_owned),
+    });
+    if config.security_events.len() > 200 {
+        let remove = config.security_events.len() - 200;
+        config.security_events.drain(0..remove);
+    }
+}
+
+fn push_endpoint_allowed(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || host.contains('@') || host.contains(':') || !host.contains('.') {
+        return false;
+    }
+    [
+        "web.push.apple.com",
+        "updates.push.services.mozilla.com",
+        "fcm.googleapis.com",
+    ]
+    .iter()
+    .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+}
+
 fn default_config_path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -2196,10 +2633,45 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
     if path.exists() {
         let bytes = fs::read(path)
             .with_context(|| format!("read auth configuration at {}", path.display()))?;
-        let config: AuthConfig =
+        let mut config: AuthConfig =
             serde_json::from_slice(&bytes).context("invalid CodexPilot auth configuration")?;
-        if config.pairing_code.is_empty() {
-            bail!("auth configuration has no pairing code");
+        let needs_migration = config.version < AUTH_SCHEMA_VERSION;
+        if needs_migration {
+            backup_config(path, &bytes)?;
+            if let Some(token) = config.legacy_auth_token.take() {
+                let device_id = config.legacy_device_id.take().unwrap_or(random_hex(12)?);
+                config.devices.push(DeviceRecord {
+                    id: device_id,
+                    name: "Existing device".to_owned(),
+                    created_at: now(),
+                    last_seen: now(),
+                    token_hash: hash_secret(&token),
+                });
+                config.pairing = None;
+            } else if config.devices.is_empty() && !config.pairing_code.is_empty() {
+                config.pairing = Some(PairingChallenge {
+                    code: config.pairing_code.clone(),
+                    expires_at: now() + PAIRING_TTL.as_secs() as i64,
+                    attempts: 0,
+                });
+            }
+            config.version = AUTH_SCHEMA_VERSION;
+            config.pairing_code.clear();
+            config.host_id = Some(config.host_id.unwrap_or(random_hex(16)?));
+            config.security_events = Vec::new();
+            config.push_subscriptions = Vec::new();
+            save_config(path, &config)?;
+        }
+        if config.version == 0 {
+            config.version = AUTH_SCHEMA_VERSION;
+        }
+        if config.host_id.is_none() {
+            config.host_id = Some(random_hex(16)?);
+            save_config(path, &config)?;
+        }
+        if config.devices.is_empty() && config.pairing.is_none() {
+            config.pairing = Some(new_pairing_challenge()?);
+            save_config(path, &config)?;
         }
         return Ok(config);
     }
@@ -2207,12 +2679,37 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         fs::create_dir_all(parent)?;
     }
     let config = AuthConfig {
+        version: AUTH_SCHEMA_VERSION,
         pairing_code: random_hex(5)?,
-        auth_token: None,
-        device_id: None,
+        legacy_auth_token: None,
+        legacy_device_id: None,
+        devices: Vec::new(),
+        pairing: None,
+        host_id: Some(random_hex(16)?),
+        host_name: None,
+        security_events: Vec::new(),
+        push_subscriptions: Vec::new(),
     };
+    let mut config = config;
+    config.pairing = Some(PairingChallenge {
+        code: config.pairing_code.clone(),
+        expires_at: now() + PAIRING_TTL.as_secs() as i64,
+        attempts: 0,
+    });
+    config.pairing_code.clear();
     save_config(path, &config)?;
     Ok(config)
+}
+
+fn backup_config(path: &FsPath, bytes: &[u8]) -> Result<()> {
+    let backup = path.with_extension("json.phase4h-legacy.bak");
+    if backup.exists() {
+        return Ok(());
+    }
+    fs::write(&backup, bytes)?;
+    #[cfg(unix)]
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 fn save_config(path: &FsPath, config: &AuthConfig) -> Result<()> {
@@ -2234,6 +2731,13 @@ fn random_hex(bytes: usize) -> Result<String> {
     Ok(value.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,9 +2746,26 @@ mod tests {
         AuthState {
             path: PathBuf::from("/tmp/codexpilot-test-config"),
             config: Mutex::new(AuthConfig {
+                version: AUTH_SCHEMA_VERSION,
                 pairing_code: "pair".to_owned(),
-                auth_token: token.map(str::to_owned),
-                device_id: None,
+                legacy_auth_token: None,
+                legacy_device_id: None,
+                devices: token
+                    .map(|value| {
+                        vec![DeviceRecord {
+                            id: "device".to_owned(),
+                            name: "Test device".to_owned(),
+                            created_at: now(),
+                            last_seen: now(),
+                            token_hash: hash_secret(value),
+                        }]
+                    })
+                    .unwrap_or_default(),
+                pairing: None,
+                host_id: Some("host".to_owned()),
+                host_name: None,
+                security_events: Vec::new(),
+                push_subscriptions: Vec::new(),
             }),
             attempts: Mutex::new(HashMap::new()),
             secure_cookie: false,
@@ -2285,6 +2806,57 @@ mod tests {
         assert!(authenticated(&headers, &state));
         headers.insert(header::COOKIE, HeaderValue::from_static("cp_auth=other"));
         assert!(!authenticated(&headers, &state));
+    }
+
+    #[test]
+    fn device_tokens_are_hashed_and_revocation_is_independent() {
+        let state = auth(Some("secret-token"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("cp_auth=secret-token"),
+        );
+        assert_eq!(
+            authenticated_device(&headers, &state).as_deref(),
+            Some("device")
+        );
+        state.config.lock().unwrap().devices.clear();
+        assert!(!authenticated(&headers, &state));
+    }
+
+    #[test]
+    fn pairing_challenges_expire_and_push_endpoints_are_allowlisted() {
+        let challenge = new_pairing_challenge().unwrap();
+        assert!(challenge.expires_at > now());
+        assert!(push_endpoint_allowed(
+            "https://web.push.apple.com/3/device/test"
+        ));
+        assert!(!push_endpoint_allowed(
+            "http://web.push.apple.com/3/device/test"
+        ));
+        assert!(!push_endpoint_allowed("https://127.0.0.1/push"));
+    }
+
+    #[test]
+    fn legacy_auth_migration_preserves_cookie_and_creates_restricted_backup() {
+        let path = std::env::temp_dir().join(format!(
+            "codexpilot-auth-migration-{}.json",
+            random_hex(6).unwrap()
+        ));
+        let backup = path.with_extension("json.phase4h-legacy.bak");
+        fs::write(&path, r#"{"pairing_code":"1234567890","auth_token":"legacy-secret","device_id":"legacy-device"}"#).unwrap();
+        let config = load_or_create_config(&path).unwrap();
+        assert_eq!(config.version, AUTH_SCHEMA_VERSION);
+        assert_eq!(config.devices.len(), 1);
+        assert_eq!(config.devices[0].id, "legacy-device");
+        assert_eq!(config.devices[0].token_hash, hash_secret("legacy-secret"));
+        assert!(backup.exists());
+        assert!(config.pairing.is_none());
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert!(!migrated.contains("legacy-secret"));
+        assert!(!migrated.contains("auth_token"));
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(backup);
     }
 
     #[test]
