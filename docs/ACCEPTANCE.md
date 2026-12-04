@@ -116,3 +116,23 @@ corepack npm --prefix web run test:responsive
 The automated suite contains 34 passing Rust tests, TypeScript compilation and 11/11 Chromium responsive states. New server coverage exercises the durable native-step claim/bind/reconcile path and refuses a second claim after a checkpoint is awaiting the operator. GitHub remote parsing remains allow-listed; the running service reads PR/CI/issue/release metadata only through fixed local `gh` commands. Quick Find result assertions preserve exact IDs for sessions, prompts and workflows. The native audit is schema-matched to Codex 0.173.0 and returns only sanitized agent metadata/event kinds.
 
 The remaining acceptance gates are intentionally separate: one operator-run disposable native workflow step through the deployed service, an authorized real GitHub workspace check, and physical iPhone visual acceptance. WebKit is unavailable on the Debian build host. No native daemon restart or real project mutation is required for the automated evidence.
+
+## Phase 4H connected ecosystem
+
+Phase 4H adds a versioned device trust store without changing the native daemon. Before production restart, confirm the existing configuration is outside the repository and allow the service to create its one-time mode-0600 migration backup. The current browser cookie must remain authenticated after migration; do not request or record the token.
+
+Automated checks cover legacy migration, hashed verifier preservation, independent revocation, pairing challenge expiry/attempt limits, push endpoint allow-listing and the existing authentication/RPC/Unix-socket suites. The responsive browser command remains:
+
+```sh
+corepack npm --prefix web run test:responsive
+```
+
+Operator checklist:
+
+1. From the already paired device, open More → Devices and create an additional pairing code.
+2. Pair a second browser/device on the same trusted HTTPS origin and confirm both devices appear independently.
+3. Revoke only the second device; confirm its API refresh and WebSocket reconnect fail while the original device remains usable.
+4. Add a second HTTPS origin under More → Hosts only if an independent CodexPilot installation exists. Confirm navigation changes origin and does not merge sessions.
+5. If testing notifications, grant permission explicitly and record only whether the browser accepted it. Closed-PWA/background delivery remains unverified unless observed on the physical iPhone.
+
+Do not claim unified multi-host control, relay support or reliable background push from browser fixtures alone.
