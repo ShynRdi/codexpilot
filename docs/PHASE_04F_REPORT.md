@@ -33,7 +33,7 @@ The telemetry database is local to one CodexPilot configuration and is not a nat
 
 ## Verification evidence
 
-- Rust: 13 library tests + 7 binary tests + 7 mock Unix-socket integration tests passed (`cargo test --locked --all-targets`). The mock transport suite required host permission because it binds disposable Unix sockets.
+- Rust: 14 library tests + 7 binary tests + 7 mock Unix-socket integration tests passed (`cargo test --locked --all-targets`), 28 executed tests total. The mock transport suite required host permission because it binds disposable Unix sockets.
 - Frontend TypeScript: `./node_modules/.bin/tsc --noEmit` passed.
 - Frontend production build: Vite build passed.
 - Responsive Chromium harness: 11/11 viewports passed, including 320/375/390/402/414/430 px, keyboard-like heights, mobile landscape, tablet, and desktop. It includes realistic structured reasoning objects and native-shaped telemetry fixtures.
