@@ -60,4 +60,14 @@ scripts/verify-pwa.sh
 
 `--socket PATH` or `CODEXPILOT_SOCKET` overrides the existing daemon socket. Use only disposable workspaces for mutating verification. See [ROADMAP](ROADMAP.md), [acceptance](docs/ACCEPTANCE.md), [architecture](docs/ARCHITECTURE.md), [protocol](docs/PROTOCOL.md), [security](docs/SECURITY.md), and [Phase 0/1 report](docs/PHASE_01_REPORT.md). Cloud relay, Tailscale, hosted deployment, multi-host operation, and other alternative connection methods are deferred.
 
+For Phase 4F's sanitized native telemetry comparison, use the read-only harness with a disposable directory:
+
+```sh
+workspace=$(mktemp -d /tmp/codexpilot-phase4f-readonly-XXXXXX)
+cargo run --locked --bin phase04f_telemetry_acceptance -- --workspace "$workspace" --read-only
+rmdir "$workspace"
+```
+
+The harness does not create a session in read-only mode and prints no account IDs, thread IDs, paths or raw daemon payloads. The mutation mode is reserved for a dedicated disposable workspace and one harmless no-tools turn.
+
 Native safety limits are deliberate: unloaded-session ownership has not been certified against daemon-wide concurrent ownership, so resume never implicitly starts a turn and reconciles exact identity. Image inputs use native `localImage` files with bounded temporary storage; selected UTF-8 text formats use an explicitly labeled text-input fallback. The read-only changes panel runs a fixed, bounded Git command with isolated configuration. The local queue is manual-only, per-session, durable in browser storage and stops on uncertainty; it never auto-executes or retries. Foreground status notifications are local to the open PWA; reliable background push and multi-device authentication are not exposed.

@@ -71,7 +71,8 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [x] Provide bounded native refresh, coverage labels and high-limit warnings without changing models, spending credits or retrying mutations.
 - [x] Add mobile-responsive usage charts and explicit metadata-only telemetry disclosure.
 - [x] Add focused telemetry unit coverage for duplicate events, non-overlapping token categories and multi-bucket separation.
-- [ ] Real-daemon verification of representative token-usage notifications and native rate-limit values on a disposable session.
+- [x] Real-daemon read-only verification of native plan, distinct rate-limit bucket normalization, used/remaining percentages, window duration, reset epoch, daily usage bucket count and normalized persistence.
+- [ ] Representative real `thread/tokenUsage/updated` notification on a disposable turn; the bounded harness did not observe one and remains fail-closed.
 - [ ] Physical iPhone visual acceptance of the Usage Center; Chromium responsive coverage is automated, WebKit is unavailable on the Debian host.
 - [ ] Historical account backfill remains unavailable unless a documented native read-only source is verified; the UI reports partial collection coverage.
 

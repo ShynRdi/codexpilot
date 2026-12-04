@@ -74,6 +74,16 @@ The Usage Center consumes the authenticated `/api/telemetry` endpoint. The endpo
 
 The telemetry assertions cover duplicate turn notifications, non-overlapping token categories, multi-bucket rate-limit identity, structured native fixture data, range rendering and mobile bounds. A real-host read-only check should compare the displayed native `account/rateLimits/read` and `account/usage/read` payloads with the Usage Center on a disposable or otherwise read-only operator session. Do not mutate a real project session. Token-usage event attribution is partial when the native notification omits an account ID; the UI and report must retain the partial-coverage label.
 
+The sanitized native comparison harness is:
+
+```sh
+workspace=$(mktemp -d /tmp/codexpilot-phase4f-readonly-XXXXXX)
+cargo run --locked --bin phase04f_telemetry_acceptance -- --workspace "$workspace" --read-only
+rmdir "$workspace"
+```
+
+It reports only plan, bucket counts, percentages, duration, reset epoch, daily-bucket count, loaded-thread telemetry availability and normalized persistence. The disposable mutation mode uses one no-tools turn and archives only its exact temporary thread; in the final run the daemon did not emit a matching `thread/tokenUsage/updated` event within 90 seconds, so token-event acceptance remains BLOCKED rather than inferred.
+
 No historical usage backfill, automatic compaction, spending action, model switching, or limit reset is implemented. Host disk metrics are reported unavailable when no safe unprivileged sampler is configured. WebKit and physical iPhone verification remain separate operator gates when unavailable on the Debian host.
 
 ## iOS UI release-gate regression

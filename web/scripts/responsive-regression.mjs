@@ -89,6 +89,12 @@ async function screen(label, selector, text) { clickText(selector, text); await 
 async function run() {
   await until(() => Boolean(doc().querySelector('.app-shell')), 'authenticated app shell');
   await sleep(250);
+  if (new URL(location.href).searchParams.has('usage-screenshot')) {
+    clickText('.mobile-tabs .nav-button', 'Usage');
+    await sleep(800);
+    result.style.display = 'none';
+    return;
+  }
   reportOverflow('home');
   reportMobileEditors('home');
   await screen('workspaces', '.mobile-tabs .nav-button', 'Workspaces');
@@ -172,7 +178,8 @@ server.listen(0, "127.0.0.1", () => {
           await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", `--screenshot=/tmp/codexpilot-${viewport.name}.png`, "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=${viewport.width}&height=${viewport.height}&screenshot=1`]);
         }
         await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-model-picker.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&model-screenshot=1`]);
-        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-desktop.png"] }));
+        await chromiumDom(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=1400,1100", "--screenshot=/tmp/codexpilot-usage.png", "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${port}/responsive-fixture.html?width=390&height=844&screenshot=1&usage-screenshot=1`]);
+        console.log(JSON.stringify({ screenshots: ["/tmp/codexpilot-iphone-390.png", "/tmp/codexpilot-model-picker.png", "/tmp/codexpilot-usage.png", "/tmp/codexpilot-desktop.png"] }));
         server.close();
         return;
       }

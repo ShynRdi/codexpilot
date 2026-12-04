@@ -1,6 +1,6 @@
 # Phase 4F — Intelligence & Observability
 
-Status: implementation complete on the Phase 4F branch; release acceptance remains evidence-gated.
+Status: implementation complete and deployed; final acceptance is partial because the installed daemon did not emit a representative live token-usage notification during the bounded disposable-turn check.
 
 ## Native data sources
 
@@ -39,6 +39,26 @@ The telemetry database is local to one CodexPilot configuration and is not a nat
 - Responsive Chromium harness: 11/11 viewports passed, including 320/375/390/402/414/430 px, keyboard-like heights, mobile landscape, tablet, and desktop. It includes realistic structured reasoning objects and native-shaped telemetry fixtures.
 - Clippy and release build are required final gates and are recorded only after the final validation run.
 - WebKit and physical iPhone Usage Center acceptance are not claimed on the Debian host.
+
+## Final native comparison
+
+The sanitized read-only harness queried the installed daemon without creating a session and reported:
+
+- Account plan: `plus`.
+- Distinct native rate-limit buckets: `1` after avoiding double-counting the backward-compatible single bucket alongside `rateLimitsByLimitId`.
+- Primary window: `4%` used, `96%` remaining, `300` minutes, native reset epoch recorded by the harness.
+- Native daily usage buckets: `128`.
+- Native lifetime token summary: reported by the daemon and kept separate from local per-turn observations.
+- Loaded threads: `3`; loaded thread reads exposed no token-usage or context-window payload at the time of the check.
+- Normalized rate snapshots: persisted and recovered after SQLite reopen.
+
+The disposable one-turn harness created and archived only its own temporary thread. It waited 90 seconds for a matching `thread/tokenUsage/updated` event and completed-turn lifecycle event, but no matching token notification was observed. The harness failed closed and did not claim token-event PASS. No additional retry or real-project mutation was performed. Consequently, live input/output/cached/reasoning token comparison and context-usage comparison remain blocked by native event availability in this acceptance run; the typed parser, duplicate handling, subset semantics and account-isolation tests remain automated.
+
+The Usage Center fixture was captured and visually inspected at `/tmp/codexpilot-usage.png`, alongside the existing iPhone, model-picker and desktop fixtures. The 11-viewport Chromium regression remains green. Physical iPhone/WebKit acceptance is still operator evidence, not inferred from Chromium.
+
+## PR and CI repair
+
+`main` was already an ancestor and PR #6 was clean after refresh. The existing Rust CI workflow received only a `workflow_dispatch` trigger so the missing check could be run through GitHub Actions without changing its test steps. Run `47239288108` passed on commit `b7cdf28`; PR #6 remains open and unmerged.
 
 ## Security review notes
 
