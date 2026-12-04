@@ -43,7 +43,7 @@ Pairing protects API and WebSocket routes, state-changing browser requests enfor
 
 ### Usage and observability
 
-Open **Usage** from the primary navigation to see native rate-limit windows and reset times, locally observed per-turn token totals, daily/model/workspace breakdowns, context information reported by the native thread, and read-only workstation health. Native account data and local observations are intentionally separate. The telemetry database is created beside the configured service state, uses mode `0600`, and stores only derived metadata; prompts, responses, credentials, uploaded files and raw tool output are excluded. Collection is partial by design until CodexPilot has observed the relevant events, and historical account backfill is not claimed.
+Open **Usage** from the primary navigation to see native rate-limit windows and reset times, native account history summaries, locally observed per-turn token totals, daily/model/workspace breakdowns, context information reported by the native thread, and read-only workstation health. Native account data and local observations are intentionally separate. The telemetry database is created beside the configured service state, uses mode `0600`, and stores only derived metadata; prompts, responses, credentials, uploaded files and raw tool output are excluded. Local usage keeps one coherent native snapshot per exact account/thread/turn identity, marks counter regressions incomplete, and never treats missing telemetry as zero. Collection remains partial when the daemon does not emit a supported event; native historical totals are never backfilled into the local ledger.
 
 ## CLI and verification
 

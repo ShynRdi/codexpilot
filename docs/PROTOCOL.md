@@ -26,7 +26,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 | `fs/readDirectory`, `fs/readFile`, `fs/getMetadata` | Read workspace metadata/content | Derived from exact thread cwd; traversal, symlinks and sensitive names rejected |
 | `model/list` | Discover model catalog and reasoning options | Read-only |
 | `account/usage/read`, `account/rateLimits/read` | Read usage metadata | Read-only; unavailable values are not estimated |
-| `thread/tokenUsage/updated` | Observe per-thread/per-turn token usage | Ingested by exact `(threadId, turnId)` source identity; cached and reasoning fields remain subsets |
+| `thread/tokenUsage/updated` | Observe per-thread/per-turn token usage | Version 0.173.0 uses top-level `params.threadId` and `params.turnId`; ingestion keeps one coherent `last` snapshot per exact account/thread/turn identity, retains cache-write/cached/reasoning fields without adding overlapping categories, and marks counter regressions incomplete |
 | `skills/list`, `mcpServerStatus/list` | Read native workspace integrations | Read-only |
 | `turn/start` | Submit a prompt to an idle loaded thread | Prompt and returned turn ID validated |
 | `turn/steer` | Add input to an active turn | Requires exact observed turn ID and sends `expectedTurnId` |
@@ -36,7 +36,7 @@ Validated against the repository's documented WebSocket-over-Unix-socket contrac
 
 Notifications and server requests are broadcast as JSON values. Events are filtered by exact `threadId`, nested thread ID, or nested turn thread ID before the attach CLI displays them. Global disconnect events are always delivered. Recognized command/file approval requests are retained on their originating WebSocket connection and may be answered once with the exact native request ID, thread ID and turn ID. Permission requests are display-only. Unknown or other-client requests are never answered.
 
-Important lifecycle notifications include `thread/status/changed`, `turn/started`, `turn/completed`, `item/agentMessage/delta`, token-usage notifications, and other app-server events. Unknown notification methods are preserved rather than discarded.
+Important lifecycle notifications include `thread/status/changed`, `turn/started`, `turn/completed`, `item/agentMessage/delta`, token-usage notifications, and other app-server events. In the 0.173.0 schema, turn lifecycle payloads carry `params.threadId` and a nested `params.turn.id`; token usage carries top-level `params.threadId` and `params.turnId`. Unknown notification methods are preserved rather than discarded.
 
 ## Error and compatibility policy
 

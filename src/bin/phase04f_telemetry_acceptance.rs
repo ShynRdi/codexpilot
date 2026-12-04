@@ -1,12 +1,11 @@
 use anyhow::{bail, Context, Result};
 use codexpilot::{
-    relevant_event,
-    telemetry::{RateLimitResponse, TelemetryStore},
+    telemetry::{AccountUsageResponse, RateLimitResponse, TelemetryStore, ThreadTokenUsage},
     Client,
 };
 use serde_json::Value;
-use std::{fs, path::PathBuf, time::Duration};
-use tokio::{sync::broadcast, time::timeout};
+use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use tokio::sync::broadcast;
 
 const DEADLINE: Duration = Duration::from_secs(90);
 
@@ -50,41 +49,166 @@ fn turn_id(value: &Value) -> Result<String> {
         .context("native turn response had no turn id")
 }
 
+#[derive(Default)]
+struct CollectionDiagnostics {
+    methods: BTreeMap<String, u64>,
+    token_notifications: u64,
+    token_thread_fields: u64,
+    token_turn_fields: u64,
+    token_thread_matches: u64,
+    token_turn_matches: u64,
+    token_identity_matches: u64,
+    token_parse_failures: u64,
+    lifecycle_notifications: u64,
+    lifecycle_thread_fields: u64,
+    lifecycle_turn_fields: u64,
+    lifecycle_thread_matches: u64,
+    lifecycle_turn_matches: u64,
+    lifecycle_identity_matches: u64,
+    completion_observed: bool,
+    lagged_events: u64,
+}
+
+impl CollectionDiagnostics {
+    fn record_method(&mut self, method: Option<&str>) {
+        let method = method
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 80
+                    && value.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || "/_-".contains(character)
+                    })
+            })
+            .unwrap_or("<invalid>");
+        *self.methods.entry(method.to_owned()).or_default() += 1;
+    }
+
+    fn render(&self) -> String {
+        let methods = self
+            .methods
+            .iter()
+            .map(|(method, count)| format!("{method}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "event_diagnostics=methods[{methods}] token_seen={} token_fields[{}/{}] token_matches[{}/{}/{}] token_parse_failures={} lifecycle_seen={} lifecycle_fields[{}/{}] lifecycle_matches[{}/{}/{}] completion_observed={} lagged_events={}",
+            self.token_notifications,
+            self.token_thread_fields,
+            self.token_turn_fields,
+            self.token_thread_matches,
+            self.token_turn_matches,
+            self.token_identity_matches,
+            self.token_parse_failures,
+            self.lifecycle_notifications,
+            self.lifecycle_thread_fields,
+            self.lifecycle_turn_fields,
+            self.lifecycle_thread_matches,
+            self.lifecycle_turn_matches,
+            self.lifecycle_identity_matches,
+            self.completion_observed,
+            self.lagged_events,
+        )
+    }
+}
+
+struct CollectedTurn {
+    usage: Value,
+    diagnostics: CollectionDiagnostics,
+}
+
+fn native_thread_id(event: &Value) -> Option<&str> {
+    event["params"]["threadId"]
+        .as_str()
+        .or_else(|| event["params"]["turn"]["threadId"].as_str())
+}
+
+fn native_turn_id(event: &Value) -> Option<&str> {
+    event["params"]["turnId"]
+        .as_str()
+        .or_else(|| event["params"]["turn"]["id"].as_str())
+}
+
 async fn collect_turn(
     events: &mut broadcast::Receiver<Value>,
     thread_id: &str,
     turn_id: &str,
-) -> Result<Value> {
-    timeout(DEADLINE, async {
-        let mut usage = None;
-        loop {
-            let event = events.recv().await.context("event stream ended")?;
-            if event["method"] == "thread/tokenUsage/updated"
-                && event["params"]["threadId"] == thread_id
-                && event["params"]["turnId"] == turn_id
-            {
-                usage = Some(event);
-                continue;
+) -> Result<CollectedTurn> {
+    let deadline = tokio::time::sleep(DEADLINE);
+    tokio::pin!(deadline);
+    let mut diagnostics = CollectionDiagnostics::default();
+    let mut usage = None;
+    let mut completion = None;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                bail!("timed out waiting for disposable telemetry turn; {}", diagnostics.render())
             }
-            if relevant_event(&event, thread_id)
-                && event["params"]["turnId"] == turn_id
-                && matches!(
-                    event["method"].as_str(),
-                    Some("turn/completed" | "turn/failed" | "turn/interrupted")
-                )
-            {
-                let Some(usage) = usage else {
-                    bail!("turn completed without a token-usage notification")
+            received = events.recv() => {
+                let event = match received {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        diagnostics.lagged_events = diagnostics.lagged_events.saturating_add(count);
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        bail!("event stream ended; {}", diagnostics.render())
+                    }
                 };
-                if event["method"] != "turn/completed" {
-                    bail!("disposable telemetry turn did not complete")
+                let method = event["method"].as_str();
+                diagnostics.record_method(method);
+
+                if method == Some("thread/tokenUsage/updated") {
+                    diagnostics.token_notifications += 1;
+                    let native_thread = native_thread_id(&event);
+                    let native_turn = native_turn_id(&event);
+                    diagnostics.token_thread_fields += u64::from(native_thread.is_some());
+                    diagnostics.token_turn_fields += u64::from(native_turn.is_some());
+                    let thread_matches = native_thread == Some(thread_id);
+                    let turn_matches = native_turn == Some(turn_id);
+                    diagnostics.token_thread_matches += u64::from(thread_matches);
+                    diagnostics.token_turn_matches += u64::from(turn_matches);
+                    if thread_matches && turn_matches {
+                        diagnostics.token_identity_matches += 1;
+                        match serde_json::from_value::<ThreadTokenUsage>(
+                            event["params"]["tokenUsage"].clone(),
+                        ) {
+                            Ok(_) => usage = usage.or(Some(event.clone())),
+                            Err(_) => diagnostics.token_parse_failures += 1,
+                        }
+                    }
                 }
-                return Ok(usage);
+
+                if matches!(method, Some("turn/completed" | "turn/failed" | "turn/interrupted")) {
+                    diagnostics.lifecycle_notifications += 1;
+                    let native_thread = native_thread_id(&event);
+                    let native_turn = native_turn_id(&event);
+                    diagnostics.lifecycle_thread_fields += u64::from(native_thread.is_some());
+                    diagnostics.lifecycle_turn_fields += u64::from(native_turn.is_some());
+                    let thread_matches = native_thread == Some(thread_id);
+                    let turn_matches = native_turn == Some(turn_id);
+                    diagnostics.lifecycle_thread_matches += u64::from(thread_matches);
+                    diagnostics.lifecycle_turn_matches += u64::from(turn_matches);
+                    if thread_matches && turn_matches {
+                        diagnostics.lifecycle_identity_matches += 1;
+                        if method != Some("turn/completed") {
+                            bail!("disposable telemetry turn did not complete; {}", diagnostics.render())
+                        }
+                        diagnostics.completion_observed = true;
+                        completion = Some("turn/completed");
+                    }
+                }
+
+                if completion == Some("turn/completed") {
+                    if let Some(usage) = usage.take() {
+                        return Ok(CollectedTurn {
+                            usage,
+                            diagnostics,
+                        });
+                    }
+                }
             }
         }
-    })
-    .await
-    .context("timed out waiting for disposable telemetry turn")?
+    }
 }
 
 fn i64_field(value: &Value, path: &[&str]) -> i64 {
@@ -106,15 +230,32 @@ async fn run(args: Args) -> Result<()> {
         .account_rate_limits()
         .await
         .context("read native rate limits")?;
-    let native_usage = client
-        .account_usage(None)
-        .await
-        .context("read native account usage")?;
+    let native_usage = match client.account_usage(None).await {
+        Ok(value) => Some(value),
+        Err(error) if args.read_only => {
+            return Err(error).context("read native account usage");
+        }
+        Err(error) => {
+            eprintln!("native_account_usage=unavailable");
+            eprintln!("native_account_usage_reason={}", error);
+            None
+        }
+    };
+    let native_usage_response = native_usage
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<AccountUsageResponse>(value.clone()).ok())
+        .unwrap_or_default();
     let rate_response: RateLimitResponse =
         serde_json::from_value(rate_limits.clone()).context("parse native rate limits")?;
     let bucket_count = rate_response.rate_limits_by_limit_id.as_ref().map_or_else(
         || usize::from(rate_response.rate_limits.is_some()),
-        |buckets| buckets.len(),
+        |buckets| {
+            if buckets.is_empty() {
+                usize::from(rate_response.rate_limits.is_some())
+            } else {
+                buckets.len()
+            }
+        },
     );
     let plan = rate_response
         .rate_limits_by_limit_id
@@ -127,8 +268,9 @@ async fn run(args: Args) -> Result<()> {
                 .and_then(|bucket| bucket.plan_type.clone())
         })
         .unwrap_or_else(|| "unavailable".to_owned());
-    let native_daily_buckets = native_usage["dailyUsageBuckets"]
-        .as_array()
+    let native_daily_buckets = native_usage_response
+        .daily_usage_buckets
+        .as_ref()
         .map_or(0, Vec::len);
 
     if args.read_only {
@@ -157,7 +299,9 @@ async fn run(args: Args) -> Result<()> {
         let db_path = args.workspace.join(".codexpilot-phase4f-telemetry.sqlite3");
         let store = TelemetryStore::open(db_path.clone())?;
         store.record_rate_limits(&rate_response)?;
-        store.record_native_usage(rate_response.account_id.as_deref(), &native_usage)?;
+        if let Some(native_usage) = native_usage.as_ref() {
+            store.record_native_usage(rate_response.account_id.as_deref(), native_usage)?;
+        }
         let persisted = store.overview(0, i64::MAX)?;
         let rate_snapshot_count = persisted["rateLimitSnapshots"]
             .as_array()
@@ -201,14 +345,46 @@ async fn run(args: Args) -> Result<()> {
         );
         println!(
             "native_thread_usage_reported={}",
-            native_usage
-                .get("threadUsage")
-                .is_some_and(|value| !value.is_null())
+            native_usage_response.thread_usage.is_some()
         );
         println!(
             "native_lifetime_tokens={}",
-            native_usage["summary"]["lifetimeTokens"]
-                .as_i64()
+            native_usage_response
+                .summary
+                .lifetime_tokens
+                .map_or("unavailable".to_owned(), |value| value.to_string())
+        );
+        let first_date = native_usage_response
+            .daily_usage_buckets
+            .as_ref()
+            .and_then(|items| items.iter().map(|item| item.start_date.as_str()).min())
+            .unwrap_or("unavailable");
+        let last_date = native_usage_response
+            .daily_usage_buckets
+            .as_ref()
+            .and_then(|items| items.iter().map(|item| item.start_date.as_str()).max())
+            .unwrap_or("unavailable");
+        println!("native_daily_usage_start_date={first_date}");
+        println!("native_daily_usage_end_date={last_date}");
+        println!(
+            "native_peak_daily_tokens={}",
+            native_usage_response
+                .summary
+                .peak_daily_tokens
+                .map_or("unavailable".to_owned(), |value| value.to_string())
+        );
+        println!(
+            "native_current_streak_days={}",
+            native_usage_response
+                .summary
+                .current_streak_days
+                .map_or("unavailable".to_owned(), |value| value.to_string())
+        );
+        println!(
+            "native_longest_streak_days={}",
+            native_usage_response
+                .summary
+                .longest_streak_days
                 .map_or("unavailable".to_owned(), |value| value.to_string())
         );
         println!("normalized_rate_snapshots={rate_snapshot_count}");
@@ -235,7 +411,9 @@ async fn run(args: Args) -> Result<()> {
         store.set_account_id(rate_response.account_id.as_deref())?;
         store.record_sessions(&sessions)?;
         store.record_rate_limits(&rate_response)?;
-        store.record_native_usage(rate_response.account_id.as_deref(), &native_usage)?;
+        if let Some(native_usage) = native_usage.as_ref() {
+            store.record_native_usage(rate_response.account_id.as_deref(), native_usage)?;
+        }
 
         let started = client
             .start_turn(
@@ -244,7 +422,9 @@ async fn run(args: Args) -> Result<()> {
             )
             .await?;
         let active_turn = turn_id(&started)?;
-        let usage_event = collect_turn(&mut events, &thread_id, &active_turn).await?;
+        let collected = collect_turn(&mut events, &thread_id, &active_turn).await?;
+        println!("{}", collected.diagnostics.render());
+        let usage_event = collected.usage;
         store.record_event(&usage_event)?;
         store.record_event(&usage_event)?;
         let last = &usage_event["params"]["tokenUsage"]["last"];

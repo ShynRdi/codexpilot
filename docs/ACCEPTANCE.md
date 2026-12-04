@@ -82,7 +82,7 @@ cargo run --locked --bin phase04f_telemetry_acceptance -- --workspace "$workspac
 rmdir "$workspace"
 ```
 
-It reports only plan, bucket counts, percentages, duration, reset epoch, daily-bucket count, loaded-thread telemetry availability and normalized persistence. The disposable mutation mode uses one no-tools turn and archives only its exact temporary thread; in the final run the daemon did not emit a matching `thread/tokenUsage/updated` event within 90 seconds, so token-event acceptance remains BLOCKED rather than inferred.
+It reports only plan, bucket counts, percentages, duration, reset epoch, daily-bucket count, native summary fields, loaded-thread telemetry availability and normalized persistence. The disposable mutation mode uses one no-tools turn and archives only its exact temporary thread. Its lifecycle matcher follows the 0.173.0 schema: token usage uses top-level threadId/turnId, while turn completion uses nested turn.id. The final bounded run observed and parsed both events, matched exact redacted identities, persisted one coherent usage snapshot, and rejected duplicate inflation. Lower counter regressions are marked incomplete and excluded from trusted totals.
 
 No historical usage backfill, automatic compaction, spending action, model switching, or limit reset is implemented. Host disk metrics are reported unavailable when no safe unprivileged sampler is configured. WebKit and physical iPhone verification remain separate operator gates when unavailable on the Debian host.
 

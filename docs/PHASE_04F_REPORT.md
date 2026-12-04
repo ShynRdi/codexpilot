@@ -1,6 +1,6 @@
 # Phase 4F — Intelligence & Observability
 
-Status: implementation complete and deployed; final acceptance is partial because the installed daemon did not emit a representative live token-usage notification during the bounded disposable-turn check.
+Status: implementation complete and deployed; native telemetry acceptance passed on the bounded disposable-turn check. Physical iPhone Usage Center observation remains an operator gate.
 
 ## Native data sources
 
@@ -12,7 +12,7 @@ The implementation is matched to the installed Codex app-server protocol version
 - `turn/completed`, `turn/failed`, and `turn/interrupted` — locally observed lifecycle outcomes.
 - Loaded-session discovery — sanitized workspace basename and model metadata only, for attribution.
 
-Token totals use the native `last.totalTokens` value per `(threadId, turnId)` source identity. Cached input and reasoning output are retained as reported subsets and are never added to total tokens. Duplicate notifications update the same row rather than creating a second observation. Lifetime cumulative counters are not used as context occupancy.
+Token totals use the native `last` breakdown per (account, thread, turn) source identity. The store retains one coherent snapshot selected by the greatest reported `last.totalTokens`; it does not independently maximize component fields. Cached input, cache-write input and reasoning output remain reported fields/subsets and are never added to `totalTokens`. Duplicate notifications preserve the first observation timestamp and update no row twice. A lower counter for the same source marks that observation incomplete and excludes it from trusted totals. The native `total` breakdown is retained only as part of the parsed notification and is not summed as another turn. Lifetime cumulative counters are not used as context occupancy.
 
 ## Delivered
 
@@ -33,11 +33,11 @@ The telemetry database is local to one CodexPilot configuration and is not a nat
 
 ## Verification evidence
 
-- Rust: 14 library tests + 7 binary tests + 7 mock Unix-socket integration tests passed (`cargo test --locked --all-targets`), 28 executed tests total. The mock transport suite required host permission because it binds disposable Unix sockets.
+- Rust: 16 library tests + 7 binary tests + 7 mock Unix-socket integration tests passed (`cargo test --locked --all-targets`), 30 executed tests total. The mock transport suite required host permission because it binds disposable Unix sockets.
 - Frontend TypeScript: `./node_modules/.bin/tsc --noEmit` passed.
 - Frontend production build: Vite build passed.
 - Responsive Chromium harness: 11/11 viewports passed, including 320/375/390/402/414/430 px, keyboard-like heights, mobile landscape, tablet, and desktop. It includes realistic structured reasoning objects and native-shaped telemetry fixtures.
-- Clippy and release build are required final gates and are recorded only after the final validation run.
+- Clippy with warnings denied and the locked release build passed in the final validation run.
 - WebKit and physical iPhone Usage Center acceptance are not claimed on the Debian host.
 
 ## Final native comparison
@@ -52,13 +52,15 @@ The sanitized read-only harness queried the installed daemon without creating a 
 - Loaded threads: `3`; loaded thread reads exposed no token-usage or context-window payload at the time of the check.
 - Normalized rate snapshots: persisted and recovered after SQLite reopen.
 
-The disposable one-turn harness created and archived only its own temporary thread. It waited 90 seconds for a matching `thread/tokenUsage/updated` event and completed-turn lifecycle event, but no matching token notification was observed. The harness failed closed and did not claim token-event PASS. No additional retry or real-project mutation was performed. Consequently, live input/output/cached/reasoning token comparison and context-usage comparison remain blocked by native event availability in this acceptance run; the typed parser, duplicate handling, subset semantics and account-isolation tests remain automated.
+The corrected disposable one-turn harness created and archived only its own temporary thread. The version-matched schemas were applied precisely: token usage matches top-level params.threadId/params.turnId, while lifecycle completion matches params.threadId/params.turn.id. Sanitized diagnostics observed thread/tokenUsage/updated and turn/completed, matched both identities, recorded zero token parse failures and zero broadcast lag, and accepted completion regardless of notification order. Duplicate ingestion was idempotent, persistence survived SQLite reopen, and workspace/model attribution passed. A preceding read-only refresh temporarily returned the native token usage profile fetch timed out; the single bounded mutation attempt subsequently returned native usage successfully, and no retry loop was performed.
+
+The native account usage schema was also verified: dailyUsageBuckets contain date-keyed token totals, summary contains lifetime/peak/streak values, and optional threadUsage is estimated billing data. Native historical account data remains separate from locally observed turn data; no overlapping totals are added. One real token event reported a model context window, so the context indicator is available when native context data is present and remains unavailable rather than inferred otherwise.
 
 The Usage Center fixture was captured and visually inspected at `/tmp/codexpilot-usage.png`, alongside the existing iPhone, model-picker and desktop fixtures. The 11-viewport Chromium regression remains green. Physical iPhone/WebKit acceptance is still operator evidence, not inferred from Chromium.
 
 ## PR and CI repair
 
-`main` was already an ancestor and PR #6 is clean after refresh. The existing Rust CI workflow received only a `workflow_dispatch` trigger so the missing check could be run through GitHub Actions without changing its test steps. The normal `pull_request` run `47240529493` and manual run `47240572917` passed on final commit `31202b4`; PR #6 remains open and unmerged.
+`main` was already an ancestor and PR #6 is clean after refresh. The existing Rust CI workflow received only a `workflow_dispatch` trigger so the missing check could be run through GitHub Actions without changing its test steps. The manual CI run `47241048177` passed on `13b61ad`; this diagnostic adds local fixes after that run and requires one final CI run on the new commit. PR #6 remains open and unmerged.
 
 ## Security review notes
 

@@ -158,7 +158,8 @@ impl TelemetryStore {
              CREATE TABLE IF NOT EXISTS usage_observations (
                source_id TEXT PRIMARY KEY NOT NULL, observed_at INTEGER NOT NULL, account_id TEXT,
                thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, model TEXT, reasoning_effort TEXT,
-               total_tokens INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL,
+               total_tokens INTEGER NOT NULL, cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
+               input_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL,
                output_tokens INTEGER NOT NULL, reasoning_output_tokens INTEGER NOT NULL, context_window INTEGER,
                source_kind TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 1
              );
@@ -182,6 +183,14 @@ impl TelemetryStore {
              CREATE INDEX IF NOT EXISTS activity_observed_at ON activity_events(observed_at);",
         )?;
         let _ = connection.execute("ALTER TABLE activity_events ADD COLUMN account_id TEXT", []);
+        let _ = connection.execute(
+            "ALTER TABLE usage_observations ADD COLUMN cache_write_input_tokens INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version) VALUES (2)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -290,7 +299,10 @@ impl TelemetryStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("telemetry database lock poisoned"))?;
         let account_id = account_id.map(str::to_owned).or(self.current_account_id()?);
-        let source_id = format!("turn:{thread_id}:{turn_id}");
+        let source_id = format!(
+            "turn:{}:{thread_id}:{turn_id}",
+            account_id.as_deref().unwrap_or("unknown")
+        );
         let model = connection
             .query_row(
                 "SELECT model FROM session_metadata WHERE thread_id=?1",
@@ -301,10 +313,18 @@ impl TelemetryStore {
             .flatten();
         let last = &usage.last;
         connection.execute(
-            "INSERT INTO usage_observations(source_id, observed_at, account_id, thread_id, turn_id, model, total_tokens, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, context_window, source_kind)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'thread/tokenUsage/updated')
-             ON CONFLICT(source_id) DO UPDATE SET observed_at=excluded.observed_at, total_tokens=MAX(total_tokens, excluded.total_tokens), input_tokens=MAX(input_tokens, excluded.input_tokens), cached_input_tokens=MAX(cached_input_tokens, excluded.cached_input_tokens), output_tokens=MAX(output_tokens, excluded.output_tokens), reasoning_output_tokens=MAX(reasoning_output_tokens, excluded.reasoning_output_tokens), context_window=COALESCE(excluded.context_window, context_window)",
-            params![source_id, now(), account_id, thread_id, turn_id, model, last.total_tokens, last.input_tokens, last.cached_input_tokens, last.output_tokens, last.reasoning_output_tokens, usage.model_context_window],
+            "INSERT INTO usage_observations(source_id, observed_at, account_id, thread_id, turn_id, model, total_tokens, cache_write_input_tokens, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, context_window, source_kind)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'thread/tokenUsage/updated')
+             ON CONFLICT(source_id) DO UPDATE SET
+               total_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.total_tokens ELSE usage_observations.total_tokens END,
+               cache_write_input_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.cache_write_input_tokens ELSE usage_observations.cache_write_input_tokens END,
+               input_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.input_tokens ELSE usage_observations.input_tokens END,
+               cached_input_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.cached_input_tokens ELSE usage_observations.cached_input_tokens END,
+               output_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.output_tokens ELSE usage_observations.output_tokens END,
+               reasoning_output_tokens=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.reasoning_output_tokens ELSE usage_observations.reasoning_output_tokens END,
+               context_window=CASE WHEN excluded.total_tokens > usage_observations.total_tokens THEN excluded.context_window ELSE usage_observations.context_window END,
+               complete=CASE WHEN excluded.total_tokens < usage_observations.total_tokens THEN 0 ELSE usage_observations.complete END",
+            params![source_id, now(), account_id, thread_id, turn_id, model, last.total_tokens, last.cache_write_input_tokens, last.input_tokens, last.cached_input_tokens, last.output_tokens, last.reasoning_output_tokens, usage.model_context_window],
         )?;
         Ok(())
     }
@@ -375,12 +395,12 @@ impl TelemetryStore {
             .map_err(|_| anyhow::anyhow!("telemetry database lock poisoned"))?;
         let account_id = self.current_account_id()?;
         let totals = connection.query_row(
-            "SELECT COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_output_tokens),0), COUNT(*) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3)",
-            params![from, to, account_id.as_deref()], |row| Ok(json!({"totalTokens": row.get::<_, i64>(0)?, "inputTokens": row.get::<_, i64>(1)?, "cachedInputTokens": row.get::<_, i64>(2)?, "outputTokens": row.get::<_, i64>(3)?, "reasoningOutputTokens": row.get::<_, i64>(4)?, "turns": row.get::<_, i64>(5)?})),
+            "SELECT COALESCE(SUM(CASE WHEN complete = 1 THEN total_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN cache_write_input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN cached_input_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN output_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN reasoning_output_tokens ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN complete = 0 THEN 1 ELSE 0 END),0) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3)",
+            params![from, to, account_id.as_deref()], |row| Ok(json!({"totalTokens": row.get::<_, i64>(0)?, "cacheWriteInputTokens": row.get::<_, i64>(1)?, "inputTokens": row.get::<_, i64>(2)?, "cachedInputTokens": row.get::<_, i64>(3)?, "outputTokens": row.get::<_, i64>(4)?, "reasoningOutputTokens": row.get::<_, i64>(5)?, "turns": row.get::<_, i64>(6)?, "incompleteTurns": row.get::<_, i64>(7)?})),
         )?;
-        let daily = rows_to_json(&connection, "SELECT substr(datetime(observed_at, 'unixepoch'), 1, 10), SUM(total_tokens), COUNT(*) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3) GROUP BY 1 ORDER BY 1", from, to, account_id.as_deref(), |row| Ok(json!({"date": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
-        let by_model = rows_to_json(&connection, "SELECT COALESCE(model, 'Unknown'), SUM(total_tokens), COUNT(*) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3) GROUP BY 1 ORDER BY 2 DESC", from, to, account_id.as_deref(), |row| Ok(json!({"model": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
-        let by_workspace = rows_to_json(&connection, "SELECT COALESCE(session_metadata.workspace_name, 'Unknown workspace'), SUM(usage_observations.total_tokens), COUNT(*) FROM usage_observations LEFT JOIN session_metadata ON session_metadata.thread_id=usage_observations.thread_id WHERE usage_observations.observed_at >= ?1 AND usage_observations.observed_at < ?2 AND (?3 IS NULL OR usage_observations.account_id = ?3) GROUP BY 1 ORDER BY 2 DESC", from, to, account_id.as_deref(), |row| Ok(json!({"workspace": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
+        let daily = rows_to_json(&connection, "SELECT substr(datetime(observed_at, 'unixepoch'), 1, 10), SUM(total_tokens), COUNT(*) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND complete = 1 AND (?3 IS NULL OR account_id = ?3) GROUP BY 1 ORDER BY 1", from, to, account_id.as_deref(), |row| Ok(json!({"date": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
+        let by_model = rows_to_json(&connection, "SELECT COALESCE(model, 'Unknown'), SUM(total_tokens), COUNT(*) FROM usage_observations WHERE observed_at >= ?1 AND observed_at < ?2 AND complete = 1 AND (?3 IS NULL OR account_id = ?3) GROUP BY 1 ORDER BY 2 DESC", from, to, account_id.as_deref(), |row| Ok(json!({"model": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
+        let by_workspace = rows_to_json(&connection, "SELECT COALESCE(session_metadata.workspace_name, 'Unknown workspace'), SUM(usage_observations.total_tokens), COUNT(*) FROM usage_observations LEFT JOIN session_metadata ON session_metadata.thread_id=usage_observations.thread_id WHERE usage_observations.observed_at >= ?1 AND usage_observations.observed_at < ?2 AND usage_observations.complete = 1 AND (?3 IS NULL OR usage_observations.account_id = ?3) GROUP BY 1 ORDER BY 2 DESC", from, to, account_id.as_deref(), |row| Ok(json!({"workspace": row.get::<_, String>(0)?, "tokens": row.get::<_, i64>(1)?, "turns": row.get::<_, i64>(2)?})))?;
         let outcomes = rows_to_json(&connection, "SELECT method, COUNT(*) FROM activity_events WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3) GROUP BY method ORDER BY method", from, to, account_id.as_deref(), |row| Ok(json!({"event": row.get::<_, String>(0)?, "count": row.get::<_, i64>(1)?})))?;
         let collected_since: Option<i64> = connection
             .query_row(
@@ -390,9 +410,15 @@ impl TelemetryStore {
             )
             .optional()?
             .flatten();
+        let incomplete_turns: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM usage_observations WHERE complete = 0 AND observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3)",
+            params![from, to, account_id.as_deref()],
+            |row| row.get(0),
+        )?;
+        let partial = collected_since.is_none_or(|value| value > from) || incomplete_turns > 0;
         let rate_snapshots = rows_to_json(&connection, "SELECT account_id, limit_id, limit_name, plan_type, primary_used_percent, primary_duration_mins, primary_resets_at, secondary_used_percent, secondary_duration_mins, secondary_resets_at, observed_at FROM rate_limit_snapshots WHERE observed_at >= ?1 AND observed_at < ?2 AND (?3 IS NULL OR account_id = ?3) ORDER BY observed_at DESC LIMIT 20", from, to, account_id.as_deref(), |row| Ok(json!({"accountId": row.get::<_, Option<String>>(0)?, "limitId": row.get::<_, Option<String>>(1)?, "limitName": row.get::<_, Option<String>>(2)?, "planType": row.get::<_, Option<String>>(3)?, "primary": {"usedPercent": row.get::<_, Option<i64>>(4)?, "windowDurationMins": row.get::<_, Option<i64>>(5)?, "resetsAt": row.get::<_, Option<i64>>(6)?}, "secondary": {"usedPercent": row.get::<_, Option<i64>>(7)?, "windowDurationMins": row.get::<_, Option<i64>>(8)?, "resetsAt": row.get::<_, Option<i64>>(9)?}, "observedAt": row.get::<_, i64>(10)?})))?;
         Ok(
-            json!({"range": {"from": from, "to": to}, "coverage": {"collectedSince": collected_since, "partial": collected_since.is_none_or(|value| value > from)}, "totals": totals, "daily": daily, "byModel": by_model, "byWorkspace": by_workspace, "outcomes": outcomes, "rateLimitSnapshots": rate_snapshots, "storageBytes": fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0)}),
+            json!({"range": {"from": from, "to": to}, "coverage": {"collectedSince": collected_since, "partial": partial, "incompleteTurns": incomplete_turns, "historicalNativeSeparate": true}, "totals": totals, "daily": daily, "byModel": by_model, "byWorkspace": by_workspace, "outcomes": outcomes, "rateLimitSnapshots": rate_snapshots, "storageBytes": fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0)}),
         )
     }
 }
@@ -439,6 +465,34 @@ mod tests {
         assert_eq!(overview["totals"]["totalTokens"], 140);
         assert_eq!(overview["totals"]["turns"], 1);
         assert_eq!(overview["totals"]["outputTokens"], 40);
+    }
+
+    #[test]
+    fn repeated_usage_events_keep_one_coherent_highest_snapshot() {
+        let store = store();
+        let event = |total: i64, input: i64, cached: i64, output: i64, reasoning: i64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread-a","turnId":"turn-a","tokenUsage":{"last":{"cacheWriteInputTokens":3,"cachedInputTokens":cached,"inputTokens":input,"outputTokens":output,"reasoningOutputTokens":reasoning,"totalTokens":total},"total":{"cacheWriteInputTokens":3,"cachedInputTokens":cached,"inputTokens":input,"outputTokens":output,"reasoningOutputTokens":reasoning,"totalTokens":total}}}});
+        store.record_event(&event(100, 80, 10, 20, 5)).unwrap();
+        store.record_event(&event(110, 90, 12, 20, 6)).unwrap();
+        let overview = store.overview(0, now() + 1).unwrap();
+        assert_eq!(overview["totals"]["totalTokens"], 110);
+        assert_eq!(overview["totals"]["inputTokens"], 90);
+        assert_eq!(overview["totals"]["cachedInputTokens"], 12);
+        assert_eq!(overview["totals"]["outputTokens"], 20);
+        assert_eq!(overview["totals"]["reasoningOutputTokens"], 6);
+        assert_eq!(overview["totals"]["incompleteTurns"], 0);
+    }
+
+    #[test]
+    fn counter_regression_is_excluded_from_trusted_totals() {
+        let store = store();
+        let event = |total: i64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread-a","turnId":"turn-a","tokenUsage":{"last":{"cacheWriteInputTokens":0,"cachedInputTokens":0,"inputTokens":total,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":total},"total":{"cacheWriteInputTokens":0,"cachedInputTokens":0,"inputTokens":total,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":total}}}});
+        store.record_event(&event(100)).unwrap();
+        store.record_event(&event(40)).unwrap();
+        let overview = store.overview(0, now() + 1).unwrap();
+        assert_eq!(overview["totals"]["totalTokens"], 0);
+        assert_eq!(overview["totals"]["turns"], 0);
+        assert_eq!(overview["totals"]["incompleteTurns"], 1);
+        assert_eq!(overview["coverage"]["partial"], true);
     }
 
     #[test]
