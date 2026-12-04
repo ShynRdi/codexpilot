@@ -58,7 +58,7 @@ The Usage Center fixture was captured and visually inspected at `/tmp/codexpilot
 
 ## PR and CI repair
 
-`main` was already an ancestor and PR #6 was clean after refresh. The existing Rust CI workflow received only a `workflow_dispatch` trigger so the missing check could be run through GitHub Actions without changing its test steps. Run `47239288108` passed on commit `b7cdf28`; PR #6 remains open and unmerged.
+`main` was already an ancestor and PR #6 is clean after refresh. The existing Rust CI workflow received only a `workflow_dispatch` trigger so the missing check could be run through GitHub Actions without changing its test steps. The normal `pull_request` run `47240529493` and manual run `47240572917` passed on final commit `31202b4`; PR #6 remains open and unmerged.
 
 ## Security review notes
 
