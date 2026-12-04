@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, State,
+        DefaultBodyLimit, Path, State,
     },
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
@@ -776,7 +776,10 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
             "/sessions/{thread}/turns/{turn}/settings",
             post(turn_settings),
         )
-        .route("/sessions/{thread}/turns", post(start_turn))
+        .route(
+            "/sessions/{thread}/turns",
+            post(start_turn).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/sessions/{thread}/turns/{turn}/steer", post(steer))
         .route("/sessions/{thread}/turns/{turn}/interrupt", post(interrupt))
         .route("/events/{thread}", get(events_ws))
@@ -2743,6 +2746,9 @@ async fn events_ws(
     if !authenticated(&headers, &state.auth) {
         return Err(ApiError::unauthorized());
     }
+    if !origin_allowed(&headers) {
+        return Err(ApiError::forbidden());
+    }
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
@@ -3146,6 +3152,21 @@ mod tests {
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!origin_allowed(&headers));
+    }
+
+    #[test]
+    fn websocket_origin_check_rejects_cross_site_cookie_access() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("pilot.example"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://attacker.example"),
+        );
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("cp_auth=redacted-test-token"),
         );
         assert!(!origin_allowed(&headers));
     }

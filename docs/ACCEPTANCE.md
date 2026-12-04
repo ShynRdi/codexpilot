@@ -153,3 +153,30 @@ corepack npm --prefix web run test:service-worker
 It uses the actual built service-worker script without mocking `ServiceWorkerContainer`, registration, activation or controller state. It verifies activation, `navigator.serviceWorker.ready`, controller acquisition, shell cache initialization/upgrades and that API responses are not cached.
 
 Do not claim unified multi-host control, relay support or physical notification delivery from browser fixtures or a `submitted` push-service response alone.
+
+## Phase 4I final quality gate
+
+The Phase 4I release matrix is in [RELEASE_ACCEPTANCE_MATRIX.md](RELEASE_ACCEPTANCE_MATRIX.md).
+The focused audit reports are [SECURITY_AUDIT.md](SECURITY_AUDIT.md),
+[PERFORMANCE_BENCHMARKS.md](PERFORMANCE_BENCHMARKS.md),
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md), and
+[OPERATOR_ACCEPTANCE.md](OPERATOR_ACCEPTANCE.md). The quality gate runs:
+
+```sh
+cargo fmt --all -- --check
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+web/node_modules/.bin/tsc -p web/tsconfig.json --noEmit
+corepack npm --prefix web run build
+corepack npm --prefix web run test:push
+corepack npm --prefix web run test:responsive
+corepack npm --prefix web run test:service-worker
+find web/public web/dist -type f -name '*.js' -print0 | xargs -0 -n1 node --check
+git diff --check
+```
+
+The Debian host has no WebKit installation; Chromium results are not promoted
+to physical iPhone or WebKit evidence. Native protocol limitations, physical
+device gates and the operator-reported post-v15 notification test are classified
+separately in the matrix rather than folded into automated PASS claims.
