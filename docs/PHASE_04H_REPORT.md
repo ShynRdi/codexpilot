@@ -18,6 +18,7 @@
 - Responsive Chromium: 11/11 viewport states passed, including the new ecosystem screens. WebKit is unavailable on the Debian host.
 - Fresh inspected screenshots: `/tmp/codexpilot-devices.png`, `/tmp/codexpilot-hosts.png`, `/tmp/codexpilot-notifications.png`, `/tmp/codexpilot-connectivity.png`, `/tmp/codexpilot-security.png`.
 - iOS subscription hotfix: bounded stage diagnostics, service-worker failure visibility, existing-key reconciliation, synchronous duplicate-click protection and service-worker cache v14. Browser action regression: 11/11 scenarios passed.
+- Service-worker syntax/lifecycle hotfix: corrected the `activate` promise chain, added the verified `goal` notification kind, fail-closed unknown payload handling, source/built `node --check` gates, and real Chromium registration acceptance. Cache v15; lifecycle acceptance passed with an activated worker, controller, shell cache, successful cache upgrade cleanup and no cached API response.
 
 ## Classification
 

@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v14-ios-push-diagnostics";
+const CACHE = "codexpilot-shell-v15-service-worker-syntax";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {
@@ -8,9 +8,13 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))),
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys.filter((key) => key !== CACHE)
+          .map((key) => caches.delete(key))
+      ))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -31,12 +35,14 @@ self.addEventListener("push", (event) => {
     completed: "Codex task completed.",
     failed: "Codex needs your attention.",
     approval: "Codex needs your attention.",
+    goal: "Codex goal completed.",
     usage: "Account usage is approaching its configured warning threshold.",
     test: "CodexPilot test notification."
   };
-  let kind = "completed";
-  try { kind = JSON.parse(event.data?.text() || "{}").kind || kind; } catch {}
-  const body = allowed[kind] || allowed.completed;
+  let kind;
+  try { kind = JSON.parse(event.data?.text() || "{}").kind; } catch { return; }
+  const body = typeof kind === "string" ? allowed[kind] : undefined;
+  if (!body) return;
   event.waitUntil(self.registration.showNotification("CodexPilot", {
     body,
     tag: `codexpilot-${kind}`,

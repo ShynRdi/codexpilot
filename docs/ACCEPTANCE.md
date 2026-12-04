@@ -144,4 +144,12 @@ corepack npm --prefix web run test:push
 
 It covers successful registration, permission denial and timeout, service-worker failure and readiness timeout, existing-subscription reuse, browser rejection and timeout, late completion, backend response delay and duplicate clicks. These are browser fixtures; they do not replace physical iPhone delivery evidence.
 
+The real worker lifecycle gate is:
+
+```sh
+corepack npm --prefix web run test:service-worker
+```
+
+It uses the actual built service-worker script without mocking `ServiceWorkerContainer`, registration, activation or controller state. It verifies activation, `navigator.serviceWorker.ready`, controller acquisition, shell cache initialization/upgrades and that API responses are not cached.
+
 Do not claim unified multi-host control, relay support or physical notification delivery from browser fixtures or a `submitted` push-service response alone.

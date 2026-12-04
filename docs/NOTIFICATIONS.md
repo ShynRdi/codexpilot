@@ -24,6 +24,8 @@ The Enable action is explicitly user initiated and calls `Notification.requestPe
 
 The panel reports only sanitized state—secure context, standalone mode, permission, worker/controller availability, PushManager, subscription presence, VAPID public-key availability, current stage and elapsed time. It never displays endpoints, encryption keys, credentials or VAPID private material. A different existing application-server key is left untouched and explained to the operator.
 
+The shell worker cache is currently v15. The CI and local acceptance gates run `node --check` against both `web/public/sw.js` and the built `web/dist/sw.js`, plus a real Chromium ServiceWorker registration test that verifies activation, controller acquisition, shell caching, cache upgrade cleanup and API no-store behavior.
+
 ## Events and privacy
 
 The server sends generic payloads for verified native `turn/completed`, `turn/failed`, same-connection `pilot/approval/request`, and native `thread/goal/updated` events whose goal status is `complete`. Account usage warnings are not sent because no verified server-side warning source is currently wired. Duplicate event identities are suppressed per process and retained in a bounded per-subscription delivery history.
