@@ -13,8 +13,8 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 4G | Engineering Productivity | IMPLEMENTED — local prompt library, durable manual workflows, read-only GitHub metadata, shortcuts and productivity navigation; agent hierarchy remains protocol-limited |
 | 4G.1 | Productivity Completion | IMPLEMENTED — read-only GitHub PR/CI metadata, exact-thread manual workflow steps, durable checkpoints, exact Quick Find navigation and version-matched native agent audit; physical/device gates remain separate |
 | 4H | Connected Ecosystem | IMPLEMENTED — multi-device trust, direct host directory and standards-based Web Push; closed-PWA/native-event evidence and unified multi-host control remain gated/deferred |
-| 4I | Final Quality Gate | IN PROGRESS — security remediation, release matrix, performance evidence and deployment validation on the focused quality-gate branch |
-| 5 | Open Source Release | Planned — begins only after Phase 4I approval |
+| 4I | Final Quality Gate | COMPLETE — merged quality gate with documented accepted limitations |
+| 5 | Open Source Release | IN PROGRESS — v1.0.0 preparation; history privacy remediation, license approval and publication authorization remain pending |
 
 ## Phase 0 — Technical Proof of Concept
 - [x] Confirm an existing running managed daemon and a TUI socket connection on target Linux host (operator diagnostics).
@@ -110,4 +110,13 @@ Finalization evidence: 6 unit + 7 disposable mock Unix-socket integration tests 
 - [ ] Unified simultaneous multi-host control and a relay remain deferred because browser origin and trust boundaries are not safely satisfied by a generic proxy.
 
 ## Phase 5 — Open Source Release
-- Installer, documentation, CI, integration tests, packaging, license selection, security review, signed releases and public GitHub publication.
+- [x] Create a versioned release branch, portable user-level service template, checksum-verified installer, package verifier and isolated installer smoke checks.
+- [x] Replace internal onboarding copy with public product positioning, requirements, security boundaries, platform evidence and honest limitations.
+- [x] Add public installation, configuration, troubleshooting, upgrade, uninstall, backup, development, testing, support and community documents.
+- [x] Add `codexpilot --version`, CodexPilot-only lifecycle commands and a secret-free `doctor` diagnostic.
+- [x] Add release packaging, SHA-256 manifest generation, public/built JavaScript syntax gates and release workflow inputs without publishing artifacts.
+- [ ] Complete advisory/license/third-party review and obtain operator approval for the project license.
+- [ ] Remediate or explicitly approve reachable Git history containing workstation-specific deployment addresses; no history rewrite is performed automatically.
+- [ ] Create a public tag/release only after explicit operator authorization.
+
+Future candidates, not part of v1.0.0: Mission Control 2.0, project roadmap/Kanban, Engineering Orchestrator, Time Machine, Code Review Studio, Live Application Preview, Artifact Center, Project Intelligence, Session Handoff, Automation Scheduler, Parallel Worktree Manager, Voice Commands, Infrastructure Monitor, Test Center, Release Center, MCP/Skills Center, Model Advisor, Session Replay, Backup and Sync, and Plugin Ecosystem.

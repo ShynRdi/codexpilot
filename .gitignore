@@ -1,6 +1,8 @@
 /target/
 /web/node_modules/
 /web/dist/
+/release-artifacts/
+/dist/release/
 /.env
 /.env.*
 /evidence/

@@ -1,5 +1,15 @@
 # CodexPilot release acceptance matrix
 
+## Release-preparation overlay
+
+The v1.0.0 release engineering status is tracked separately in
+`docs/RELEASE_V1_REPORT.md`. The current tree has passed the mandatory
+build, test, browser, Service Worker, package, checksum and installer gates.
+Public publication is **NO-GO** pending historical privacy remediation,
+license approval and current Rust advisory/license tooling results. Existing
+Phase 0–4 evidence below remains unchanged; implementation is not treated as
+physical acceptance.
+
 This matrix records evidence for the Phase 0–4H.1 implementation as audited on
 the Phase 4I branch. A passing fixture or unit test is not treated as physical
 device or real-daemon evidence.

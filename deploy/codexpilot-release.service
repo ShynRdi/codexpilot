@@ -1,0 +1,17 @@
+[Unit]
+Description=CodexPilot self-hosted Codex control center
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/opt/codexpilot/current
+ExecStart=%h/.local/opt/codexpilot/current/codexpilot serve
+EnvironmentFile=-%h/.config/codexpilot/codexpilot.env
+Environment=HOME=%h
+Environment=CODEX_HOME=%h/.codex
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+name: Bug report
+description: Report a reproducible, non-sensitive defect
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe expected and actual behavior without private data.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CodexPilot version
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Sanitized environment
+      description: Include platform, browser and sanitized doctor output. Never include secrets or private paths.
+    validations:
+      required: true
