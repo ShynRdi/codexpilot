@@ -4,7 +4,7 @@
 
 - [x] Owner approves Apache-2.0; complete `LICENSE` and `NOTICE` are included.
 - [x] Operator conditionally accepts the identified private-address disclosures in `21cf12c`, `65b56f8` and `913ff56`; no other approved disclosure is implied and history was preserved.
-- [ ] Run current `cargo audit`/RustSec and `cargo deny` or equivalent license checks with advisory data available; CI is the remaining gate.
+- [ ] Final CI run: current `cargo audit`/RustSec and `cargo deny` license checks after the targeted SQLite/Web Push remediation.
 - [x] Review generated protocol schema attribution and third-party notices against the official Codex 0.173.0 Apache-2.0 source license.
 - [x] Limit the official platform claim to Debian 13 Linux x86_64.
 - [ ] Confirm sanitized screenshots and public documentation contain no private deployment data.

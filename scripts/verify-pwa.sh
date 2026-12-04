@@ -30,9 +30,10 @@ ws_thread=$(jq -r '.workspaces | to_entries | .[0].value[0].thread.id // "unknow
 ws_url="$base_url"
 ws_headers=$(mktemp)
 ws_exit=0
+ws_key=$(printf '%s' 'CodexPilotWSKey!' | base64 -w0)
 timeout 3 curl --silent --show-error --cookie "$cookie_file" -D "$ws_headers" -o /dev/null \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-  -H 'Sec-WebSocket-Key: Q29kZXhQaWxvdFdlYlNvY2tldA==' \
+  -H "Sec-WebSocket-Key: $ws_key" \
   "$ws_url/api/events/$ws_thread" || ws_exit=$?
 grep -q '^HTTP/.* 101 ' "$ws_headers"
 rm -f "$ws_headers"

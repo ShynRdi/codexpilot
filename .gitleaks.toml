@@ -1,0 +1,5 @@
+[allowlist]
+description = "Historical non-secret RFC 6455 challenge used by the authenticated WebSocket smoke test"
+commits = ["f999c78d8b69086023445fa19edb352c07dbe87a"]
+paths = ["scripts/verify-pwa.sh"]
+regexes = ["Q29kZXhQaWxvdFdlYlNvY2tldA=="]
