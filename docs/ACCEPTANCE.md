@@ -121,7 +121,7 @@ The remaining acceptance gates are intentionally separate: one operator-run disp
 
 Phase 4H adds a versioned device trust store without changing the native daemon. Before production restart, confirm the existing configuration is outside the repository and allow the service to create its one-time mode-0600 migration backup. The current browser cookie must remain authenticated after migration; do not request or record the token.
 
-Automated checks cover legacy migration, hashed verifier preservation, independent revocation, pairing challenge expiry/attempt limits, push endpoint allow-listing and the existing authentication/RPC/Unix-socket suites. The responsive browser command remains:
+Automated checks cover legacy migration, hashed verifier preservation, independent revocation, pairing challenge expiry/attempt limits, VAPID key persistence, encrypted request construction, generic event payloads, push endpoint/DNS policy and the existing authentication/RPC/Unix-socket suites. The responsive browser command remains:
 
 ```sh
 corepack npm --prefix web run test:responsive
@@ -134,5 +134,6 @@ Operator checklist:
 3. Revoke only the second device; confirm its API refresh and WebSocket reconnect fail while the original device remains usable.
 4. Add a second HTTPS origin under More → Hosts only if an independent CodexPilot installation exists. Confirm navigation changes origin and does not merge sessions.
 5. If testing notifications, grant permission explicitly and record only whether the browser accepted it. Closed-PWA/background delivery remains unverified unless observed on the physical iPhone.
+6. For actual delivery, set an operator-owned `CODEXPILOT_VAPID_SUBJECT` in the untracked systemd environment, restart only CodexPilot, enable notifications on the current device, use Send test, and record the sanitized outcome (`submitted`, `rejected`, `expired` or `unavailable`).
 
-Do not claim unified multi-host control, relay support or reliable background push from browser fixtures alone.
+Do not claim unified multi-host control, relay support or physical notification delivery from browser fixtures or a `submitted` push-service response alone.
