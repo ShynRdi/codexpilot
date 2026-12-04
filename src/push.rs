@@ -7,7 +7,6 @@
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jwt_simple::prelude::ES256KeyPair;
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,8 +57,7 @@ impl VapidState {
             validate_private_key(&file.private_key)?;
             file.private_key
         } else {
-            let key = ES256KeyPair::generate();
-            let private_key = URL_SAFE_NO_PAD.encode(key.to_bytes());
+            let private_key = generate_private_key();
             let file = serde_json::to_vec(&VapidFile {
                 private_key: private_key.clone(),
             })?;
@@ -200,7 +198,7 @@ impl PushSender {
             Ok(message) => message,
             Err(error) => return rejected(format!("payload encryption failed: {error}")),
         };
-        let request = build_request::<PushBody>(message);
+        let request = build_request::<Vec<u8>>(message);
         let uri = request.uri().to_string();
         let client = match Client::builder()
             .https_only(true)
@@ -213,7 +211,7 @@ impl PushSender {
             Ok(client) => client,
             Err(_) => return unavailable("push service client could not be created".to_owned()),
         };
-        let mut builder = client.post(uri).body(request.body().0.clone());
+        let mut builder = client.post(uri).body(request.body().clone());
         for (name, value) in request.headers() {
             let Ok(value) = value.to_str() else {
                 return rejected("invalid generated Web Push header".to_owned());
@@ -258,20 +256,6 @@ impl PushSender {
     }
 }
 
-struct PushBody(Vec<u8>);
-
-impl From<Vec<u8>> for PushBody {
-    fn from(value: Vec<u8>) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&'static str> for PushBody {
-    fn from(value: &'static str) -> Self {
-        Self(value.as_bytes().to_vec())
-    }
-}
-
 fn rejected(detail: String) -> DeliveryOutcome {
     DeliveryOutcome {
         status: "rejected".to_owned(),
@@ -302,8 +286,23 @@ fn validate_private_key(value: &str) -> Result<()> {
     let bytes = URL_SAFE_NO_PAD
         .decode(value)
         .context("decode VAPID private key")?;
-    ES256KeyPair::from_bytes(&bytes).context("validate VAPID private key")?;
+    if bytes.len() != 32 {
+        bail!("VAPID private key must be 32 bytes");
+    }
+    VapidSignatureBuilder::from_base64_no_sub(value)
+        .map_err(|error| anyhow::anyhow!("validate VAPID private key: {error}"))?;
     Ok(())
+}
+
+fn generate_private_key() -> String {
+    loop {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS randomness is required for VAPID keys");
+        let candidate = URL_SAFE_NO_PAD.encode(bytes);
+        if validate_private_key(&candidate).is_ok() {
+            return candidate;
+        }
+    }
 }
 
 fn public_key_for(private_key: &str) -> Result<String> {
@@ -430,7 +429,7 @@ mod tests {
     }
 
     fn random_suffix() -> String {
-        URL_SAFE_NO_PAD.encode(ES256KeyPair::generate().to_bytes())
+        generate_private_key()
     }
 
     #[test]
@@ -456,8 +455,7 @@ mod tests {
 
     #[test]
     fn encrypted_request_contains_vapid_and_content_encoding() {
-        let key = ES256KeyPair::generate();
-        let private_key = URL_SAFE_NO_PAD.encode(key.to_bytes());
+        let private_key = generate_private_key();
         let info = SubscriptionInfo::new(
             "https://updates.push.services.mozilla.com/wpush/v2/example",
             "BH1HTeKM7-NwaLGHEqxeu2IamQaVVLkcsFHPIHmsCnqxcBHPQBprF41bEMOr3O1hUQ2jU1opNEm1F_lZV_sxMP8",
@@ -470,9 +468,9 @@ mod tests {
         let mut builder = WebPushMessageBuilder::new(&info);
         builder.set_payload(ContentEncoding::Aes128Gcm, b"generic test");
         builder.set_vapid_signature(signature.build().unwrap());
-        let request = build_request::<PushBody>(builder.build().unwrap());
+        let request = build_request::<Vec<u8>>(builder.build().unwrap());
         assert_eq!(request.headers()["Content-Encoding"], "aes128gcm");
         assert!(request.headers().get("Authorization").is_some());
-        assert!(!request.body().0.is_empty());
+        assert!(!request.body().is_empty());
     }
 }

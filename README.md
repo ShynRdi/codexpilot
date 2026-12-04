@@ -82,6 +82,6 @@ Codex 0.173.0 does not provide enough guarantees for daemon-wide unloaded-sessio
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [SUPPORT.md](SUPPORT.md), and the issue templates. Do not include pairing codes, cookies, private paths, raw transcripts, credentials, private certificates or unredacted logs in an issue.
 
-The proposed project license is Apache-2.0, pending explicit operator approval after dependency and generated-schema review. See [the license proposal](docs/LICENSE_PROPOSAL.md).
+CodexPilot is licensed under Apache-2.0. Third-party dependencies and generated protocol artifacts retain their upstream terms; see [LICENSE](LICENSE), [NOTICE](NOTICE) and the [license and compatibility record](docs/LICENSE_PROPOSAL.md).
 
 CodexPilot uses no mandatory hosted service and adds zero hosting cost. Cloud relays, public tunnels, Mission Control 2.0, orchestration, plugins, release centers and other next-generation ideas are deferred; they are not part of v1.0.0.

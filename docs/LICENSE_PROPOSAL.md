@@ -1,5 +1,6 @@
-# License proposal — operator approval required
+# License and compatibility
 
-The proposed project license is Apache License 2.0. It is not finalized in this release-preparation branch because the repository owner must approve the project license before publication.
+The operator approved Apache License 2.0 for CodexPilot. The complete text is
+in the repository-root `LICENSE` file.
 
-No copyright holder or year is invented here. Redistributed dependencies retain upstream licenses. Generated protocol schemas and copied reference material require attribution and compatibility review before a public release. Add a final `LICENSE` and required `NOTICE` only after approval.
+No copyright holder or year is invented here. Redistributed dependencies retain upstream licenses. Generated protocol schemas and copied reference material are attributed in `NOTICE`; their upstream license is reviewed as part of the release audit.
