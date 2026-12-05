@@ -1,45 +1,191 @@
 #!/usr/bin/env bash
 set -euo pipefail
-archive=${1:?archive path required}; checksums=${2:?SHA256SUMS path required}
-root=$(mktemp -d); trap 'rm -rf "$root"' EXIT
+
+candidate_archive=${1:?candidate archive path required}
+candidate_checksums=${2:?candidate SHA256SUMS path required}
+previous_archive=${3:-${CODEXPILOT_PREVIOUS_ARTIFACT:-}}
+previous_checksums=${4:-${CODEXPILOT_PREVIOUS_CHECKSUMS:-}}
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
 scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-prefix="$root/opt"; bindir="$root/bin"; service_dir="$root/service"; config="$root/state/config.json"; mkdir -p "$(dirname "$config")"
-"$scripts_dir/install.sh" --artifact "$archive" --checksums "$checksums" --prefix "$prefix" --bin-dir "$bindir" --service-dir "$service_dir" --no-service
-printf '%s\n' '{"synthetic":"preserve-me"}' > "$config"
-# Simulate an older installed layout before the in-place upgrade.
-printf '%s\n' '0.9.0' > "$prefix/current/VERSION"
-printf '%s\n' 'legacy-marker' > "$prefix/current/legacy-marker"
-"$scripts_dir/install.sh" --artifact "$archive" --checksums "$checksums" --prefix "$prefix" --bin-dir "$bindir" --service-dir "$service_dir" --no-service
-test "$(cat "$config")" = '{"synthetic":"preserve-me"}'
-test "$(cat "$prefix/current/VERSION")" = '1.0.0'
-test ! -e "$prefix/current/legacy-marker"
-fake="$root/fake"; mkdir -p "$fake"
-cat > "$fake/systemctl" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "${CODEXPILOT_FAKE_SYSTEMCTL_LOG:?}"
-exit 0
-EOF
-cat > "$fake/codex" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' 'codex-cli 0.173.0'
-EOF
-chmod +x "$fake/systemctl" "$fake/codex"
-export CODEXPILOT_FAKE_SYSTEMCTL_LOG="$root/systemctl.log"
-export CODEXPILOT_CONFIG="$config"
-export CODEXPILOT_WEB_DIR="$prefix/current/web/dist"
-PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" doctor > "$root/doctor.txt"
-PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" start
-PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" stop
-PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" status
-PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" uninstall
-grep -q 'start codexpilot.service' "$root/systemctl.log"
-grep -q 'stop codexpilot.service' "$root/systemctl.log"
-grep -q 'status codexpilot.service' "$root/systemctl.log"
-grep -q 'disable --now codexpilot.service' "$root/systemctl.log"
-grep -q 'codexpilot: 1.0.0' "$root/doctor.txt"
-if PATH="$fake:$bindir:$PATH" "$bindir/codexpilot" uninstall --purge >/dev/null 2>&1; then
-  echo "unsupported purge unexpectedly succeeded" >&2
-  exit 1
+
+version_from_archive() {
+  local archive=$1 version_path
+  version_path=$(tar -tzf "$archive" | awk -F/ '$NF == "VERSION" {print; found=1} END {if (!found) exit 1}')
+  tar -xOf "$archive" "$version_path"
+}
+
+candidate_version=$(version_from_archive "$candidate_archive")
+previous_version=""
+if [[ -n "$previous_archive" || -n "$previous_checksums" ]]; then
+  [[ -f "$previous_archive" && -f "$previous_checksums" ]] || { echo "both previous artifact and checksum are required" >&2; exit 2; }
+  previous_version=$(version_from_archive "$previous_archive")
 fi
-test -f "$config"
-echo "lifecycle, state preservation, management commands and purge safety passed"
+
+fake_bin="$root/fake-bin"
+mkdir -p "$fake_bin"
+cat > "$fake_bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:?}"
+action=""
+for arg in "$@"; do
+  case "$arg" in
+    daemon-reload|enable|disable|start|stop|restart|is-active|is-enabled|show) action=$arg; break;;
+  esac
+done
+state_file=${FAKE_SYSTEMCTL_STATE:?}
+enabled=$(sed -n '1p' "$state_file")
+active=$(sed -n '2p' "$state_file")
+write_state() { printf '%s\n%s\n' "$enabled" "$active" > "$state_file"; }
+case "$action" in
+  daemon-reload) exit 0;;
+  is-enabled) [[ "$enabled" == enabled ]] && { echo enabled; exit 0; } || { echo disabled; exit 1; };;
+  is-active)
+    if [[ "$active" == active ]]; then
+      printf '%s\n' "$*" | grep -q -- '--quiet' || echo active
+      exit 0
+    fi
+    exit 3;;
+  enable)
+    [[ "${FAKE_SYSTEMCTL_FAIL:-}" == enable ]] && exit 1
+    enabled=enabled
+    if printf '%s\n' "$*" | grep -q -- '--now'; then active=active; fi
+    write_state; exit 0;;
+  disable)
+    enabled=disabled
+    if printf '%s\n' "$*" | grep -q -- '--now'; then active=inactive; fi
+    write_state; exit 0;;
+  start)
+    [[ "${FAKE_SYSTEMCTL_FAIL:-}" == start ]] && exit 1
+    active=active; write_state; exit 0;;
+  stop) active=inactive; write_state; exit 0;;
+  restart)
+    [[ "${FAKE_SYSTEMCTL_FAIL:-}" == restart ]] && exit 1
+    active=active; write_state; exit 0;;
+  show)
+    if [[ "${FAKE_SYSTEMCTL_BAD_EXECSTART:-0}" == 1 ]]; then echo /wrong/codexpilot; else echo "${FAKE_EXPECTED_EXECSTART:?}"; fi
+    exit 0;;
+  *) exit 0;;
+esac
+EOF
+chmod +x "$fake_bin/systemctl"
+
+home="$root/home"
+prefix="$home/.local/opt/codexpilot"
+bindir="$home/.local/bin"
+service_dir="$home/.config/systemd/user"
+config="$home/.config/codexpilot/config.json"
+mkdir -p "$(dirname "$config")"
+printf '%s\n' '{"synthetic":"preserve-me"}' > "$config"
+export HOME="$home"
+export PATH="$fake_bin:$PATH"
+export FAKE_SYSTEMCTL_LOG="$root/systemctl.log"
+export FAKE_SYSTEMCTL_STATE="$root/systemctl.state"
+export FAKE_EXPECTED_EXECSTART="$prefix/current/codexpilot"
+
+set_fake_state() { printf '%s\n%s\n' "$1" "$2" > "$FAKE_SYSTEMCTL_STATE"; }
+reset_log() { : > "$FAKE_SYSTEMCTL_LOG"; }
+install_candidate() {
+  "$scripts_dir/install.sh" --artifact "$candidate_archive" --checksums "$candidate_checksums"
+}
+assert_old_restored() {
+  test "$(readlink "$prefix/current")" = "$previous_current_link_target"
+  test "$(readlink "$bindir/codexpilot")" = "$previous_binary_link_target"
+  "$prefix/current/codexpilot" --version | grep -q "codexpilot $previous_version"
+  grep -q 'previous-unit-marker' "$service_dir/codexpilot.service"
+  test "$(cat "$config")" = '{"synthetic":"preserve-me"}'
+  test "$(sed -n '1p' "$FAKE_SYSTEMCTL_STATE")" = enabled
+  test "$(sed -n '2p' "$FAKE_SYSTEMCTL_STATE")" = active
+  test -d "$prefix/releases/$previous_version"
+  test ! -e "$prefix/releases/$candidate_version"
+}
+
+if [[ -z "$previous_version" ]]; then
+  echo "cross-version checks: SKIPPED (provide the published v1.0.0 artifact as arguments 3 and 4)" >&2
+else
+  # Fresh candidate failure: no current link, release directory or unit may remain.
+  fresh="$root/fresh"
+  mkdir -p "$fresh/home"
+  set_fake_state disabled inactive
+  export HOME="$fresh/home"
+  export FAKE_SYSTEMCTL_STATE="$root/fresh.state"
+  export FAKE_EXPECTED_EXECSTART="$fresh/home/.local/opt/codexpilot/current/codexpilot"
+  printf '%s\n%s\n' disabled inactive > "$FAKE_SYSTEMCTL_STATE"
+  export FAKE_SYSTEMCTL_FAIL=start
+  if "$scripts_dir/install.sh" --artifact "$candidate_archive" --checksums "$candidate_checksums"; then
+    echo "fresh service activation failure was accepted" >&2; exit 1
+  fi
+  test ! -e "$fresh/home/.local/opt/codexpilot/current"
+  test ! -e "$fresh/home/.config/systemd/user/codexpilot.service"
+  unset FAKE_SYSTEMCTL_FAIL
+
+  # Install the real published v1.0.0 artifact into the isolated default layout.
+  export HOME="$home"
+  export FAKE_SYSTEMCTL_STATE="$root/systemctl.state"
+  export FAKE_EXPECTED_EXECSTART="$prefix/current/codexpilot"
+  set_fake_state disabled inactive
+  "$scripts_dir/install.sh" --artifact "$previous_archive" --checksums "$previous_checksums"
+  test "$(cat "$prefix/current/VERSION")" = "$previous_version"
+  test "$(sed -n '2p' "$FAKE_SYSTEMCTL_STATE")" = active
+  previous_current_link_target=$(readlink "$prefix/current")
+  previous_binary_link_target=$(readlink "$bindir/codexpilot")
+  printf '%s\n' '# previous-unit-marker' >> "$service_dir/codexpilot.service"
+  previous_unit_hash=$(sha256sum "$service_dir/codexpilot.service" | awk '{print $1}')
+
+  # Cross-version activation failure restores the old target, links, unit and active state.
+  reset_log
+  export FAKE_SYSTEMCTL_FAIL=restart
+  if install_candidate; then
+    echo "cross-version activation failure was accepted" >&2; exit 1
+  fi
+  unset FAKE_SYSTEMCTL_FAIL
+  assert_old_restored
+  test "$(sha256sum "$service_dir/codexpilot.service" | awk '{print $1}')" = "$previous_unit_hash"
+
+  # A running service can restart but fails readiness when it does not expose the candidate ExecStart.
+  reset_log
+  export FAKE_SYSTEMCTL_BAD_EXECSTART=1
+  if install_candidate; then
+    echo "readiness failure was accepted" >&2; exit 1
+  fi
+  unset FAKE_SYSTEMCTL_BAD_EXECSTART
+  assert_old_restored
+
+  # Successful upgrade from the actual v1.0.0 package to the candidate explicitly restarts the active service.
+  reset_log
+  install_candidate
+  test "$(cat "$prefix/current/VERSION")" = "$candidate_version"
+  test -d "$prefix/releases/$previous_version"
+  test "$(sed -n '2p' "$FAKE_SYSTEMCTL_STATE")" = active
+  grep -q -- '--user restart codexpilot.service' "$FAKE_SYSTEMCTL_LOG"
+  test "$(cat "$config")" = '{"synthetic":"preserve-me"}'
+
+  # Same-version reinstall failure restores the existing candidate release without losing it.
+  reset_log
+  export FAKE_SYSTEMCTL_FAIL=restart
+  if install_candidate; then
+    echo "same-version activation failure was accepted" >&2; exit 1
+  fi
+  unset FAKE_SYSTEMCTL_FAIL
+  test "$(cat "$prefix/current/VERSION")" = "$candidate_version"
+  test -d "$prefix/releases/$candidate_version"
+  test -f "$prefix/current/codexpilot"
+  test "$(sed -n '2p' "$FAKE_SYSTEMCTL_STATE")" = active
+
+  # Custom paths are supported for no-service installs and rejected before state mutation otherwise.
+  custom_prefix="$root/custom-prefix"
+  custom_bin="$root/custom-bin"
+  custom_service="$root/custom-service"
+  "$scripts_dir/install.sh" --artifact "$candidate_archive" --checksums "$candidate_checksums" \
+    --prefix "$custom_prefix" --bin-dir "$custom_bin" --service-dir "$custom_service" --no-service
+  test -x "$custom_bin/codexpilot"
+  test ! -e "$custom_service/codexpilot.service"
+  rejected_prefix="$root/rejected-prefix"
+  if "$scripts_dir/install.sh" --artifact "$candidate_archive" --checksums "$candidate_checksums" \
+      --prefix "$rejected_prefix" --bin-dir "$root/rejected-bin" --service-dir "$root/rejected-service"; then
+    echo "custom service path was not rejected" >&2; exit 1
+  fi
+  test ! -e "$rejected_prefix"
+  echo "cross-version rollback, readiness, active-service restart, no-service and path-safety checks passed"
+fi

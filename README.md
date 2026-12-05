@@ -20,7 +20,7 @@ CodexPilot is not affiliated with, endorsed by, or sponsored by OpenAI. You inst
 
 ## Requirements and support
 
-The supported production target is Debian or Ubuntu Linux on x86_64 with Codex CLI 0.173.0 and its app-server socket available to the same user. Linux aarch64 is an experimental build target. macOS source builds may be possible, but native runtime and launchd support are not claimed. Windows and WSL are unsupported. See [platform support](docs/PLATFORM_SUPPORT.md) for the evidence boundary.
+The verified native production target is Debian 13 Linux x86_64 with Codex CLI 0.173.0 and its app-server socket available to the same user. v1.0.1 also validates Linux x86_64 ELF startup across selected Debian and Ubuntu images; that binary evidence is not a native Codex or service-manager support claim. Linux aarch64 is experimental. macOS source builds may be possible, but native runtime and launchd support are not claimed. Windows and WSL are unsupported. See [platform support](docs/PLATFORM_SUPPORT.md) and [the compatibility matrix](docs/COMPATIBILITY_MATRIX.md).
 
 CodexPilot does not include a Codex subscription or require a second model API key when the native Codex setup does not require one.
 
@@ -31,7 +31,7 @@ CodexPilot does not include a Codex subscription or require a second model API k
 3. Inspect both files, then install locally:
 
 ```sh
-./scripts/install.sh --artifact codexpilot-v1.0.0-linux-x86_64.tar.gz --checksums SHA256SUMS
+./scripts/install.sh --artifact codexpilot-v1.0.1-linux-x86_64.tar.gz --checksums SHA256SUMS
 ```
 
 The installer verifies the checksum, installs under `~/.local/opt/codexpilot`, preserves configuration under `~/.config/codexpilot`, and enables a user-level service unless `--no-service` is supplied. It does not execute a remote script.
@@ -76,7 +76,9 @@ Codex 0.173.0 does not provide enough guarantees for daemon-wide unloaded-sessio
 - [Backup and restore](docs/BACKUP_RESTORE.md)
 - [Development and testing](docs/DEVELOPMENT.md)
 - [Platform support](docs/PLATFORM_SUPPORT.md)
-- [Release notes](docs/RELEASE_NOTES_v1.0.0.md)
+- [Release notes](docs/RELEASE_NOTES_v1.0.1.md)
+- [Compatibility matrix](docs/COMPATIBILITY_MATRIX.md)
+- [Testing framework](docs/TESTING_FRAMEWORK.md)
 
 ## Contributing and support
 
@@ -84,4 +86,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [SUPPORT.md]
 
 CodexPilot is licensed under Apache-2.0. Third-party dependencies and generated protocol artifacts retain their upstream terms; see [LICENSE](LICENSE), [NOTICE](NOTICE) and the [license and compatibility record](docs/LICENSE_PROPOSAL.md).
 
-CodexPilot uses no mandatory hosted service and adds zero hosting cost. Cloud relays, public tunnels, Mission Control 2.0, orchestration, plugins, release centers and other next-generation ideas are deferred; they are not part of v1.0.0.
+CodexPilot uses no mandatory hosted service and adds zero hosting cost. Cloud relays, public tunnels, Mission Control 2.0, orchestration, plugins, release centers and other next-generation ideas are deferred; they are not part of the v1.0.x maintenance line.

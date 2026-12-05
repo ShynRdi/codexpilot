@@ -14,7 +14,7 @@ The roadmap is the source of truth. Implementation, tests and real-host acceptan
 | 4G.1 | Productivity Completion | IMPLEMENTED — read-only GitHub PR/CI metadata, exact-thread manual workflow steps, durable checkpoints, exact Quick Find navigation and version-matched native agent audit; physical/device gates remain separate |
 | 4H | Connected Ecosystem | IMPLEMENTED — multi-device trust, direct host directory and standards-based Web Push; closed-PWA/native-event evidence and unified multi-host control remain gated/deferred |
 | 4I | Final Quality Gate | COMPLETE — merged quality gate with documented accepted limitations |
-| 5 | Open Source Release | IN PROGRESS — v1.0.0 preparation; history privacy remediation, license approval and publication authorization remain pending |
+| 5 | Open Source Release | PASS — v1.0.0 published; v1.0.1 Linux portability maintenance release under review |
 
 ## Phase 0 — Technical Proof of Concept
 - [x] Confirm an existing running managed daemon and a TUI socket connection on target Linux host (operator diagnostics).
