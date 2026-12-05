@@ -1,14 +1,13 @@
 # CodexPilot release acceptance matrix
 
-## Release-preparation overlay
+## v1.0.1 release-preparation overlay
 
-The v1.0.0 release engineering status is tracked separately in
-`docs/RELEASE_V1_REPORT.md`. The current tree has passed the mandatory
-build, test, browser, Service Worker, package, checksum and installer gates.
-Public publication is **NO-GO** pending historical privacy remediation,
-license approval and current Rust advisory/license tooling results. Existing
-Phase 0–4 evidence below remains unchanged; implementation is not treated as
-physical acceptance.
+The v1.0.1 maintenance release engineering status is tracked in
+`docs/V1_0_1_REPORT.md`. The merged portability and installer changes passed
+the mandatory build, test, browser, Service Worker, package, checksum,
+rollback and seven-distribution binary gates. The follow-up capability
+inventory is in `tests/acceptance/capability-matrix.json`; implementation is
+not treated as physical acceptance.
 
 This matrix records evidence for the Phase 0–4H.1 implementation as audited on
 the Phase 4I branch. A passing fixture or unit test is not treated as physical
@@ -45,8 +44,9 @@ functionality after the Phase 4I fixes. The remaining `PARTIAL` and `OPERATOR
 PENDING` rows are explicit protocol, platform, or evidence limitations rather
 than hidden implementation claims.
 
-## Phase 5 gate
+## v1.0.1 gate
 
-The code-quality gates are green on this branch. Final Phase 5 authorization
-still requires review of this PR and completion or acceptance of the operator
-checklist; this branch does not publish or tag the repository.
+The code-quality gates are green on the merged portability baseline. The
+release branch must still build and verify the final artifact from its exact
+merged source commit before any v1.0.1 tag or publication. This acceptance
+branch does not publish or tag the repository.

@@ -11,7 +11,7 @@ only_distro=
 
 usage() {
   printf '%s\n' \
-    'Usage: scripts/compatibility/run.sh [--mode binary|installer|browser|backend|full]' \
+    'Usage: scripts/compatibility/run.sh [--mode binary|installer|browser|backend|full|complete]' \
     '       [--artifact ARCHIVE] [--distro debian-12-slim] [--registry PREFIX] [--report-dir DIR]'
 }
 dist_key() { printf '%s' "$1" | tr ':' '-'; }
@@ -33,7 +33,7 @@ while (($#)); do
     *) usage >&2; exit 2;;
   esac
 done
-case "$mode" in binary|installer|browser|backend|full) ;; *) usage >&2; exit 2;; esac
+case "$mode" in binary|installer|browser|backend|full|complete) ;; *) usage >&2; exit 2;; esac
 [[ -n "$artifact" ]] || artifact=$(find "$repo/release-artifacts" -maxdepth 1 -type f -name 'codexpilot-v*-linux-x86_64.tar.gz' -print -quit 2>/dev/null || true)
 if [[ "$mode" == binary || "$mode" == installer || "$mode" == full ]]; then
   [[ -f "$artifact" ]] || { echo 'candidate artifact required' >&2; exit 2; }
@@ -141,6 +141,10 @@ case "$mode" in
   browser) browser_checks;;
   backend) backend_checks;;
   full) binary_matrix; installer_checks; browser_checks; backend_checks;;
+  complete)
+    binary_matrix; installer_checks; browser_checks; backend_checks
+    node "$repo/scripts/compatibility/capability-report.mjs" --matrix "$repo/tests/acceptance/capability-matrix.json" --report-dir "$report_dir/capabilities"
+    ;;
 esac
 
 {

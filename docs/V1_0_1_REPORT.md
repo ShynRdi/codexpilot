@@ -1,6 +1,21 @@
 # CodexPilot v1.0.1 maintenance report
 
-Status: candidate validation completed on fix/v1.0.1-linux-portability; release review is pending.
+Status: acceptance framework completed on the follow-up release branch; publication review is pending.
+
+## Product acceptance overlay
+
+The maintained inventory in `tests/acceptance/capability-matrix.json` contains
+55 discovered capabilities. The current disposition is 46 PASS, 7 PARTIAL, 1
+NOT_TESTED and 1 OPERATOR_PENDING. The non-PASS rows are explicit evidence
+boundaries: real model-driven acceptance requires an independently authenticated
+disposable Codex environment, and physical-device checks cannot be inferred from
+Chromium. No capability is silently counted as PASS.
+
+`scripts/compatibility/run.sh --mode complete` extends the existing binary,
+installer, browser and packaged-backend runner with validated capability
+reports in JSON, CSV, Markdown and JUnit formats. The packaged backend layer
+exercises the actual release executable against the deterministic mock daemon;
+it is not claimed as real model execution.
 
 ## Verified root cause
 
