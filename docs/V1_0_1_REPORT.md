@@ -16,7 +16,7 @@ The v1.0.0 executable was built on Debian 13 with a newer glibc toolchain. ELF i
 - Added a maintained compatibility runner and deterministic mock-daemon backend integration.
 - Added transactional installer rollback across fresh installs, same-version reinstalls and genuine v1.0.0-to-v1.0.1 upgrades, including service-unit and active-state restoration.
 
-The portable candidate reports a highest required GLIBC symbol of 2.29 and retains the standard /lib64/ld-linux-x86-64.so.2 interpreter. It executed in Debian 11, Debian 12, Debian 13, Ubuntu 20.04, 22.04, 24.04 and 26.04 containers. Final candidate artifact SHA-256: `377cc97e6eb3611e5c7f7fa24973d4a9d853069923c6f2af002a930933c5e1f1`; size: 6,113,723 bytes; manifest source commit: `63f35869bf7e1634915471ca1cffe313f088be22`.
+The portable candidate reports a highest required GLIBC symbol of 2.29 and retains the standard /lib64/ld-linux-x86-64.so.2 interpreter. It executed in Debian 11, Debian 12, Debian 13, Ubuntu 20.04, 22.04, 24.04 and 26.04 containers. Final candidate artifact SHA-256: `39c5b77097729a890b49459886f5e57a2d90e16167cfed7ae8a8d29a5daeabdd`; size: 6,114,796 bytes; manifest source commit: `e12664c733ad0730708be8ed855d89ae1b597dd6`.
 
 ## Candidate evidence
 
