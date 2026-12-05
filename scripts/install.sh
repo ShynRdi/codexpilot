@@ -34,11 +34,77 @@ command -v sha256sum >/dev/null || fail "sha256sum is required"
 if ((install_service)); then
   command -v systemctl >/dev/null || fail "systemctl is required unless --no-service is used"
   command -v timeout >/dev/null || fail "timeout is required for bounded service activation"
+  command -v curl >/dev/null || fail "curl is required for application readiness checks"
   default_prefix="$home_dir/.local/opt/codexpilot"
   default_service_dir="$home_dir/.config/systemd/user"
   [[ "$prefix" == "$default_prefix" && "$service_dir" == "$default_service_dir" ]] || \
     fail "custom prefix or service directory requires --no-service; install the unit explicitly after review"
   [[ "$prefix" != *[[:space:]]* && "$service_dir" != *[[:space:]]* ]] || fail "service paths containing whitespace are unsupported"
+fi
+
+config_env_file="$home_dir/.config/codexpilot/codexpilot.env"
+config_value() {
+  local key=$1 value
+  [[ -f "$config_env_file" ]] || return 1
+  value=$(sed -nE "s/^[[:space:]]*${key}=((\"[^\"]*\")|('[^']*')|[^[:space:]#]+).*/\1/p" "$config_env_file" | head -n1)
+  [[ -n "$value" ]] || return 1
+  case "$value" in
+    \"*\") value=${value:1:${#value}-2};;
+    \'*\') value=${value:1:${#value}-2};;
+  esac
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+  printf '%s' "$value"
+}
+
+health_timeout=${CODEXPILOT_HEALTH_TIMEOUT:-30}
+[[ "$health_timeout" =~ ^[1-9][0-9]*$ && "$health_timeout" -le 120 ]] || fail "CODEXPILOT_HEALTH_TIMEOUT must be an integer from 1 to 120"
+health_url=$(config_value CODEXPILOT_HEALTH_URL || true)
+configured_bind=$(config_value CODEXPILOT_BIND || true)
+configured_bind=${configured_bind:-127.0.0.1:8787}
+configured_tls_cert=$(config_value CODEXPILOT_TLS_CERT || true)
+configured_tls_key=$(config_value CODEXPILOT_TLS_KEY || true)
+health_ca=$(config_value CODEXPILOT_HEALTH_CA || true)
+
+if ((install_service)); then
+  if [[ -z "$health_url" ]]; then
+    health_scheme=http
+    if [[ -n "$configured_tls_cert" || -n "$configured_tls_key" ]]; then
+      [[ -n "$configured_tls_cert" && -n "$configured_tls_key" ]] || fail "both CODEXPILOT_TLS_CERT and CODEXPILOT_TLS_KEY are required for HTTPS readiness"
+      health_scheme=https
+    fi
+    if [[ "$configured_bind" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+      health_host="[${BASH_REMATCH[1]}]"
+      health_port="${BASH_REMATCH[2]}"
+      [[ "$health_host" == "[::]" ]] && health_host='[::1]'
+    elif [[ "$configured_bind" =~ ^([^:]+):([0-9]+)$ ]]; then
+      health_host="${BASH_REMATCH[1]}"
+      health_port="${BASH_REMATCH[2]}"
+      [[ "$health_host" == "0.0.0.0" ]] && health_host=127.0.0.1
+    else
+      fail "CODEXPILOT_BIND must be a host:port or [ipv6]:port value"
+    fi
+    health_url="$health_scheme://$health_host:$health_port/healthz"
+  fi
+  [[ "$health_url" =~ ^https?:// ]] || fail "CODEXPILOT_HEALTH_URL must use http or https"
+  [[ "$health_url" =~ ^https?://(\[[^]]+\]|[^/:]+):[0-9]+/healthz$ ]] || fail "CODEXPILOT_HEALTH_URL must be an explicit host:port /healthz URL"
+  health_url_host=${BASH_REMATCH[1]}
+  configured_bind_host=""
+  if [[ "$configured_bind" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
+    configured_bind_host="[${BASH_REMATCH[1]}]"
+  elif [[ "$configured_bind" =~ ^([^:]+):([0-9]+)$ ]]; then
+    configured_bind_host="${BASH_REMATCH[1]}"
+  fi
+  if [[ "$health_url_host" == "127.0.0.1" || "$health_url_host" == "localhost" || "$health_url_host" == "[::1]" ]]; then
+    health_host_allowed=1
+  elif [[ "$health_url_host" == "$configured_bind_host" && "$health_url_host" != "0.0.0.0" ]]; then
+    health_host_allowed=1
+  else
+    health_host_allowed=0
+  fi
+  ((health_host_allowed == 1)) || fail "CODEXPILOT_HEALTH_URL must target the configured local bind address"
+  if [[ "$health_url" == https://* && -n "$health_ca" ]]; then
+    [[ -f "$health_ca" && -r "$health_ca" ]] || fail "CODEXPILOT_HEALTH_CA is not readable"
+  fi
 fi
 
 expected=$(awk -v name="$(basename "$artifact")" '$2 == name || $2 == "*" name {print $1; exit}' "$checksums")
@@ -62,6 +128,12 @@ esac
 [[ "$(basename "$root")" == *"-$expected_target" ]] || fail "release target does not match host architecture"
 version=$(cat "$root/VERSION" 2>/dev/null || true)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail "release VERSION is invalid"
+candidate_release_id=$(cat "$root/RELEASE_ID" 2>/dev/null || true)
+if [[ -n "$candidate_release_id" ]]; then
+  [[ "$candidate_release_id" =~ ^[0-9a-fA-F]{40}$ ]] || fail "release RELEASE_ID is invalid"
+else
+  candidate_release_id=$version
+fi
 if ! candidate_version=$("$root/codexpilot" --version 2>&1); then
   echo "candidate binary is incompatible with this host; existing installation was preserved" >&2
   echo "$candidate_version" >&2
@@ -82,6 +154,8 @@ previous_current_kind=absent
 previous_current_target=""
 previous_binary_kind=absent
 previous_binary_target=""
+previous_version=""
+previous_release_id=""
 previous_service_exists=0
 previous_enabled=""
 previous_active=""
@@ -93,6 +167,9 @@ service_mutated=0
 if [[ -L "$current_link" ]]; then
   previous_current_kind=symlink
   previous_current_target=$(readlink "$current_link")
+  previous_version=$(cat "$current_link/VERSION" 2>/dev/null || true)
+  previous_release_id=$(cat "$current_link/RELEASE_ID" 2>/dev/null || true)
+  previous_release_id=${previous_release_id:-$previous_version}
 elif [[ -e "$current_link" ]]; then
   fail "current path exists but is not a symlink; refusing to modify it"
 fi
@@ -121,6 +198,43 @@ fi
 
 systemctl_user() {
   timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user "$@"
+}
+
+json_string_field() {
+  local field=$1 file=$2
+  sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" "$file" | head -n1
+}
+
+wait_for_health() {
+  local expected_version=$1 expected_release_id=$2
+  local deadline=$((SECONDS + health_timeout)) response observed_version observed_release_id
+  local reason="endpoint unavailable"
+  local response_file="$state_tmp/health.json"
+  local curl_args=(--silent --show-error --fail --noproxy '*' --max-time 3 --proto '=http,https')
+  if [[ "$health_url" == https://* && -n "$health_ca" ]]; then
+    curl_args+=(--cacert "$health_ca")
+  fi
+  while (( SECONDS <= deadline )); do
+    rm -f "$response_file"
+    if curl "${curl_args[@]}" --output "$response_file" "$health_url" 2>/dev/null; then
+      if ! grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "$response_file"; then
+        reason="health endpoint did not report ok"
+      else
+        observed_version=$(json_string_field applicationVersion "$response_file")
+        observed_release_id=$(json_string_field releaseId "$response_file")
+        if [[ "$observed_version" != "$expected_version" ]]; then
+          reason="health endpoint reported an unexpected application version"
+        elif [[ "$observed_release_id" != "$expected_release_id" ]]; then
+          reason="health endpoint reported an unexpected release identity"
+        else
+          return 0
+        fi
+      fi
+    fi
+    sleep 1
+  done
+  echo "install: application readiness failed: $reason" >&2
+  return 1
 }
 
 restore_link() {
@@ -159,6 +273,9 @@ rollback() {
   if ((service_mutated)); then
     if [[ "$previous_active" == active ]]; then
       systemctl_user start codexpilot.service >/dev/null 2>&1 || rollback_failed=1
+      if ((rollback_failed == 0)) && [[ -n "$previous_version" ]]; then
+        wait_for_health "$previous_version" "$previous_release_id" || rollback_failed=1
+      fi
     else
       systemctl_user stop codexpilot.service >/dev/null 2>&1 || true
     fi
@@ -190,6 +307,12 @@ if ((install_service)); then
   mkdir -p "$service_dir"
   service_mutated=1
   cp "$target/deploy/codexpilot-release.service" "$service_unit"
+  if [[ -f "$target/RELEASE_ID" ]]; then
+    printf 'CODEXPILOT_RELEASE_ID=%s\n' "$candidate_release_id" > "$target/.codexpilot-release.env"
+    chmod 600 "$target/.codexpilot-release.env"
+  else
+    rm -f "$target/.codexpilot-release.env"
+  fi
   systemctl_user daemon-reload
   systemctl_user enable codexpilot.service
   if [[ "$previous_active" == active ]]; then
@@ -203,6 +326,7 @@ if ((install_service)); then
     echo "install: service readiness could not verify the candidate executable" >&2
     false
   fi
+  wait_for_health "$version" "$candidate_release_id" || false
 fi
 
 trap - ERR

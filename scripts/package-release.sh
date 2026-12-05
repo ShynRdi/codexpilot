@@ -7,6 +7,7 @@ version=${CODEXPILOT_VERSION:-$(sed -n '/^\[package\]/,/^\[/ s/^version = "\([^"
 web_version=$(node -p "require('$repo/web/package.json').version")
 target=${CODEXPILOT_TARGET:-$(uname -m)}
 glibc_baseline=${CODEXPILOT_GLIBC_BASELINE:-2.31}
+commit=$(git -C "$repo" rev-parse HEAD)
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo "invalid Cargo version: $version" >&2; exit 2; }
 [[ "$web_version" == "$version" ]] || { echo "frontend version $web_version does not match Cargo version $version" >&2; exit 1; }
@@ -44,6 +45,7 @@ cp "$repo/docs/RELEASE_NOTES_v$version.md" "$root/docs/RELEASE_NOTES_v$version.m
 cp "$repo/docs/THIRD_PARTY_NOTICES.md" "$root/docs/THIRD_PARTY_NOTICES.md"
 cp "$repo/scripts/install.sh" "$repo/scripts/verify-release.sh" "$repo/scripts/check-elf-compatibility.sh" "$root/scripts/"
 printf '%s\n' "$version" > "$root/VERSION"
+printf '%s\n' "$commit" > "$root/RELEASE_ID"
 
 if [[ "$target_name" == linux-x86_64 ]] && command -v readelf >/dev/null; then
     "$repo/scripts/check-elf-compatibility.sh" "$root/codexpilot" "$glibc_baseline"
@@ -55,7 +57,6 @@ tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
 (cd "$output" && sha256sum "$(basename "$tarball")" > SHA256SUMS)
 digest=$(awk '{print $1}' "$output/SHA256SUMS")
 size=$(stat -c '%s' "$tarball")
-commit=$(git -C "$repo" rev-parse HEAD)
 printf '{"name":"codexpilot","version":"%s","target":"%s","artifact":"%s","sha256":"%s","sizeBytes":%s,"commit":"%s","license":"Apache-2.0","glibcBaseline":"%s"}\n' \
     "$version" "$target_name" "$(basename "$tarball")" "$digest" "$size" "$commit" "$glibc_baseline" \
     > "$output/release-manifest.json"

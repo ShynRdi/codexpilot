@@ -16,10 +16,22 @@ version_from_archive() {
 }
 
 candidate_version=$(version_from_archive "$candidate_archive")
+release_id_from_archive() {
+  local archive=$1 release_path
+  release_path=$(tar -tzf "$archive" | awk -F/ '$NF == "RELEASE_ID" {print; exit}') || true
+  if [[ -n "$release_path" ]]; then
+    tar -xOf "$archive" "$release_path"
+  else
+    version_from_archive "$archive"
+  fi
+}
+candidate_release_id=$(release_id_from_archive "$candidate_archive")
 previous_version=""
+previous_release_id=""
 if [[ -n "$previous_archive" || -n "$previous_checksums" ]]; then
   [[ -f "$previous_archive" && -f "$previous_checksums" ]] || { echo "both previous artifact and checksum are required" >&2; exit 2; }
   previous_version=$(version_from_archive "$previous_archive")
+  previous_release_id=$(release_id_from_archive "$previous_archive")
 fi
 
 fake_bin="$root/fake-bin"
@@ -70,6 +82,52 @@ case "$action" in
 esac
 EOF
 chmod +x "$fake_bin/systemctl"
+cat > "$fake_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+output=""
+for ((i = 1; i <= $#; i++)); do
+  if [[ "${!i}" == "--output" ]]; then
+    i=$((i + 1))
+    output="${!i}"
+  fi
+done
+count_file=${FAKE_CURL_COUNT_FILE:?}
+count=$(cat "$count_file" 2>/dev/null || echo 0)
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+mode=${FAKE_CURL_MODE:-healthy}
+version=${FAKE_HEALTH_VERSION:?}
+release_id=${FAKE_HEALTH_RELEASE_ID:?}
+case "$mode" in
+  down) exit 7;;
+  delay)
+    if ((count <= ${FAKE_CURL_DELAY_CALLS:-1})); then exit 7; fi
+    ;;
+  false-positive)
+    if ((count <= ${FAKE_CURL_FAIL_CALLS:-1})); then exit 7; fi
+    version=${FAKE_HEALTH_FALLBACK_VERSION:?}
+    release_id=${FAKE_HEALTH_FALLBACK_RELEASE_ID:?}
+    ;;
+  rollback)
+    if ((count <= ${FAKE_CURL_FAIL_CALLS:-1})); then
+      version=0.0.0
+      release_id=wrong
+    else
+      version=${FAKE_HEALTH_FALLBACK_VERSION:?}
+      release_id=${FAKE_HEALTH_FALLBACK_RELEASE_ID:?}
+    fi
+    ;;
+  wrong-version)
+    version=0.0.0
+    release_id=wrong
+    ;;
+  healthy) ;;
+  *) exit 2;;
+esac
+printf '{"ok":true,"service":"codexpilot","applicationVersion":"%s","releaseId":"%s"}\n' "$version" "$release_id" > "$output"
+EOF
+chmod +x "$fake_bin/curl"
 
 home="$root/home"
 prefix="$home/.local/opt/codexpilot"
@@ -83,11 +141,25 @@ export PATH="$fake_bin:$PATH"
 export FAKE_SYSTEMCTL_LOG="$root/systemctl.log"
 export FAKE_SYSTEMCTL_STATE="$root/systemctl.state"
 export FAKE_EXPECTED_EXECSTART="$prefix/current/codexpilot"
+export FAKE_CURL_COUNT_FILE="$root/curl.count"
+export CODEXPILOT_HEALTH_TIMEOUT=1
+export FAKE_CURL_MODE=healthy
 
 set_fake_state() { printf '%s\n%s\n' "$1" "$2" > "$FAKE_SYSTEMCTL_STATE"; }
 reset_log() { : > "$FAKE_SYSTEMCTL_LOG"; }
 install_candidate() {
+  printf '0\n' > "$FAKE_CURL_COUNT_FILE"
+  export FAKE_HEALTH_VERSION="$candidate_version"
+  export FAKE_HEALTH_RELEASE_ID="$candidate_release_id"
   "$scripts_dir/install.sh" --artifact "$candidate_archive" --checksums "$candidate_checksums"
+}
+install_previous() {
+  printf '0\n' > "$FAKE_CURL_COUNT_FILE"
+  export FAKE_CURL_MODE=healthy
+  export FAKE_HEALTH_VERSION="$previous_version"
+  export FAKE_HEALTH_RELEASE_ID="$previous_release_id"
+  "$scripts_dir/install.sh" --artifact "$previous_archive" --checksums "$previous_checksums"
+  printf '%s\n' '# previous-unit-marker' >> "$service_dir/codexpilot.service"
 }
 assert_old_restored() {
   test "$(readlink "$prefix/current")" = "$previous_current_link_target"
@@ -125,6 +197,9 @@ else
   export FAKE_SYSTEMCTL_STATE="$root/systemctl.state"
   export FAKE_EXPECTED_EXECSTART="$prefix/current/codexpilot"
   set_fake_state disabled inactive
+  export FAKE_HEALTH_VERSION="$previous_version"
+  export FAKE_HEALTH_RELEASE_ID="$previous_release_id"
+  printf '0\n' > "$FAKE_CURL_COUNT_FILE"
   "$scripts_dir/install.sh" --artifact "$previous_archive" --checksums "$previous_checksums"
   test "$(cat "$prefix/current/VERSION")" = "$previous_version"
   test "$(sed -n '2p' "$FAKE_SYSTEMCTL_STATE")" = active
@@ -135,6 +210,10 @@ else
 
   # Cross-version activation failure restores the old target, links, unit and active state.
   reset_log
+  export FAKE_CURL_MODE=rollback
+  export FAKE_CURL_FAIL_CALLS=0
+  export FAKE_HEALTH_FALLBACK_VERSION="$previous_version"
+  export FAKE_HEALTH_FALLBACK_RELEASE_ID="$previous_release_id"
   export FAKE_SYSTEMCTL_FAIL=restart
   if install_candidate; then
     echo "cross-version activation failure was accepted" >&2; exit 1
@@ -150,9 +229,43 @@ else
     echo "readiness failure was accepted" >&2; exit 1
   fi
   unset FAKE_SYSTEMCTL_BAD_EXECSTART
+  unset FAKE_CURL_MODE FAKE_CURL_FAIL_CALLS FAKE_HEALTH_FALLBACK_VERSION FAKE_HEALTH_FALLBACK_RELEASE_ID
   assert_old_restored
 
+  # A false-positive active state without a responding health endpoint must roll back.
+  install_previous
+  export FAKE_CURL_MODE=false-positive
+  export FAKE_CURL_FAIL_CALLS=2
+  export FAKE_HEALTH_FALLBACK_VERSION="$previous_version"
+  export FAKE_HEALTH_FALLBACK_RELEASE_ID="$previous_release_id"
+  if install_candidate; then
+    echo "false-positive active state was accepted" >&2; exit 1
+  fi
+  unset FAKE_CURL_MODE FAKE_CURL_FAIL_CALLS
+  assert_old_restored
+
+  # An incorrect running version must not be accepted as the candidate.
+  install_previous
+  export FAKE_CURL_MODE=rollback
+  export FAKE_CURL_FAIL_CALLS=2
+  export FAKE_HEALTH_FALLBACK_VERSION="$previous_version"
+  export FAKE_HEALTH_FALLBACK_RELEASE_ID="$previous_release_id"
+  if install_candidate; then
+    echo "incorrect running version was accepted" >&2; exit 1
+  fi
+  unset FAKE_CURL_MODE FAKE_CURL_FAIL_CALLS FAKE_HEALTH_FALLBACK_VERSION FAKE_HEALTH_FALLBACK_RELEASE_ID
+  assert_old_restored
+
+  # Delayed application readiness is accepted only after the expected identity appears.
+  install_previous
+  export FAKE_CURL_MODE=delay
+  export FAKE_CURL_DELAY_CALLS=1
+  install_candidate
+  unset FAKE_CURL_MODE FAKE_CURL_DELAY_CALLS
+  test "$(cat "$prefix/current/VERSION")" = "$candidate_version"
+
   # Successful upgrade from the actual v1.0.0 package to the candidate explicitly restarts the active service.
+  install_previous
   reset_log
   install_candidate
   test "$(cat "$prefix/current/VERSION")" = "$candidate_version"

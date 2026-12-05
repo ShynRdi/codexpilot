@@ -801,7 +801,13 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "codexpilot"}))
+    Json(json!({
+        "ok": true,
+        "service": "codexpilot",
+        "applicationVersion": env!("CARGO_PKG_VERSION"),
+        "releaseId": std::env::var("CODEXPILOT_RELEASE_ID")
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+    }))
 }
 
 async fn capabilities() -> Json<Value> {
