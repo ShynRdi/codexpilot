@@ -1,4 +1,6 @@
 /target/
+/target-portable/
+/compatibility-results/
 /web/node_modules/
 /web/dist/
 /release-artifacts/

@@ -7,6 +7,7 @@ Type=simple
 WorkingDirectory=%h/.local/opt/codexpilot/current
 ExecStart=%h/.local/opt/codexpilot/current/codexpilot serve
 EnvironmentFile=-%h/.config/codexpilot/codexpilot.env
+EnvironmentFile=-%h/.local/opt/codexpilot/current/.codexpilot-release.env
 Environment=HOME=%h
 Environment=CODEX_HOME=%h/.codex
 Restart=on-failure

@@ -50,7 +50,7 @@ The browser-only task queue is not a daemon protocol feature. It stores draft pr
 
 The Rust service serves `web/dist` and exposes only these operations under `/api` (except health and pairing):
 
-- `GET /healthz` — process health only; no session data.
+- `GET /healthz` — process health only; no session data. It includes the non-sensitive `applicationVersion` and installation `releaseId` so a local installer can verify that the expected candidate is the process serving the endpoint.
 - `GET /api/auth/state`, `POST /api/auth/pair`, `POST /api/auth/revoke` — one-device pairing and revocation.
 - `GET /api/capabilities`, `GET /api/models`, `GET /api/usage`, `GET /api/skills`, `GET /api/mcp` — allow-listed native capability metadata.
 - `GET /api/telemetry?from=UNIX&to=UNIX` — authenticated native usage/rate-limit refresh plus local metadata-only analytics; range is bounded to one year.
