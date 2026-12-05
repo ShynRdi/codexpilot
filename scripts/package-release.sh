@@ -50,7 +50,8 @@ if [[ "$target_name" == linux-x86_64 ]] && command -v readelf >/dev/null; then
 fi
 
 tarball="$output/codexpilot-v$version-$target_name.tar.gz"
-tar -czf "$tarball" -C "$stage" "$(basename "$root")"
+tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+    -C "$stage" -cf - "$(basename "$root")" | gzip -n > "$tarball"
 (cd "$output" && sha256sum "$(basename "$tarball")" > SHA256SUMS)
 digest=$(awk '{print $1}' "$output/SHA256SUMS")
 size=$(stat -c '%s' "$tarball")
