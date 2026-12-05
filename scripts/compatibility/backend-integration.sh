@@ -34,6 +34,8 @@ mock_log="$report_dir/mock-daemon.log"
 app_log="$report_dir/backend-service.log"
 port=$((18000 + ($$ % 1000)))
 base="http://127.0.0.1:$port"
+expected_version=$(cat "$root/VERSION")
+expected_release_id=$(cat "$root/RELEASE_ID")
 
 cargo build --locked --bin compatibility_mock_daemon >/dev/null
 target/debug/compatibility_mock_daemon "$socket" >"$mock_log" 2>&1 &
@@ -49,7 +51,10 @@ for _ in $(seq 1 80); do
   [[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/healthz" || true)" == 200 ]] && break
   sleep 0.1
 done
-[[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/healthz")" == 200 ]] || { echo "health failed" >&2; exit 1; }
+health=$(curl -fsS "$base/healthz")
+[[ "$health" == *'"ok":true'* ]] || { echo "health did not report ok" >&2; exit 1; }
+[[ "$health" == *"\"applicationVersion\":\"$expected_version\""* ]] || { echo "health version identity mismatch" >&2; exit 1; }
+[[ "$health" == *"\"releaseId\":\"$expected_release_id\""* ]] || { echo "health release identity mismatch" >&2; exit 1; }
 
 test "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/sessions")" = 401
 grep -q 'codexpilot_pairing_code=' "$app_log"
