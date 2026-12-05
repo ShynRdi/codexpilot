@@ -43,7 +43,7 @@ mock_pid=$!
 for _ in $(seq 1 50); do [[ -S "$socket" ]] && break; sleep 0.1; done
 [[ -S "$socket" ]] || { echo "mock daemon did not create its socket" >&2; exit 1; }
 
-CODEXPILOT_SOCKET="$socket" CODEXPILOT_VAPID_SUBJECT=mailto:compatibility@example.invalid \
+CODEXPILOT_SOCKET="$socket" CODEXPILOT_RELEASE_ID="$expected_release_id" CODEXPILOT_VAPID_SUBJECT=mailto:compatibility@example.invalid \
   "$root/codexpilot" serve --bind "127.0.0.1:$port" --web-dir "$root/web/dist" --config "$config" \
   >"$app_log" 2>&1 &
 app_pid=$!
