@@ -17,7 +17,7 @@ The v1.0.0 executable was built on Debian 13 with a newer glibc toolchain. ELF i
 - Added transactional installer rollback across fresh installs, same-version reinstalls and genuine v1.0.0-to-v1.0.1 upgrades, including service-unit and active-state restoration.
 - Added bounded application-level readiness: the installer derives the configured local `/healthz` endpoint, preserves normal TLS verification, verifies `applicationVersion` and the non-sensitive candidate `releaseId`, and rolls back stale, crashed, delayed or wrong-version processes.
 
-The portable candidate reports a highest required GLIBC symbol of 2.29 and retains the standard /lib64/ld-linux-x86-64.so.2 interpreter. It executed in Debian 11, Debian 12, Debian 13, Ubuntu 20.04, 22.04, 24.04 and 26.04 containers. Final candidate artifact SHA-256: `39c5b77097729a890b49459886f5e57a2d90e16167cfed7ae8a8d29a5daeabdd`; size: 6,114,796 bytes; manifest source commit: `e12664c733ad0730708be8ed855d89ae1b597dd6`.
+The portable candidate reports a highest required GLIBC symbol of 2.29 and retains the standard /lib64/ld-linux-x86-64.so.2 interpreter. It executed in Debian 11, Debian 12, Debian 13, Ubuntu 20.04, 22.04, 24.04 and 26.04 containers. Final candidate artifact SHA-256: `fbb2d2a801afb984f69fbf97a976a1e97749c7dc7c90b4624fe100fd51e79743`; size: 6,118,375 bytes; manifest source commit: `c7f8ccba59c07587dd65a14f6799da13c32a1dfc`.
 
 ## Candidate evidence
 
