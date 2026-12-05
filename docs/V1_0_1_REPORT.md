@@ -14,6 +14,7 @@ The v1.0.0 executable was built on Debian 13 with a newer glibc toolchain. ELF i
 - Added architecture/version/runtime checks before installation replacement.
 - Staged upgrades and preserve the previous installed release until the candidate is validated.
 - Added a maintained compatibility runner and deterministic mock-daemon backend integration.
+- Added transactional installer rollback across fresh installs, same-version reinstalls and genuine v1.0.0-to-v1.0.1 upgrades, including service-unit and active-state restoration.
 
 The portable candidate reports a highest required GLIBC symbol of 2.29 and retains the standard /lib64/ld-linux-x86-64.so.2 interpreter. It executed in Debian 11, Debian 12, Debian 13, Ubuntu 20.04, 22.04, 24.04 and 26.04 containers. Final candidate artifact SHA-256: `377cc97e6eb3611e5c7f7fa24973d4a9d853069923c6f2af002a930933c5e1f1`; size: 6,113,723 bytes; manifest source commit: `63f35869bf7e1634915471ca1cffe313f088be22`.
 
@@ -21,6 +22,7 @@ The portable candidate reports a highest required GLIBC symbol of 2.29 and retai
 
 - Binary matrix: 7/7 PASS, including Debian 11 and Ubuntu 20.04 at GLIBC 2.31.
 - Installer: fresh, repeat, invalid checksum, failed service activation preservation and lifecycle checks PASS.
+- Upgrade safety: actual published v1.0.0 artifact installed into an isolated release directory, then cross-version activation failure, readiness failure, successful active-service restart, same-version failure, state preservation and custom-path policy checks PASS. Service-manager behavior is fixture-tested; no production systemd unit was changed.
 - Packaged backend: PASS against a disposable deterministic Unix-socket mock daemon. Health, unauthenticated rejection, pairing, sessions, history, models, usage, prompt persistence, task submission, authenticated WebSocket upgrade and cross-origin WebSocket rejection were exercised.
 - Real native Codex integration: NOT_TESTED in this maintenance run. Existing Debian 13/Codex 0.173.0 evidence remains separate.
 - Physical device acceptance: NOT_TESTED.

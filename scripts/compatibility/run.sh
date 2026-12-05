@@ -96,11 +96,19 @@ binary_matrix() {
 }
 
 installer_checks() {
-  local checksums
+  local checksums lifecycle_args
   checksums=$(dirname "$artifact")/SHA256SUMS
   [[ -f "$checksums" ]] || { record installer local local BLOCKED 'SHA256SUMS missing beside artifact'; return; }
+  lifecycle_args=("$artifact" "$checksums")
+  if [[ -n "${CODEXPILOT_PREVIOUS_ARTIFACT:-}" || -n "${CODEXPILOT_PREVIOUS_CHECKSUMS:-}" ]]; then
+    [[ -f "${CODEXPILOT_PREVIOUS_ARTIFACT:-}" && -f "${CODEXPILOT_PREVIOUS_CHECKSUMS:-}" ]] || {
+      record installer local local BLOCKED 'previous artifact/checksum pair is incomplete'
+      return
+    }
+    lifecycle_args+=("$CODEXPILOT_PREVIOUS_ARTIFACT" "$CODEXPILOT_PREVIOUS_CHECKSUMS")
+  fi
   if "$repo/scripts/test-installer.sh" "$artifact" "$checksums" > "$report_dir/installer.log" 2>&1 &&
-     "$repo/scripts/test-installer-lifecycle.sh" "$artifact" "$checksums" >> "$report_dir/installer.log" 2>&1; then
+     "$repo/scripts/test-installer-lifecycle.sh" "${lifecycle_args[@]}" >> "$report_dir/installer.log" 2>&1; then
     record installer local local PASS 'fresh repeat checksum lifecycle'
   else
     record installer local local FAIL 'see installer.log'

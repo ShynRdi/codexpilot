@@ -29,12 +29,19 @@ jobs:
           chmod +x scripts/*.sh scripts/compatibility/*.sh
           scripts/build-portable.sh
           CODEXPILOT_BINARY="$PWD/target-portable/release/codexpilot" scripts/package-release.sh /tmp/codexpilot-release
+          curl --fail --silent --show-error --location \
+            https://github.com/ShynRdi/codexpilot/releases/download/v1.0.0/codexpilot-v1.0.0-linux-x86_64.tar.gz \
+            -o /tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location \
+            https://github.com/ShynRdi/codexpilot/releases/download/v1.0.0/SHA256SUMS \
+            -o /tmp/codexpilot-v1.0.0-SHA256SUMS
       - name: Verify artifact and installer
         run: |
           artifact=$(find /tmp/codexpilot-release -maxdepth 1 -name 'codexpilot-*.tar.gz' -print -quit)
           scripts/verify-release.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
           scripts/test-installer.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
-          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS \
+            /tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-v1.0.0-SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: codexpilot-portable-candidate

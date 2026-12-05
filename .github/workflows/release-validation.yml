@@ -77,11 +77,20 @@ jobs:
           node-version: 20
       - run: chmod +x scripts/*.sh
       - run: CODEXPILOT_BUILD_MODE=portable scripts/package-release.sh /tmp/codexpilot-release
+      - name: Download published v1.0.0 for cross-version upgrade tests
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/ShynRdi/codexpilot/releases/download/v1.0.0/codexpilot-v1.0.0-linux-x86_64.tar.gz \
+            -o /tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location \
+            https://github.com/ShynRdi/codexpilot/releases/download/v1.0.0/SHA256SUMS \
+            -o /tmp/codexpilot-v1.0.0-SHA256SUMS
       - run: |
           artifact=$(find /tmp/codexpilot-release -maxdepth 1 -name 'codexpilot-*.tar.gz' -print -quit)
           scripts/verify-release.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
           scripts/test-installer.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
-          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS \
+            /tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-v1.0.0-SHA256SUMS
       - run: corepack npm --prefix web audit --audit-level=high
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --all-targets
