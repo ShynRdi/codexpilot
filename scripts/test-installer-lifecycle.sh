@@ -4,7 +4,8 @@ archive=${1:?archive path required}; checksums=${2:?SHA256SUMS path required}
 root=$(mktemp -d); trap 'rm -rf "$root"' EXIT
 scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 prefix="$root/opt"; bindir="$root/bin"; service_dir="$root/service"; config="$root/state/config.json"; mkdir -p "$(dirname "$config")"
-version=$(tar -tzf "$archive" | awk -F/ '$NF == "VERSION" {print; exit}' | xargs tar -xOf "$archive")
+version_path=$(tar -tzf "$archive" | awk -F/ '$NF == "VERSION" {print; found=1} END {if (!found) exit 1}')
+version=$(tar -xOf "$archive" "$version_path")
 "$scripts_dir/install.sh" --artifact "$archive" --checksums "$checksums" --prefix "$prefix" --bin-dir "$bindir" --service-dir "$service_dir" --no-service
 printf '%s\n' '{"synthetic":"preserve-me"}' > "$config"
 # Simulate an older installed layout before the in-place upgrade.
