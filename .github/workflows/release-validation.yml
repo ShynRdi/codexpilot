@@ -76,10 +76,12 @@ jobs:
         with:
           node-version: 20
       - run: chmod +x scripts/*.sh
-      - run: scripts/package-release.sh /tmp/codexpilot-release
-      - run: scripts/verify-release.sh /tmp/codexpilot-release/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-release/SHA256SUMS
-      - run: scripts/test-installer.sh /tmp/codexpilot-release/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-release/SHA256SUMS
-      - run: scripts/test-installer-lifecycle.sh /tmp/codexpilot-release/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-release/SHA256SUMS
+      - run: CODEXPILOT_BUILD_MODE=portable scripts/package-release.sh /tmp/codexpilot-release
+      - run: |
+          artifact=$(find /tmp/codexpilot-release -maxdepth 1 -name 'codexpilot-*.tar.gz' -print -quit)
+          scripts/verify-release.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
       - run: corepack npm --prefix web audit --audit-level=high
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --all-targets

@@ -1,0 +1,112 @@
+name: Linux compatibility
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - scripts/**
+      - web/**
+      - docs/COMPATIBILITY_MATRIX.md
+      - docs/PORTABLE_BUILD.md
+      - docs/TESTING_FRAMEWORK.md
+
+permissions:
+  contents: read
+
+jobs:
+  portable-artifact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build with pinned older-glibc toolchain
+        run: |
+          chmod +x scripts/*.sh scripts/compatibility/*.sh
+          scripts/build-portable.sh
+          CODEXPILOT_BINARY="$PWD/target-portable/release/codexpilot" scripts/package-release.sh /tmp/codexpilot-release
+      - name: Verify artifact and installer
+        run: |
+          artifact=$(find /tmp/codexpilot-release -maxdepth 1 -name 'codexpilot-*.tar.gz' -print -quit)
+          scripts/verify-release.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+          scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codexpilot-portable-candidate
+          path: /tmp/codexpilot-release/*
+          if-no-files-found: error
+
+  binary-matrix:
+    needs: portable-artifact
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - debian-13-slim
+          - debian-12-slim
+          - debian-11-slim
+          - ubuntu-26.04
+          - ubuntu-24.04
+          - ubuntu-22.04
+          - ubuntu-20.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: codexpilot-portable-candidate
+          path: /tmp/codexpilot-release
+      - name: Run binary compatibility probe
+        run: |
+          chmod +x scripts/compatibility/*.sh
+          scripts/compatibility/run.sh \
+            --mode binary \
+            --distro "${{ matrix.distro }}" \
+            --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
+            --report-dir "$RUNNER_TEMP/compatibility"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-${{ matrix.distro }}
+          path: ${{ runner.temp }}/compatibility
+          if-no-files-found: warn
+
+  backend-and-browser:
+    needs: portable-artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: codexpilot-portable-candidate
+          path: /tmp/codexpilot-release
+      - name: Run packaged backend integration
+        run: |
+          chmod +x scripts/compatibility/*.sh scripts/*.sh
+          scripts/compatibility/run.sh \
+            --mode backend \
+            --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
+            --report-dir "$RUNNER_TEMP/backend"
+      - name: Run browser regression suite
+        run: |
+          corepack npm --prefix web ci --ignore-scripts
+          corepack npm --prefix web run typecheck
+          corepack npm --prefix web run build
+          corepack npm --prefix web run test:push
+          corepack npm --prefix web run test:service-worker
+          corepack npm --prefix web run test:responsive
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-backend-browser
+          path: ${{ runner.temp }}/backend
+          if-no-files-found: warn

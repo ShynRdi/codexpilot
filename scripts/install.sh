@@ -24,11 +24,54 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 tar -xzf "$artifact" -C "$tmp"
 root=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n1)
 [[ -n "$root" && -x "$root/codexpilot" && -f "$root/web/dist/index.html" ]] || { echo "release archive is incomplete" >&2; exit 1; }
+case "$(uname -m)" in
+  x86_64|amd64) expected_target=linux-x86_64;;
+  aarch64|arm64) expected_target=linux-aarch64;;
+  *) echo "unsupported host architecture: $(uname -m)" >&2; exit 1;;
+esac
+[[ "$(basename "$root")" == *"-$expected_target" ]] || { echo "release target does not match host architecture" >&2; exit 1; }
 version=$(cat "$root/VERSION" 2>/dev/null || true)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo "release VERSION is invalid" >&2; exit 1; }
-mkdir -p "$prefix/releases" "$bin_dir"; target="$prefix/releases/$version"; rm -rf "$target"; mkdir -p "$target"; cp -a "$root/." "$target/"; ln -sfn "$target" "$prefix/current"; ln -sfn "$prefix/current/codexpilot" "$bin_dir/codexpilot"
+if ! candidate_version=$("$root/codexpilot" --version 2>&1); then
+  echo "candidate binary is incompatible with this host; existing installation was preserved" >&2
+  echo "$candidate_version" >&2
+  exit 1
+fi
+grep -Fq "codexpilot $version" <<<"$candidate_version" || { echo "binary/VERSION mismatch" >&2; exit 1; }
+if [[ -x "$root/scripts/check-elf-compatibility.sh" ]] && command -v readelf >/dev/null; then
+  "$root/scripts/check-elf-compatibility.sh" "$root/codexpilot" "${CODEXPILOT_GLIBC_BASELINE:-2.31}"
+fi
+if ((install_service)) && ! command -v systemctl >/dev/null; then
+  echo "systemctl is required unless --no-service is used; existing installation was preserved" >&2
+  exit 1
+fi
+mkdir -p "$prefix/releases" "$bin_dir"
+target="$prefix/releases/$version"
+staging="$prefix/releases/.codexpilot-$version.$$"
+backup=""
+rollback() {
+  if [[ -n "$backup" && -e "$backup" ]]; then
+    rm -rf "$target"
+    mv "$backup" "$target"
+    ln -sfn "$target" "$prefix/current"
+    ln -sfn "$prefix/current/codexpilot" "$bin_dir/codexpilot"
+  fi
+  rm -rf "$staging"
+}
+trap rollback ERR
+rm -rf "$staging"
+mkdir -p "$staging"
+cp -a "$root/." "$staging/"
+if [[ -e "$target" || -L "$target" ]]; then
+  backup="$target.previous.$$"
+  mv "$target" "$backup"
+fi
+mv "$staging" "$target"
+ln -sfn "$target" "$prefix/current"
+ln -sfn "$prefix/current/codexpilot" "$bin_dir/codexpilot"
 if ((install_service)); then
-  command -v systemctl >/dev/null || { echo "systemctl is required unless --no-service is used" >&2; exit 1; }
   mkdir -p "$service_dir"; cp "$target/deploy/codexpilot-release.service" "$service_dir/codexpilot.service"; systemctl --user daemon-reload; systemctl --user enable --now codexpilot.service
 fi
+trap - ERR
+if [[ -n "$backup" ]]; then rm -rf "$backup"; fi
 printf 'Installed CodexPilot %s at %s\n' "$version" "$prefix/current"
