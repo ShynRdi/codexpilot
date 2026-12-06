@@ -10,9 +10,11 @@
   {"id":"browser.packaged","layer":"packaged-browser","mandatory":true,"preconditions":["verified release archive","mock daemon","Chromium"],"assertions":["browser uses exact packaged frontend and backend","authenticated shell and native-shaped data render"]},
   {"id":"browser.service-worker","layer":"browser","mandatory":true,"preconditions":["Chromium Service Worker support"],"assertions":["real worker registers, activates and claims a client"]},
   {"id":"browser.responsive","layer":"browser","mandatory":true,"preconditions":["Chromium responsive harness"],"assertions":["required viewport matrix has no page overflow"]},
+  {"id":"browser.build","layer":"browser","mandatory":true,"preconditions":["Node.js and frontend dependencies"],"assertions":["TypeScript and production frontend build complete"]},
   {"id":"workflow.packaged","layer":"packaged-browser","mandatory":true,"preconditions":["verified release archive","mock daemon","Chromium"],"assertions":["manual workflow steps dispatch, checkpoint, reload and complete"]},
   {"id":"browser.workflow-native-request","layer":"packaged-browser","mandatory":true,"preconditions":["mock daemon request log"],"assertions":["packaged backend emits the expected native turn/start request"]},
-  {"id":"workflow.restart-recovery","layer":"packaged-backend","mandatory":true,"preconditions":["disposable backend restart"],"assertions":["workflow data remains available after restart"]},
+  {"id":"workflow.restart-recovery","layer":"packaged-browser","mandatory":true,"preconditions":["disposable backend restart","Chromium"],"assertions":["unfinished workflow data remains available after restart"]},
+  {"id":"workflow.negative-scenarios","layer":"packaged-browser","mandatory":true,"preconditions":["verified release archive","mock daemon","Chromium"],"assertions":["duplicate, stale, wrong-thread, native failure, disconnect, uncertainty and invalid checkpoint paths fail closed"]},
   {"id":"installer.lifecycle","layer":"installer","mandatory":true,"preconditions":["release archive and previous archive"],"assertions":["installer lifecycle and rollback checks pass"]},
   {"id":"binary.matrix","layer":"binary","mandatory":true,"preconditions":["Docker image matrix"],"assertions":["artifact executes in every required distribution"]}
 ]

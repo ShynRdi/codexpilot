@@ -137,6 +137,14 @@ async function main() {
     await cdp.command("Page.navigate", { url: base });
     const evaluate = async (expression) => { const result = await cdp.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "browser evaluation failed"); return result.result?.value; };
     const click = async (text) => evaluate(`(() => { const node = [...document.querySelectorAll('button,a')].find((item) => item.textContent?.trim().includes(${JSON.stringify(text)})); if (!node) return false; node.click(); return true; })()`);
+    const browserFetch = async (path, options = {}) => evaluate(`(async()=>{const response=await fetch(${JSON.stringify(path)},${JSON.stringify(options)});const text=await response.text();let body=null;try{body=JSON.parse(text)}catch{}return {status:response.status,body}})()`);
+    const getExecution = async (id) => {
+      const response = await browserFetch("/api/productivity/executions");
+      if (response.status !== 200) fail(`workflow execution read failed: ${response.status}`);
+      return response.body.find((row) => row.id === id);
+    };
+    const postJson = async (path, body) => browserFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const putJson = async (path, body) => browserFetch(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     await waitFor(() => evaluate("Boolean(document.querySelector('.app-shell'))"), "authenticated application shell");
     await waitFor(() => evaluate("document.body.innerText.includes('Compatibility thread')"), "initial packaged API data");
     const shell = await evaluate("({shell:Boolean(document.querySelector('.app-shell')),paired:document.body.innerText.includes('Your sessions'),api:document.body.innerText.includes('Compatibility thread'),noObject:!document.body.innerText.includes('[object Object]')})");
@@ -149,6 +157,7 @@ async function main() {
     if (!await click("Start execution")) fail("Start execution control missing");
     const execution = await waitFor(async () => { const rows = await evaluate("(async()=>await (await fetch('/api/productivity/executions')).json())()"); return rows.find((row) => row.workflowId === "builtin-workflow-feature"); }, "workflow execution persistence");
     const stepCount = execution.snapshot?.steps?.length || workflow.steps;
+    let restartEvidence;
     for (let index = 0; index < stepCount; index++) {
       await waitFor(() => evaluate(`(() => { const row=[...document.querySelectorAll('.workflow-step')][${index}]; const button=[...row?.querySelectorAll('button') || []].find((item)=>item.textContent.includes('Execute')); return Boolean(button && !button.disabled); })()`), `workflow step ${index} ready`);
       if (!await evaluate(`(() => { const row=[...document.querySelectorAll('.workflow-step')][${index}]; const button=[...row.querySelectorAll('button')].find((item)=>item.textContent.includes('Execute')); if(!button)return false; button.click(); return true; })()`)) fail(`workflow step ${index} execute control failed`);
@@ -166,6 +175,19 @@ async function main() {
         const rows = await evaluate("(async()=>await (await fetch('/api/productivity/executions')).json())()");
         const row = rows.find((item) => item.id === execution.id);
         fail(`workflow step ${index} checkpoint did not persist: ${JSON.stringify({status: row?.status, currentStep: row?.currentStep})}`);
+      }
+      if (index === 0 && stepCount > 1) {
+        const beforeRestart = await getExecution(execution.id);
+        const firstCheckpoint = beforeRestart?.checkpoints?.find((checkpoint) => checkpoint.stepId === execution.snapshot.steps[0].id);
+        if (beforeRestart?.currentStep !== 1 || beforeRestart.status !== "ready" || beforeRestart.threadId !== "thread-test" || firstCheckpoint?.status !== "completed" || !firstCheckpoint.turnId) {
+          fail(`workflow checkpoint was not durable before restart: ${JSON.stringify({status: beforeRestart?.status, currentStep: beforeRestart?.currentStep, threadId: beforeRestart?.threadId, checkpoint: firstCheckpoint})}`);
+        }
+        await stop(app); await stop(mock); await start();
+        restartEvidence = await waitFor(async () => {
+          const row = await getExecution(execution.id);
+          const checkpoint = row?.checkpoints?.find((item) => item.stepId === execution.snapshot.steps[0].id);
+          return row && row.currentStep === 1 && row.status === "ready" && row.threadId === "thread-test" && checkpoint?.status === "completed" && checkpoint.turnId ? { row, checkpoint } : false;
+        }, "workflow restart persistence");
       }
       await cdp.command("Page.reload", { ignoreCache: true });
       await waitFor(() => evaluate("Boolean(document.querySelector('.app-shell'))"), `workflow step ${index} browser reconciliation`);
@@ -185,11 +207,39 @@ async function main() {
     await waitFor(() => evaluate("document.body.innerText.includes('completed')"), "workflow after browser reload");
     record("workflow.packaged", "PASS", ["workflow discovery", "manual step dispatch", "native event reconciliation", "operator checkpoints", "completion", "browser reload persistence"]);
     const methods = log.mock.split("\n").filter(Boolean);
-    if (!methods.includes("mock_request_method=turn/start")) fail("mock daemon did not observe a native turn/start");
-    record("browser.workflow-native-request", "PASS", ["mock daemon observed turn/start", "packaged backend emitted native request"]);
-    await stop(app); await stop(mock); await start();
-    const persisted = await fetch(`${base}/healthz`); if (!persisted.ok) fail("backend did not restart for persistence check");
-    record("workflow.restart-recovery", "PASS", ["disposable backend restart", "health recovery"]);
+    const turnStarts = methods.filter((method) => method === "mock_request_method=turn/start").length;
+    if (turnStarts !== stepCount) fail(`native turn/start count mismatch: expected ${stepCount}, observed ${turnStarts}`);
+    record("browser.workflow-native-request", "PASS", ["mock daemon observed one turn/start per workflow step", "packaged backend emitted exact-thread native requests"]);
+    if (!restartEvidence) fail("workflow restart persistence was not exercised");
+    record("workflow.restart-recovery", "PASS", ["unfinished workflow survived backend restart", "currentStep and status restored", "checkpoint turn identity restored", "exact thread binding restored", "remaining steps completed without duplicate dispatch"]);
+    const duplicate = await postJson(`/api/productivity/executions/${encodeURIComponent(execution.id)}/steps/${stepCount - 1}/execute`, {});
+    if (duplicate.status < 400 || (await getExecution(execution.id)).status !== "completed") fail(`duplicate step execution was not rejected: ${duplicate.status}`);
+    const stale = await postJson(`/api/productivity/executions/${encodeURIComponent(execution.id)}/steps/0/execute`, {});
+    if (stale.status < 400) fail(`stale step execution was not rejected: ${stale.status}`);
+    const wrongBinding = await postJson("/api/productivity/workflows/builtin-workflow-feature/executions", { threadId: "wrong-thread", workspace: "/tmp/codexpilot-compat-workspace" });
+    if (wrongBinding.status < 400) fail(`incorrect thread binding was accepted: ${wrongBinding.status}`);
+    const invalidCheckpoint = await putJson(`/api/productivity/executions/${encodeURIComponent(execution.id)}/steps/0`, { status: "completed", note: "invalid duplicate confirmation" });
+    if (invalidCheckpoint.status < 400) fail(`invalid checkpoint confirmation was accepted: ${invalidCheckpoint.status}`);
+    const negativeResults = [];
+    for (const scenario of ["FAIL_NATIVE", "UNCERTAIN_NATIVE", "DISCONNECT_NATIVE"]) {
+      const workflowResponse = await postJson("/api/productivity/workflows", { name: `Acceptance ${scenario}`, description: "Disposable negative workflow", steps: [{ title: scenario, instructions: scenario, checkpoint: true }] });
+      if (workflowResponse.status !== 200) fail(`${scenario} workflow creation failed: ${workflowResponse.status}`);
+      const workflowId = workflowResponse.body.id;
+      const executionResponse = await postJson(`/api/productivity/workflows/${encodeURIComponent(workflowId)}/executions`, { threadId: "thread-test", workspace: "/tmp/codexpilot-compat-workspace" });
+      if (executionResponse.status !== 200) fail(`${scenario} workflow execution creation failed: ${executionResponse.status}`);
+      const negativeExecution = executionResponse.body;
+      const dispatch = await postJson(`/api/productivity/executions/${encodeURIComponent(negativeExecution.id)}/steps/0/execute`, {});
+      const expectedDispatchFailure = scenario === "UNCERTAIN_NATIVE" ? dispatch.status >= 400 : dispatch.status === 200;
+      if (!expectedDispatchFailure) fail(`${scenario} dispatch had unexpected status: ${dispatch.status}`);
+      const observed = await waitFor(async () => {
+        const row = await getExecution(negativeExecution.id);
+        return row && (scenario === "FAIL_NATIVE" ? row.status === "failed" : scenario === "UNCERTAIN_NATIVE" ? row.status === "uncertain" : ["running", "uncertain", "interrupted"].includes(row.status)) ? row : false;
+      }, `${scenario} workflow state`);
+      const duplicateNegative = await postJson(`/api/productivity/executions/${encodeURIComponent(negativeExecution.id)}/steps/0/execute`, {});
+      if (duplicateNegative.status < 400) fail(`${scenario} duplicate dispatch was accepted: ${duplicateNegative.status}`);
+      negativeResults.push({ scenario, status: observed.status, duplicateRejected: duplicateNegative.status >= 400 });
+    }
+    record("workflow.negative-scenarios", "PASS", ["duplicate and stale step rejection", "incorrect thread binding rejection", "invalid checkpoint rejection", ...negativeResults.map((result) => `${result.scenario}=${result.status}`), "duplicate negative dispatch rejection"]);
   } finally {
     cdp?.close(); await stop(chrome); await stop(app); await stop(mock); await rm(tmp, { recursive: true, force: true });
   }

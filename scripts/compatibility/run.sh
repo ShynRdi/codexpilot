@@ -55,6 +55,10 @@ if [[ -n "$only_distro" ]]; then
     debian-13-slim|debian-12-slim|debian-11-slim|ubuntu-26.04|ubuntu-24.04|ubuntu-22.04|ubuntu-20.04) ;;
     *) echo "unsupported distribution selection: $only_distro" >&2; exit 2;;
   esac
+  if [[ "$mode" == full || "$mode" == complete ]]; then
+    echo "--mode $mode requires the complete seven-distribution matrix; use --mode binary for one distribution" >&2
+    exit 2
+  fi
 fi
 
 [[ -n "$artifact" ]] || artifact=$(find "$repo/release-artifacts" -maxdepth 1 -type f -name 'codexpilot-v*-linux-x86_64.tar.gz' -print -quit 2>/dev/null || true)
@@ -158,15 +162,15 @@ browser_checks() {
     start_ms=$(date +%s%3N)
     if "$@" >> "$log" 2>&1; then record "$id" browser local "" PASS "$label" true "$start_ms"; else record "$id" browser local "" FAIL "$label failed; see browser.log" true "$start_ms"; failed=1; fi
   }
+  if ! corepack npm --prefix "$repo/web" run typecheck >> "$log" 2>&1 || ! corepack npm --prefix "$repo/web" run build >> "$log" 2>&1; then
+    record browser.build browser local "" FAIL 'typecheck or production build failed; see browser.log' true
+    failed=1
+  else
+    record browser.build browser local "" PASS 'typecheck and production build' true
+  fi
   run_browser_test browser.push 'push regression' corepack npm --prefix "$repo/web" run test:push
   run_browser_test browser.service-worker 'service worker lifecycle' corepack npm --prefix "$repo/web" run test:service-worker
   run_browser_test browser.responsive 'responsive browser matrix' corepack npm --prefix "$repo/web" run test:responsive
-  if ! corepack npm --prefix "$repo/web" run typecheck >> "$log" 2>&1 || ! corepack npm --prefix "$repo/web" run build >> "$log" 2>&1; then
-    record browser.build browser local "" FAIL 'typecheck or production build failed; see browser.log' false
-    failed=1
-  else
-    record browser.build browser local "" PASS 'typecheck and production build' false
-  fi
   ((failed == 0)) || overall=1
 }
 

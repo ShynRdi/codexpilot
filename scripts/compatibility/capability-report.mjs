@@ -9,6 +9,10 @@ const definitionsPath = resolve(value("--definitions", "tests/acceptance/test-de
 const resultsPath = value("--results", "");
 const reportDir = resolve(value("--report-dir", "compatibility-results/capability"));
 const validateOnly = args.includes("--validate-only");
+const expectedSourceCommit = value("--expected-source-commit", "");
+const expectedArtifactSha256 = value("--expected-artifact-sha256", "");
+const expectedRunId = value("--expected-run-id", "");
+const requiredEnvironments = value("--required-environments", "").split(",").map((item) => item.trim()).filter(Boolean);
 const matrix = JSON.parse(await readFile(matrixPath, "utf8"));
 const definitions = JSON.parse(await readFile(definitionsPath, "utf8"));
 if (!Array.isArray(definitions) || definitions.length === 0) throw new Error("executable test definitions are empty");
@@ -28,6 +32,11 @@ for (const row of matrix) {
   if ("status" in row || "evidence" in row) throw new Error(`static acceptance status/evidence is forbidden for ${row.id}`);
   ids.add(row.id);
 }
+const referencedDefinitions = new Set(matrix.flatMap((row) => row.testIds));
+const unreferencedMandatoryDefinitions = definitions
+  .filter((definition) => definition.mandatory && !referencedDefinitions.has(definition.id))
+  .map((definition) => definition.id);
+if (unreferencedMandatoryDefinitions.length) throw new Error(`mandatory executable definitions are not referenced by the capability registry: ${unreferencedMandatoryDefinitions.join(", ")}`);
 if (validateOnly) {
   console.log(JSON.stringify({ validatedCapabilities: matrix.length, validatedTests: definitions.length }));
   process.exit(0);
@@ -38,11 +47,27 @@ const tests = Array.isArray(results.tests) ? results.tests : [];
 const testMap = new Map();
 for (const test of tests) {
   if (typeof test.id !== "string" || !allowed.has(test.status)) throw new Error(`invalid executable result: ${JSON.stringify(test)}`);
+  const definition = definitions.find((candidate) => candidate.id === test.id);
+  if (!definition) throw new Error(`execution result has no registered definition: ${test.id}`);
   if (test.status === "PASS" && (!test.startedAt || !Number.isFinite(test.durationMs) || !Array.isArray(test.assertions) || test.assertions.length === 0)) {
     throw new Error(`PASS result lacks executable evidence metadata: ${test.id}`);
   }
+  if (!test.sourceCommit || !test.runId || !test.environment || typeof test.environment !== "object") {
+    throw new Error(`execution result lacks provenance metadata: ${test.id}`);
+  }
+  if (test.layer && test.layer !== definition.layer) throw new Error(`execution layer mismatch for ${test.id}: ${test.layer} != ${definition.layer}`);
+  if (expectedSourceCommit && test.sourceCommit !== expectedSourceCommit) throw new Error(`stale source revision for ${test.id}`);
+  if (expectedRunId && test.runId !== expectedRunId) throw new Error(`unexpected test run for ${test.id}`);
+  if (expectedArtifactSha256 && test.artifactSha256 !== expectedArtifactSha256) throw new Error(`artifact mismatch for ${test.id}`);
   if (testMap.has(test.id)) throw new Error(`duplicate executable result: ${test.id}`);
   testMap.set(test.id, test);
+}
+if (results.sourceCommit && expectedSourceCommit && results.sourceCommit !== expectedSourceCommit) throw new Error("report source revision does not match expected source revision");
+if (results.artifact?.sha256 && expectedArtifactSha256 && results.artifact.sha256 !== expectedArtifactSha256) throw new Error("report artifact does not match expected artifact");
+for (const environment of requiredEnvironments) {
+  if (!tests.some((test) => test.status === "PASS" && (test.distribution === environment || test.environment?.distribution === environment))) {
+    throw new Error(`required environment evidence is missing: ${environment}`);
+  }
 }
 const statusFor = (row) => {
   if (row.testIds.length === 0) return "NOT_TESTED";
@@ -57,7 +82,8 @@ const statusFor = (row) => {
 };
 const rows = matrix.map((row) => ({ ...row, status: statusFor(row), executions: row.testIds.map((id) => testMap.get(id) || { id, status: "NOT_TESTED", missing: true }) }));
 const counts = Object.fromEntries([...allowed].map((status) => [status, rows.filter((row) => row.status === status).length]));
-const mandatoryFailures = tests.filter((test) => test.mandatory && test.status !== "PASS");
+const mandatoryDefinitions = new Set(definitions.filter((definition) => definition.mandatory).map((definition) => definition.id));
+const mandatoryFailures = tests.filter((test) => mandatoryDefinitions.has(test.id) && test.status !== "PASS");
 const missingMandatory = rows.filter((row) => row.mandatory && row.status !== "PASS");
 const report = { generatedAt: new Date().toISOString(), sourceCommit: results.sourceCommit || null, artifact: results.artifact || null, total: rows.length, counts, mandatoryFailures, missingMandatory: missingMandatory.map((row) => row.id), rows };
 await mkdir(reportDir, { recursive: true });

@@ -29,7 +29,12 @@ preconditions and assertions. `capability-report.mjs` derives capability
 status from actual result files and rejects stale PASS records without
 execution metadata. Missing mandatory evidence and mandatory non-PASS results
 return nonzero. `test-gate.sh` contains negative tests for both conditions and
-for the JUnit failure/skipped distinction.
+for the JUnit failure/skipped distinction. `final-gate.mjs` is the CI release
+gate: it derives mandatory evidence from the executable definition registry,
+requires the candidate manifest and SHA-256 to match every result, requires
+source/run/environment provenance, and requires all seven Linux binary
+environments. It writes the single authoritative report only after all
+mandatory evidence passes.
 
 The packaged browser test verifies the official archive checksum, extracts the
 archive without rebuilding its frontend, starts the packaged Rust executable,
@@ -38,6 +43,12 @@ drives Chromium through pairing, session data and every manual workflow step.
 It observes native-shaped requests and streamed completion events, persists
 operator checkpoints, reloads the browser, restarts the disposable backend,
 and records the result. It is not real model execution evidence.
+
+In CI, the same candidate archive is reused by the unit, installer, binary,
+browser, packaged-backend and packaged-browser jobs. The final gate consumes
+their result artifacts and fails on missing, stale, mismatched or non-PASS
+mandatory evidence. A single-distro selection is intentionally rejected for
+`full` and `complete` modes.
 
 Use separate opt-in infrastructure for real Codex acceptance. Never mount
 production sockets, credentials, CODEX_HOME, databases or sessions. Physical
