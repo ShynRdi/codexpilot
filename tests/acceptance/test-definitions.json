@@ -1,0 +1,18 @@
+[
+  {"id":"backend.auth","layer":"packaged-backend","mandatory":true,"preconditions":["disposable artifact","isolated auth store"],"assertions":["pairing creates a disposable device","protected APIs reject unauthenticated requests","device revocation is enforced"]},
+  {"id":"backend.core","layer":"packaged-backend","mandatory":true,"preconditions":["mock daemon","disposable workspace"],"assertions":["session discovery and history are returned","exact-thread turn reaches the daemon","authenticated WebSocket is accepted and cross-origin access is rejected"]},
+  {"id":"backend.productivity","layer":"packaged-backend","mandatory":true,"preconditions":["SQLite productivity store"],"assertions":["prompt persistence survives API round trip"]},
+  {"id":"unit.security","layer":"unit","mandatory":true,"preconditions":["Rust test toolchain"],"assertions":["security boundaries and validation tests pass"]},
+  {"id":"unit.native","layer":"unit","mandatory":true,"preconditions":["Rust test toolchain"],"assertions":["native request validation and command semantics pass"]},
+  {"id":"unit.telemetry","layer":"unit","mandatory":true,"preconditions":["Rust test toolchain"],"assertions":["telemetry normalization and deduplication tests pass"]},
+  {"id":"unit.productivity","layer":"unit","mandatory":true,"preconditions":["Rust test toolchain"],"assertions":["prompt and workflow state-machine tests pass"]},
+  {"id":"browser.push","layer":"browser-component","mandatory":true,"preconditions":["Chromium"],"assertions":["notification action flow recovers from failures and timeouts"]},
+  {"id":"browser.packaged","layer":"packaged-browser","mandatory":true,"preconditions":["verified release archive","mock daemon","Chromium"],"assertions":["browser uses exact packaged frontend and backend","authenticated shell and native-shaped data render"]},
+  {"id":"browser.service-worker","layer":"browser","mandatory":true,"preconditions":["Chromium Service Worker support"],"assertions":["real worker registers, activates and claims a client"]},
+  {"id":"browser.responsive","layer":"browser","mandatory":true,"preconditions":["Chromium responsive harness"],"assertions":["required viewport matrix has no page overflow"]},
+  {"id":"workflow.packaged","layer":"packaged-browser","mandatory":true,"preconditions":["verified release archive","mock daemon","Chromium"],"assertions":["manual workflow steps dispatch, checkpoint, reload and complete"]},
+  {"id":"browser.workflow-native-request","layer":"packaged-browser","mandatory":true,"preconditions":["mock daemon request log"],"assertions":["packaged backend emits the expected native turn/start request"]},
+  {"id":"workflow.restart-recovery","layer":"packaged-backend","mandatory":true,"preconditions":["disposable backend restart"],"assertions":["workflow data remains available after restart"]},
+  {"id":"installer.lifecycle","layer":"installer","mandatory":true,"preconditions":["release archive and previous archive"],"assertions":["installer lifecycle and rollback checks pass"]},
+  {"id":"binary.matrix","layer":"binary","mandatory":true,"preconditions":["Docker image matrix"],"assertions":["artifact executes in every required distribution"]}
+]

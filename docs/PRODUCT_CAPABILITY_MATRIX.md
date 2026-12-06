@@ -1,20 +1,20 @@
-# Product capability matrix
+# Product capability registry
 
-This is the maintained product inventory for v1.0.1 acceptance. The source of
-truth is [`tests/acceptance/capability-matrix.json`](../tests/acceptance/capability-matrix.json).
-Each row has a stable identifier, source location, user workflow, test entry
-point, evidence class and explicit status. `PARTIAL`, `NOT_TESTED` and
-`OPERATOR_PENDING` are never treated as `PASS`.
+`tests/acceptance/capability-matrix.json` is a requirements registry, not a
+test result. It intentionally contains no manually assigned PASS or evidence
+fields. Executable test definitions live in
+`tests/acceptance/test-definitions.json`.
 
-Generate the machine-readable and human-readable report with:
+Run the executable report only from a completed test run:
 
 ```sh
-scripts/compatibility/capability-report.mjs \
-  --matrix tests/acceptance/capability-matrix.json \
-  --report-dir compatibility-results/capability
+scripts/compatibility/run.sh --mode complete --artifact PATH
 ```
 
-The current inventory contains product routes, CLI surfaces, native controls,
-frontend workflows, release tooling and explicit evidence-boundary rows. Real
-Codex execution requires a separately authenticated disposable native setup;
-the packaged mock-daemon layer is not substituted for it.
+The generated capability JSON, CSV, Markdown and JUnit files derive each
+capability status from the referenced executable test IDs. Missing evidence is
+`NOT_TESTED`; mandatory non-PASS or missing results return nonzero. A failed
+assertion is emitted as a JUnit `<failure>`, never as a skipped case.
+
+Real native Codex execution and physical-device acceptance remain explicit
+optional evidence-boundary rows and are never promoted to PASS by fixtures.

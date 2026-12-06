@@ -22,6 +22,7 @@ async fn main() -> Result<()> {
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             continue;
         };
+        eprintln!("mock_request_method={method}");
         let id = request.get("id").cloned();
         if let Some(id) = id {
             let result = response(method, request.get("params").unwrap_or(&Value::Null));

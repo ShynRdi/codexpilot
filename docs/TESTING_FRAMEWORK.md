@@ -1,26 +1,44 @@
-# Compatibility and integration testing
+# Executable acceptance framework
 
 The maintained entrypoint is:
 
-    scripts/compatibility/run.sh --mode complete --artifact release-artifacts/codexpilot-v1.0.1-linux-x86_64.tar.gz
+```sh
+./scripts/compatibility/run.sh --mode complete --artifact PATH
+```
 
-Available modes:
+Modes:
 
-- binary: seven clean Linux x86_64 containers, with image digest and GLIBC details.
-- installer: fresh, repeat, checksum rejection, upgrade-state and management lifecycle checks.
-- browser: TypeScript, production build, push regression, real Service Worker lifecycle and responsive Chromium checks.
-- backend: the packaged executable against the deterministic version-shaped Unix-socket mock daemon.
-- full: all of the above.
-- complete: all full-mode checks plus the product capability matrix and
-  JSON/CSV/Markdown/JUnit capability reports.
+- `binary`: required Linux distribution matrix; `--distro` selects one known distribution.
+- `installer`: release installer and lifecycle checks.
+- `browser`: existing source-level push, Service Worker and responsive suites.
+- `backend`: actual packaged executable against the deterministic version-matched Unix-socket mock daemon.
+- `unit`: Rust unit/integration tests used as executable capability evidence.
+- `packaged-browser`: exact archive checksum, packaged frontend/backend, Chromium and manual Workflow Engine flow.
+- `full`: binary, installer, browser and packaged backend checks.
+- `complete`: unit, binary, installer, browser, packaged backend, packaged browser and capability reporting.
 
-The runner writes sanitized JSONL, CSV, Markdown and JUnit files. One failed distribution does not stop the remaining matrix. Use --distro for a single distribution and --registry to select an approved image mirror.
+Every run writes `results.jsonl`, `executable-results.json`, CSV, Markdown and
+JUnit reports. Each result includes a stable test ID, source commit, artifact
+SHA-256, environment, timestamp, duration, assertions and status. Supported
+statuses are `PASS`, `FAIL`, `BLOCKED`, `SKIPPED`, `NOT_TESTED` and
+`UNSUPPORTED`.
 
-The backend integration is deliberately synthetic. It validates CodexPilot's actual packaged HTTP/WebSocket/authentication boundary and deterministic protocol handling; it is not evidence of real model execution. Real native acceptance remains opt-in and must use a separate disposable Codex setup. Production sockets, credentials, sessions and device cookies are never mounted.
+`tests/acceptance/capability-matrix.json` is only the requirements registry.
+`tests/acceptance/test-definitions.json` defines executable evidence layers,
+preconditions and assertions. `capability-report.mjs` derives capability
+status from actual result files and rejects stale PASS records without
+execution metadata. Missing mandatory evidence and mandatory non-PASS results
+return nonzero. `test-gate.sh` contains negative tests for both conditions and
+for the JUnit failure/skipped distinction.
 
-The browser checks use the existing frontend suites rather than duplicating their assertions. Network/registry failures are classified separately from application failures.
+The packaged browser test verifies the official archive checksum, extracts the
+archive without rebuilding its frontend, starts the packaged Rust executable,
+connects it to a disposable deterministic mock daemon over a Unix socket, and
+drives Chromium through pairing, session data and every manual workflow step.
+It observes native-shaped requests and streamed completion events, persists
+operator checkpoints, reloads the browser, restarts the disposable backend,
+and records the result. It is not real model execution evidence.
 
-`tests/acceptance/capability-matrix.json` is the stable inventory. Run the
-reporter alone for fast matrix validation, or use `--mode complete` for the
-release operation. The runner does not claim real native Codex execution or
-physical-device acceptance from deterministic fixtures.
+Use separate opt-in infrastructure for real Codex acceptance. Never mount
+production sockets, credentials, CODEX_HOME, databases or sessions. Physical
+device acceptance is operator evidence only.

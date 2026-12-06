@@ -12,6 +12,8 @@ on:
       - docs/COMPATIBILITY_MATRIX.md
       - docs/PORTABLE_BUILD.md
       - docs/TESTING_FRAMEWORK.md
+      - tests/acceptance/**
+      - .github/workflows/**
 
 permissions:
   contents: read
@@ -103,6 +105,13 @@ jobs:
             --mode backend \
             --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
             --report-dir "$RUNNER_TEMP/backend"
+      - name: Run exact packaged browser and workflow acceptance
+        run: |
+          chmod +x scripts/compatibility/*.sh scripts/compatibility/*.mjs scripts/*.sh
+          scripts/compatibility/run.sh \
+            --mode packaged-browser \
+            --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
+            --report-dir "$RUNNER_TEMP/packaged-browser"
       - name: Run browser regression suite
         run: |
           corepack npm --prefix web ci --ignore-scripts
@@ -115,5 +124,7 @@ jobs:
         if: always()
         with:
           name: compatibility-backend-browser
-          path: ${{ runner.temp }}/backend
+          path: |
+            ${{ runner.temp }}/backend
+            ${{ runner.temp }}/packaged-browser
           if-no-files-found: warn
