@@ -174,7 +174,7 @@ assert_old_restored() {
 }
 
 if [[ -z "$previous_version" ]]; then
-  echo "cross-version checks: SKIPPED (provide the published v1.0.0 artifact as arguments 3 and 4)" >&2
+  echo "cross-version checks: SKIPPED (provide a published previous-release artifact and checksum as arguments 3 and 4)" >&2
 else
   # Fresh candidate failure: no current link, release directory or unit may remain.
   fresh="$root/fresh"
@@ -192,7 +192,7 @@ else
   test ! -e "$fresh/home/.config/systemd/user/codexpilot.service"
   unset FAKE_SYSTEMCTL_FAIL
 
-  # Install the real published v1.0.0 artifact into the isolated default layout.
+  # Install the real published previous-release artifact into the isolated default layout.
   export HOME="$home"
   export FAKE_SYSTEMCTL_STATE="$root/systemctl.state"
   export FAKE_EXPECTED_EXECSTART="$prefix/current/codexpilot"
@@ -264,7 +264,7 @@ else
   unset FAKE_CURL_MODE FAKE_CURL_DELAY_CALLS
   test "$(cat "$prefix/current/VERSION")" = "$candidate_version"
 
-  # Successful upgrade from the actual v1.0.0 package to the candidate explicitly restarts the active service.
+  # Successful upgrade from the actual previous-release package to the candidate explicitly restarts the active service.
   install_previous
   reset_log
   install_candidate

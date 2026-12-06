@@ -123,15 +123,16 @@ binary_matrix() {
 }
 
 installer_checks() {
-  local checksums lifecycle_args=() require_previous=0 start_ms
+  local checksums lifecycle_args=() require_previous=0 start_ms previous_label
   start_ms=$(date +%s%3N)
   [[ "$mode" == full || "$mode" == complete ]] && require_previous=1
+  previous_label=${CODEXPILOT_PREVIOUS_VERSION:-v1.0.1}
   checksums=$(dirname "$artifact")/SHA256SUMS
   if [[ ! -f "$checksums" ]]; then record installer.lifecycle installer local "" BLOCKED 'SHA256SUMS missing beside artifact' true "$start_ms"; return; fi
   lifecycle_args=("$artifact" "$checksums")
   if ((require_previous)); then
     if [[ ! -f "${CODEXPILOT_PREVIOUS_ARTIFACT:-}" || ! -f "${CODEXPILOT_PREVIOUS_CHECKSUMS:-}" ]]; then
-      record installer.lifecycle installer local "" BLOCKED 'previous v1.0.0 artifact and checksum are mandatory for this mode' true "$start_ms"
+      record installer.lifecycle installer local "" BLOCKED "previous ${previous_label} artifact and checksum are mandatory for this mode" true "$start_ms"
       return
     fi
     lifecycle_args+=("$CODEXPILOT_PREVIOUS_ARTIFACT" "$CODEXPILOT_PREVIOUS_CHECKSUMS")
