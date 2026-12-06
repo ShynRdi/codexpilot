@@ -21,6 +21,10 @@ cleanup() {
   [[ -n "$mock_pid" ]] && kill "$mock_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   wait "$mock_pid" 2>/dev/null || true
+  if [[ -f "$app_log" ]]; then
+    sed -E 's/(codexpilot_pairing_code=)[0-9a-f]+/\1[redacted]/g' "$app_log" > "$app_log.redacted"
+    mv "$app_log.redacted" "$app_log"
+  fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT

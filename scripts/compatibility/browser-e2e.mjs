@@ -138,6 +138,7 @@ async function main() {
     const evaluate = async (expression) => { const result = await cdp.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "browser evaluation failed"); return result.result?.value; };
     const click = async (text) => evaluate(`(() => { const node = [...document.querySelectorAll('button,a')].find((item) => item.textContent?.trim().includes(${JSON.stringify(text)})); if (!node) return false; node.click(); return true; })()`);
     await waitFor(() => evaluate("Boolean(document.querySelector('.app-shell'))"), "authenticated application shell");
+    await waitFor(() => evaluate("document.body.innerText.includes('Compatibility thread')"), "initial packaged API data");
     const shell = await evaluate("({shell:Boolean(document.querySelector('.app-shell')),paired:document.body.innerText.includes('Your sessions'),api:document.body.innerText.includes('Compatibility thread'),noObject:!document.body.innerText.includes('[object Object]')})");
     if (!shell.shell || !shell.paired || !shell.api || !shell.noObject) fail(`packaged shell assertions failed: ${JSON.stringify(shell)}`);
     record("browser.packaged", "PASS", ["authenticated shell", "real packaged API data", "no object-to-string defect"]);
