@@ -21,15 +21,15 @@ scripts/compatibility/test-gate.sh
 Run the complete suite against an exact release archive with:
 
 ```sh
-scripts/compatibility/run.sh --mode complete --artifact /path/to/codexpilot-v1.0.1-linux-x86_64.tar.gz
+scripts/compatibility/run.sh --mode complete --artifact /path/to/codexpilot-v1.0.2-linux-x86_64.tar.gz
 ```
 
 For complete installer acceptance, provide both the candidate archive and the published previous-release pair:
 
 ```sh
-CODEXPILOT_PREVIOUS_ARTIFACT=/path/to/codexpilot-v1.0.0-linux-x86_64.tar.gz \
-CODEXPILOT_PREVIOUS_CHECKSUMS=/path/to/v1.0.0/SHA256SUMS \
-scripts/compatibility/run.sh --mode complete --artifact /path/to/codexpilot-v1.0.1-linux-x86_64.tar.gz
+CODEXPILOT_PREVIOUS_ARTIFACT=/path/to/codexpilot-v1.0.1-linux-x86_64.tar.gz \
+CODEXPILOT_PREVIOUS_CHECKSUMS=/path/to/v1.0.1/SHA256SUMS \
+scripts/compatibility/run.sh --mode complete --artifact /path/to/codexpilot-v1.0.2-linux-x86_64.tar.gz
 ```
 
 The packaged-browser layer extracts the supplied archive without rebuilding its frontend, starts that packaged Rust executable against a disposable Unix-socket mock daemon, and drives the real application with Chromium. It covers authentication, visible application state, native `turn/start` observation, manual workflow execution, checkpoints, reload persistence and backend restart recovery.
