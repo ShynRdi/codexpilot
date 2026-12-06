@@ -130,7 +130,7 @@ async function main() {
     const cookie = (await readFile(jar, "utf8")).split("\n").find((line) => line.includes("\tcp_auth\t"))?.split("\t").at(-1);
     if (!cookie) fail("disposable browser cookie was not created");
     chrome = spawn("/usr/bin/chromium", ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore"] });
-    const target = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "Chromium CDP target");
+    const target = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "Chromium CDP target", 45_000);
     cdp = new Cdp(target.webSocketDebuggerUrl); await cdp.connect();
     await cdp.command("Network.enable"); await cdp.command("Page.enable"); await cdp.command("Runtime.enable");
     await cdp.command("Network.setCookie", { name: "cp_auth", value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" });
