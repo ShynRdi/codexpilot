@@ -27,7 +27,9 @@ jobs:
       - run: corepack npm --prefix web run test:service-worker
       - run: corepack npm --prefix web run test:responsive
       - name: Validate product capability inventory
-        run: node scripts/compatibility/capability-report.mjs --matrix tests/acceptance/capability-matrix.json --report-dir "$RUNNER_TEMP/capability"
+        run: node scripts/compatibility/capability-report.mjs --matrix tests/acceptance/capability-matrix.json --definitions tests/acceptance/test-definitions.json --validate-only
+      - name: Validate executable acceptance gate behavior
+        run: scripts/compatibility/test-gate.sh
       - run: cargo fmt --all -- --check
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets -- -D warnings

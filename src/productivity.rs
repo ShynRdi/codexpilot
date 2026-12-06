@@ -571,6 +571,8 @@ impl ProductivityStore {
                 .is_some_and(|steps| next_step >= steps.len() as i64)
         {
             "completed"
+        } else if status == "completed" {
+            "ready"
         } else {
             status
         };
@@ -908,6 +910,7 @@ mod tests {
         store
             .update_step(execution_id, 0, "completed", Some("confirmed"))
             .unwrap();
+        assert_eq!(store.list_executions().unwrap()[0]["status"], "ready");
         assert_eq!(store.list_executions().unwrap()[0]["currentStep"], 1);
     }
 }

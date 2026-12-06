@@ -1,22 +1,20 @@
-# Workflow acceptance matrix
+# Workflow acceptance evidence
 
-The complete acceptance operation uses separate evidence layers:
+The manual Workflow Engine is accepted through two layers:
 
-| Layer | Entry point | Evidence boundary |
+| Layer | Entry point | Evidence |
 | --- | --- | --- |
-| Unit/component | `cargo test --locked --all-targets` | Rust logic and persistence only |
-| Protocol contract | `tests/mock_daemon.rs` | Deterministic Codex 0.173.0-shaped messages |
-| Packaged backend | `scripts/compatibility/run.sh --mode backend` | Actual release binary, isolated Unix socket, HTTP/WebSocket/auth boundaries |
-| Browser | `corepack npm --prefix web run test:push`, `test:service-worker`, `test:responsive` | Chromium fixtures and real Service Worker lifecycle |
-| Real native | Opt-in disposable Codex harness | Not run unless independent native authentication is available |
-| Physical device | Operator checklist | Never inferred from browser emulation |
-| Release | `scripts/compatibility/run.sh --mode complete` | Artifact, installer, binary matrix, browser, backend and capability reports |
+| State and durability | `cargo test --all-targets` | Prompt/workflow persistence, exact-thread claims, duplicate protection and checkpoint transitions |
+| Packaged browser | `scripts/compatibility/run.sh --mode packaged-browser --artifact PATH` | Chromium against the exact archive and packaged backend, with the deterministic mock daemon |
 
-The workflow engine is intentionally manual. CRUD, checkpoint durability,
-duplicate-claim rejection and exact-thread safety are covered by Rust and
-packaged-backend tests. Full model-driven workflow execution is classified
-separately from deterministic mock-daemon evidence.
+The packaged browser flow creates/selects the built-in Feature Development
+workflow, binds it to a disposable exact thread, executes every supported
+manual step, observes `turn/start`, receives deterministic streaming and
+completion events, confirms each checkpoint, reloads the browser, restarts the
+isolated backend and verifies completion persistence.
 
-The complete runner emits JSONL, CSV, Markdown and JUnit compatibility reports,
-plus a validated capability report. A `BLOCKED`, `NOT_TESTED`, `UNSUPPORTED` or
-`OPERATOR_PENDING` result remains visible and is not converted to success.
+The non-final confirmation transition is `ready`; only the final step is
+`completed`. This is tested in the Rust productivity test and the browser
+flow. Failures, stale steps, duplicate dispatch and incorrect thread
+ownership remain fail-closed unit/backend scenarios. Autonomous sequencing and
+real model-driven workflow execution are not claimed.
