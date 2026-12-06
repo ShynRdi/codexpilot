@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const [dir, matrixPath] = process.argv.slice(2);
 const matrix = JSON.parse(fs.readFileSync(matrixPath, "utf8"));
 const required = matrix.filter((row) => row.mandatory).map((row) => row.testIds).flat();
-const pass = [...new Set(required)].map((id) => ({ id, status: "PASS", mandatory: true, assertions: ["negative-gate fixture"], detail: "fixture", startedAt: new Date().toISOString(), durationMs: 1, environment: { kind: "negative-test" } }));
+const pass = [...new Set(required)].map((id) => ({ id, status: "PASS", mandatory: true, assertions: ["negative-gate fixture"], detail: "fixture", startedAt: new Date().toISOString(), durationMs: 1, sourceCommit: "negative-test", runId: "negative-gate", environment: { kind: "negative-test" } }));
 fs.writeFileSync(`${dir}/pass.json`, JSON.stringify({ sourceCommit: "negative-test", tests: pass }));
 const fail = pass.map((test) => test.id === "backend.auth" ? { ...test, status: "FAIL", detail: "intentional assertion failure" } : test);
 fs.writeFileSync(`${dir}/fail.json`, JSON.stringify({ sourceCommit: "negative-test", tests: fail }));

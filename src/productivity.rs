@@ -435,12 +435,32 @@ impl ProductivityStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
         let mut statement = connection.prepare("SELECT id,workflow_id,thread_id,workspace,status,current_step,snapshot_json,created_at,updated_at FROM workflow_executions ORDER BY updated_at DESC LIMIT 100")?;
-        let rows = statement
+        let mut rows = statement
             .query_map([], |row| {
                 let snapshot: String = row.get(6)?;
                 Ok(json!({"id": row.get::<_,String>(0)?, "workflowId": row.get::<_,String>(1)?, "threadId": row.get::<_,Option<String>>(2)?, "workspace": row.get::<_,Option<String>>(3)?, "status": row.get::<_,String>(4)?, "currentStep": row.get::<_,i64>(5)?, "snapshot": serde_json::from_str::<Value>(&snapshot).unwrap_or(Value::Null), "createdAt": row.get::<_,i64>(7)?, "updatedAt": row.get::<_,i64>(8)?}))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut checkpoint_statement = connection.prepare(
+            "SELECT step_id,status,turn_id,note,updated_at FROM workflow_checkpoints WHERE execution_id=? ORDER BY updated_at,step_id",
+        )?;
+        for row in &mut rows {
+            let execution_id = row["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("workflow execution id is invalid"))?;
+            let checkpoints = checkpoint_statement
+                .query_map(params![execution_id], |checkpoint| {
+                    Ok(json!({
+                        "stepId": checkpoint.get::<_, String>(0)?,
+                        "status": checkpoint.get::<_, String>(1)?,
+                        "turnId": checkpoint.get::<_, Option<String>>(2)?,
+                        "note": checkpoint.get::<_, Option<String>>(3)?,
+                        "updatedAt": checkpoint.get::<_, i64>(4)?,
+                    }))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            row["checkpoints"] = Value::Array(checkpoints);
+        }
         Ok(Value::Array(rows))
     }
 
@@ -550,14 +570,18 @@ impl ProductivityStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("productivity database lock poisoned"))?;
-        let snapshot_json: String = connection
+        let execution_state: (String, i64, String) = connection
             .query_row(
-                "SELECT snapshot_json FROM workflow_executions WHERE id=?",
+                "SELECT status,current_step,snapshot_json FROM workflow_executions WHERE id=?",
                 params![execution_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("workflow execution not found"))?;
+        let (execution_status, current_step, snapshot_json) = execution_state;
+        if execution_status != "awaiting-operator" || current_step != step {
+            anyhow::bail!("workflow checkpoint is stale or not awaiting operator confirmation");
+        }
         let snapshot: Value = serde_json::from_str(&snapshot_json)?;
         let step_value = snapshot["steps"]
             .as_array()

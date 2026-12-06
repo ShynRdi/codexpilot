@@ -44,10 +44,18 @@ jobs:
           scripts/test-installer.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS
           scripts/test-installer-lifecycle.sh "$artifact" /tmp/codexpilot-release/SHA256SUMS \
             /tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz /tmp/codexpilot-v1.0.0-SHA256SUMS
+          CODEXPILOT_PREVIOUS_ARTIFACT=/tmp/codexpilot-v1.0.0-linux-x86_64.tar.gz \
+          CODEXPILOT_PREVIOUS_CHECKSUMS=/tmp/codexpilot-v1.0.0-SHA256SUMS \
+          scripts/compatibility/run.sh --mode installer --artifact "$artifact" --report-dir "$RUNNER_TEMP/installer"
       - uses: actions/upload-artifact@v4
         with:
           name: codexpilot-portable-candidate
           path: /tmp/codexpilot-release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-installer
+          path: ${{ runner.temp }}/installer
           if-no-files-found: error
 
   binary-matrix:
@@ -101,10 +109,22 @@ jobs:
       - name: Run packaged backend integration
         run: |
           chmod +x scripts/compatibility/*.sh scripts/*.sh
+          artifact="$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)"
+          scripts/compatibility/run.sh \
+            --mode unit \
+            --artifact "$artifact" \
+            --report-dir "$RUNNER_TEMP/unit"
           scripts/compatibility/run.sh \
             --mode backend \
-            --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
+            --artifact "$artifact" \
             --report-dir "$RUNNER_TEMP/backend"
+      - name: Run source browser regression suite
+        run: |
+          artifact="$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)"
+          scripts/compatibility/run.sh \
+            --mode browser \
+            --artifact "$artifact" \
+            --report-dir "$RUNNER_TEMP/browser"
       - name: Run exact packaged browser and workflow acceptance
         run: |
           chmod +x scripts/compatibility/*.sh scripts/compatibility/*.mjs scripts/*.sh
@@ -112,19 +132,46 @@ jobs:
             --mode packaged-browser \
             --artifact "$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)" \
             --report-dir "$RUNNER_TEMP/packaged-browser"
-      - name: Run browser regression suite
-        run: |
-          corepack npm --prefix web ci --ignore-scripts
-          corepack npm --prefix web run typecheck
-          corepack npm --prefix web run build
-          corepack npm --prefix web run test:push
-          corepack npm --prefix web run test:service-worker
-          corepack npm --prefix web run test:responsive
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: compatibility-backend-browser
           path: |
+            ${{ runner.temp }}/unit
             ${{ runner.temp }}/backend
+            ${{ runner.temp }}/browser
             ${{ runner.temp }}/packaged-browser
+          if-no-files-found: warn
+
+  final-acceptance-gate:
+    if: ${{ always() }}
+    needs: [portable-artifact, binary-matrix, backend-and-browser]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: codexpilot-portable-candidate
+          path: /tmp/codexpilot-release
+        continue-on-error: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compatibility-*
+          path: /tmp/acceptance-results
+          merge-multiple: false
+        continue-on-error: true
+      - name: Run authoritative executable acceptance gate
+        run: |
+          chmod +x scripts/compatibility/*.sh scripts/compatibility/*.mjs
+          artifact="$(find /tmp/codexpilot-release -name 'codexpilot-*.tar.gz' -print -quit)"
+          test -n "$artifact"
+          scripts/compatibility/final-gate.mjs \
+            --results-dir /tmp/acceptance-results \
+            --artifact "$artifact" \
+            --output "$RUNNER_TEMP/final-acceptance"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-final-acceptance
+          path: ${{ runner.temp }}/final-acceptance
           if-no-files-found: warn

@@ -1671,9 +1671,36 @@ async fn productivity_execution_start(
     Path(id): Path<String>,
     Json(input): Json<WorkflowExecutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let Some(thread_id) = input.thread_id.as_deref() else {
+        return Err(ApiError::bad_request(
+            "workflow execution requires an exact loaded thread",
+        ));
+    };
+    let loaded = state
+        .client
+        .loaded()
+        .await
+        .map_err(|_| ApiError::bad_request("workflow thread could not be verified"))?;
+    if !loaded.contains(thread_id) {
+        return Err(ApiError::bad_request(
+            "workflow thread is not loaded; refusing cross-thread binding",
+        ));
+    }
+    if let Some(workspace) = input.workspace.as_deref() {
+        let thread = state
+            .client
+            .read(thread_id)
+            .await
+            .map_err(|_| ApiError::bad_request("workflow thread could not be read"))?;
+        if thread["cwd"].as_str() != Some(workspace) {
+            return Err(ApiError::bad_request(
+                "workflow workspace does not match the exact thread",
+            ));
+        }
+    }
     state
         .productivity
-        .start_execution(&id, input.thread_id.as_deref(), input.workspace.as_deref())
+        .start_execution(&id, Some(thread_id), input.workspace.as_deref())
         .map(Json)
         .map_err(|_| ApiError::bad_request("workflow execution cannot be started"))
 }

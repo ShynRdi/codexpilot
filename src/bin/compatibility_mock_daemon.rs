@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process};
 use tokio::net::UnixListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -25,25 +25,62 @@ async fn main() -> Result<()> {
         eprintln!("mock_request_method={method}");
         let id = request.get("id").cloned();
         if let Some(id) = id {
-            let result = response(method, request.get("params").unwrap_or(&Value::Null));
+            let params = request.get("params").unwrap_or(&Value::Null);
+            let mut result = response(method, params);
+            if method == "turn/start" && params_text(params).contains("UNCERTAIN_NATIVE") {
+                result = json!({"turn": {}});
+            }
+            if method == "turn/start" && result["turn"]["id"].is_string() {
+                result["turn"]["id"] = json!(format!(
+                    "turn-test-{}-{}",
+                    process::id(),
+                    id.as_u64().unwrap_or_default()
+                ));
+            }
             ws.send(Message::Text(
                 json!({"id": id, "result": result}).to_string().into(),
             ))
             .await?;
         }
         if method == "turn/start" {
-            let thread = request["params"]["threadId"]
-                .as_str()
-                .unwrap_or("thread-test");
-            let event = json!({"method":"turn/started","params":{"threadId":thread,"turnId":"turn-test","turn":{"id":"turn-test","threadId":thread}}});
+            let params = request.get("params").unwrap_or(&Value::Null);
+            let text = params_text(params);
+            let thread = params["threadId"].as_str().unwrap_or("thread-test");
+            let turn_id = format!(
+                "turn-test-{}-{}",
+                process::id(),
+                request["id"].as_u64().unwrap_or_default()
+            );
+            if text.contains("UNCERTAIN_NATIVE") {
+                continue;
+            }
+            let event = json!({"method":"turn/started","params":{"threadId":thread,"turnId":turn_id,"turn":{"id":turn_id,"threadId":thread}}});
             ws.send(Message::Text(event.to_string().into())).await?;
-            let usage = json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":"turn-test","tokenUsage":{"modelContextWindow":128000,"last":{"inputTokens":3,"outputTokens":2,"cachedInputTokens":0,"cacheWriteInputTokens":0,"reasoningOutputTokens":0,"totalTokens":5},"total":{"inputTokens":3,"outputTokens":2,"cachedInputTokens":0,"cacheWriteInputTokens":0,"reasoningOutputTokens":0,"totalTokens":5}}}});
+            if text.contains("DISCONNECT_NATIVE") {
+                return Ok(());
+            }
+            if text.contains("FAIL_NATIVE") {
+                let failed = json!({"method":"turn/failed","params":{"turn":{"id":turn_id,"threadId":thread,"status":"failed"}}});
+                ws.send(Message::Text(failed.to_string().into())).await?;
+                continue;
+            }
+            let usage = json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn_id,"tokenUsage":{"modelContextWindow":128000,"last":{"inputTokens":3,"outputTokens":2,"cachedInputTokens":0,"cacheWriteInputTokens":0,"reasoningOutputTokens":0,"totalTokens":5},"total":{"inputTokens":3,"outputTokens":2,"cachedInputTokens":0,"cacheWriteInputTokens":0,"reasoningOutputTokens":0,"totalTokens":5}}}});
             ws.send(Message::Text(usage.to_string().into())).await?;
-            let completed = json!({"method":"turn/completed","params":{"turn":{"id":"turn-test","threadId":thread,"status":"completed"}}});
+            let completed = json!({"method":"turn/completed","params":{"turn":{"id":turn_id,"threadId":thread,"status":"completed"}}});
             ws.send(Message::Text(completed.to_string().into())).await?;
         }
     }
     Ok(())
+}
+
+fn params_text(params: &Value) -> String {
+    params["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn response(method: &str, params: &Value) -> Value {

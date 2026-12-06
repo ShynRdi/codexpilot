@@ -55,6 +55,10 @@ if [[ -n "$only_distro" ]]; then
     debian-13-slim|debian-12-slim|debian-11-slim|ubuntu-26.04|ubuntu-24.04|ubuntu-22.04|ubuntu-20.04) ;;
     *) echo "unsupported distribution selection: $only_distro" >&2; exit 2;;
   esac
+  if [[ "$mode" == full || "$mode" == complete ]]; then
+    echo "--mode $mode requires the complete seven-distribution matrix; use --mode binary for one distribution" >&2
+    exit 2
+  fi
 fi
 
 [[ -n "$artifact" ]] || artifact=$(find "$repo/release-artifacts" -maxdepth 1 -type f -name 'codexpilot-v*-linux-x86_64.tar.gz' -print -quit 2>/dev/null || true)
