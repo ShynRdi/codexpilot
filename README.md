@@ -20,7 +20,7 @@ CodexPilot is not affiliated with, endorsed by, or sponsored by OpenAI. You inst
 
 ## Requirements and support
 
-The verified native production target is Debian 13 Linux x86_64 with Codex CLI 0.173.0 and its app-server socket available to the same user. v1.0.1 also validates Linux x86_64 ELF startup across selected Debian and Ubuntu images; that binary evidence is not a native Codex or service-manager support claim. Linux aarch64 is experimental. macOS source builds may be possible, but native runtime and launchd support are not claimed. Windows and WSL are unsupported. See [platform support](docs/PLATFORM_SUPPORT.md) and [the compatibility matrix](docs/COMPATIBILITY_MATRIX.md).
+The verified native production target is Debian 13 Linux x86_64 with Codex CLI 0.173.0 and its app-server socket available to the same user. v1.0.2 also validates Linux x86_64 ELF startup across selected Debian and Ubuntu images; that binary evidence is not a native Codex or service-manager support claim. Linux aarch64 is experimental. macOS source builds may be possible, but native runtime and launchd support are not claimed. Windows and WSL are unsupported. See [platform support](docs/PLATFORM_SUPPORT.md) and [the compatibility matrix](docs/COMPATIBILITY_MATRIX.md).
 
 CodexPilot does not include a Codex subscription or require a second model API key when the native Codex setup does not require one.
 
@@ -31,7 +31,7 @@ CodexPilot does not include a Codex subscription or require a second model API k
 3. Inspect both files, then install locally:
 
 ```sh
-./scripts/install.sh --artifact codexpilot-v1.0.1-linux-x86_64.tar.gz --checksums SHA256SUMS
+./scripts/install.sh --artifact codexpilot-v1.0.2-linux-x86_64.tar.gz --checksums SHA256SUMS
 ```
 
 The installer verifies the checksum, installs under `~/.local/opt/codexpilot`, preserves configuration under `~/.config/codexpilot`, and enables a user-level service unless `--no-service` is supplied. It does not execute a remote script.
@@ -76,7 +76,7 @@ Codex 0.173.0 does not provide enough guarantees for daemon-wide unloaded-sessio
 - [Backup and restore](docs/BACKUP_RESTORE.md)
 - [Development and testing](docs/DEVELOPMENT.md)
 - [Platform support](docs/PLATFORM_SUPPORT.md)
-- [Release notes](docs/RELEASE_NOTES_v1.0.1.md)
+- [Release notes](docs/RELEASE_NOTES_v1.0.2.md)
 - [Compatibility matrix](docs/COMPATIBILITY_MATRIX.md)
 - [Testing framework](docs/TESTING_FRAMEWORK.md)
 

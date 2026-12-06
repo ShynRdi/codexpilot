@@ -137,6 +137,14 @@ async function main() {
     await cdp.command("Page.navigate", { url: base });
     const evaluate = async (expression) => { const result = await cdp.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "browser evaluation failed"); return result.result?.value; };
     const click = async (text) => evaluate(`(() => { const node = [...document.querySelectorAll('button,a')].find((item) => item.textContent?.trim().includes(${JSON.stringify(text)})); if (!node) return false; node.click(); return true; })()`);
+    const openWorkflowScreen = async (label) => {
+      await cdp.command("Page.reload", { ignoreCache: true });
+      await waitFor(() => evaluate("Boolean(document.querySelector('.app-shell'))"), `${label} application shell`);
+      await click("More");
+      await waitFor(() => evaluate("Boolean(document.querySelector('.more-card'))"), `${label} More screen`);
+      await click("Workflows");
+      await waitFor(() => evaluate("Boolean(document.querySelector('.workflow-list-item'))"), `${label} workflow screen`);
+    };
     const browserFetch = async (path, options = {}) => evaluate(`(async()=>{const response=await fetch(${JSON.stringify(path)},${JSON.stringify(options)});const text=await response.text();let body=null;try{body=JSON.parse(text)}catch{}return {status:response.status,body}})()`);
     const getExecution = async (id) => {
       const response = await browserFetch("/api/productivity/executions");
@@ -166,6 +174,10 @@ async function main() {
       const completed = await waitFor(async () => { const rows = await evaluate("(async()=>await (await fetch('/api/productivity/executions')).json())()"); const row = rows.find((item) => item.id === execution.id); return row && (row.currentStep > index || ["awaiting-operator", "completed"].includes(row.status)) ? row : false; }, `workflow step ${index} native completion`);
       if (!["awaiting-operator", "ready", "completed"].includes(completed.status)) fail(`workflow step ${index} did not reconcile native completion`);
       if (completed.status === "awaiting-operator") {
+        // Native completion is reconciled by the backend event path. Reload the
+        // workflow screen before asserting the operator control so this check
+        // never relies on stale React state.
+        await openWorkflowScreen(`workflow step ${index} checkpoint`);
         await waitFor(() => evaluate(`Boolean([...document.querySelectorAll('.workflow-step')][${index}]?.textContent?.includes('Confirm'))`), `workflow step ${index} confirmation`);
         if (!await evaluate(`(() => { const row=[...document.querySelectorAll('.workflow-step')][${index}]; const button=[...row.querySelectorAll('button')].find((item)=>item.textContent.includes('Confirm')); if(!button)return false; button.click(); return true; })()`)) fail(`workflow step ${index} confirmation control missing`);
       }
