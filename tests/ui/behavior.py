@@ -250,6 +250,7 @@ def home(page):
 def open_session(page, name="UI test alpha"):
     page.locator(".session-row-card, .session-card-large").filter(has_text=name).first.click()
     expect(page.locator(".conversation-screen")).to_be_visible()
+    expect(page.locator(".message-row, .error-banner, .conversation-empty").first).to_be_visible(timeout=10000)
     expect(page.locator(".loading-card")).to_have_count(0, timeout=10000)
 
 
@@ -340,6 +341,7 @@ def scroll_preservation(page, f):
     expect(page.get_by_role("button", name="Latest", exact=True)).to_be_visible()
     f.event(A, "item/agentMessage/delta", {"threadId": A, "delta": "LIVE_SCROLL_MARKER"})
     expect(page.get_by_text("LIVE_SCROLL_MARKER", exact=True)).to_be_attached()
+    page.wait_for_timeout(300)
     require(scroll_info(page)["top"] < 20, "Incoming delta stole the user's reading position")
 
 
@@ -454,6 +456,10 @@ def steer_interrupt(page, f):
     require(len(calls) == 1 and calls[0]["path"] == f"/api/sessions/{A}/turns/fixture-active-turn/steer"
             and calls[0]["body"] == {"text": "FIXTURE_STEER"}, "Steer did not target exact turn")
     page.get_by_role("button", name="Interrupt", exact=True).click()
+    for _ in range(30):
+        if f.posts("/interrupt"):
+            break
+        page.wait_for_timeout(100)
     require(len(f.posts("/interrupt")) == 1
             and f.posts("/interrupt")[0]["path"] == f"/api/sessions/{A}/turns/fixture-active-turn/interrupt",
             "Interrupt did not target exact turn")
@@ -537,7 +543,7 @@ def approval_readonly(page, f):
 def nav(page, f):
     home(page)
     for name in ("Projects", "Activity", "Usage", "More", "Home"):
-        page.get_by_role("button", name=name, exact=True).filter(visible=True).first.click()
+        page.get_by_role("button", name=re.compile(r"^" + name + r"\b")).filter(visible=True).first.click()
         expect(page.locator(".screen")).to_be_visible()
         geometry(page)
     require(not f.posts(), "Read-only navigation emitted mutations")
