@@ -8,14 +8,17 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
     sync::{broadcast, mpsc, oneshot},
     time::{interval, timeout, MissedTickBehavior},
 };
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
+pub mod agent;
 pub mod commands;
+pub mod connection;
+pub mod platform;
 pub mod telemetry;
+pub mod transport;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_PAGE_COUNT: usize = 1_000;
@@ -83,7 +86,7 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(path: &Path) -> Result<Self> {
-        let stream = timeout(DEADLINE, UnixStream::connect(path)).await??;
+        let stream = timeout(DEADLINE, transport::connect(path)).await??;
         let (mut ws, _) = timeout(DEADLINE, client_async("ws://localhost/", stream)).await??;
         let (tx, mut rx) = mpsc::channel::<Command>(32);
         let (events, _) = broadcast::channel::<Value>(1024);

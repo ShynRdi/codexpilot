@@ -32,7 +32,8 @@ use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use codexpilot::{
-    commands, relevant_event,
+    agent::AgentRegistry,
+    commands, connection, platform, relevant_event,
     telemetry::{RateLimitResponse, TelemetryStore},
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
@@ -72,6 +73,8 @@ struct AppState {
     telemetry: Arc<TelemetryStore>,
     productivity: Arc<ProductivityStore>,
     push: Arc<PushSender>,
+    agents: AgentRegistry,
+    connections: connection::ConnectionSnapshot,
 }
 
 struct AttachmentStore {
@@ -643,6 +646,12 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         telemetry,
         productivity,
         push,
+        agents: AgentRegistry::codex(CODEX_PROTOCOL_VERSION),
+        connections: connection::snapshot(
+            options.bind,
+            options.tls_cert.is_some(),
+            options.secure_cookies,
+        ),
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -690,6 +699,8 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/push/test", post(test_push))
         .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
+        .route("/agents", get(agents))
+        .route("/connections", get(connections))
         .route("/models", get(models))
         .route("/usage", get(usage))
         .route("/telemetry", get(telemetry))
@@ -817,6 +828,14 @@ async fn capabilities() -> Json<Value> {
         "offlineResume": {"supported": true, "scope": "explicit exact-thread resume on this authenticated daemon connection", "limitations": ["No implicit resume", "No daemon-wide ownership lock", "Uncertain outcomes require reconciliation"]},
         "remoteApproval": {"supported": true, "scope": "command and file approvals originating on this CodexPilot daemon connection", "limitations": ["Permission requests are display-only", "Requests owned by another client are not answerable", "Disconnect fails closed"]}
     }))
+}
+
+async fn agents(State(state): State<AppState>) -> Json<Value> {
+    Json(state.agents.snapshot())
+}
+
+async fn connections(State(state): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(&state.connections).unwrap_or_else(|_| json!({})))
 }
 
 async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
@@ -3013,11 +3032,7 @@ fn valid_push_keys(keys: &PushKeys) -> bool {
 }
 
 fn default_config_path() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("XDG_CONFIG_HOME or HOME required")?;
-    Ok(base.join("codexpilot/config.json"))
+    platform::default_config_path()
 }
 
 fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use codexpilot::{is_server_request, relevant_event, Client};
+use codexpilot::{is_server_request, platform, relevant_event, Client};
 use serde_json::Value;
 use std::{
     fs,
@@ -87,13 +87,7 @@ async fn main() -> Result<()> {
     }
     let path = match args.socket {
         Some(path) => path,
-        None => {
-            let home = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
-                .context("HOME or CODEX_HOME required")?;
-            home.join("app-server-control/app-server-control.sock")
-        }
+        None => platform::default_native_endpoint()?,
     };
     let client = Client::connect(&path)
         .await
@@ -242,6 +236,12 @@ async fn doctor() -> Result<()> {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    if let Ok(snapshot) = platform::snapshot() {
+        println!("service manager: {}", snapshot.service_manager);
+        println!("native transport: {}", snapshot.native_transport);
+        println!("config directory: {}", snapshot.paths.config_dir.display());
+        println!("data directory: {}", snapshot.paths.data_dir.display());
+    }
     println!("codexpilot: {}", env!("CARGO_PKG_VERSION"));
     println!(
         "codex: {}",
@@ -310,10 +310,7 @@ async fn command_status(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-        .map(|p| p.join("codexpilot/config.json"))
+    platform::default_config_path().ok()
 }
 
 fn safe_permissions(path: &Path) -> bool {
