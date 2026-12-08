@@ -15,6 +15,9 @@ metadata, reproducible commands and evidence classifications.
 - Existing release inventory was inspected; v1.0.0 and the v1.0.2 main line are
   published/verified according to the repository release documents. No release
   action was taken.
+- Review handoff: draft dependent PR #21,
+  `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
+  references issue #20. It is intentionally not merged.
 - Phase 00 artifacts were persisted in the repository: this ledger, the master
   roadmap section, platform/agent/connection/design/acceptance matrices, and
   the architecture extension.
