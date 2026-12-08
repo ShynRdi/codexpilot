@@ -49,9 +49,13 @@ of the matrix. Missing browser installations are BLOCKED, never PASS.
 
 report.json and report.md contain per-case outcomes, duration, viewport, engine,
 frontend fingerprint, artifact hash when available, and failure screenshots.
-Expected baseline defects may make this test-only branch red. Do not suppress
-them; correct the product in a subsequent focused change and prove the same
-assertions pass.
+The immutable published v1.0.2 frontend was intentionally run as a baseline in
+the PR #19 investigation (artifact SHA-256
+`c44cbf3153beb82708589128176cdd35210b221f8f5e004349c862f5acb51ca5`); that
+run exposed the conversation-order, scroll, context, command-palette,
+navigation, focus and short-landscape defects. The corrected checked-out
+frontend must pass the same assertions. Do not suppress a baseline failure or
+replace it with a weaker assertion.
 
 The fixture supplies descending native-shaped history because src/lib.rs
 requests sortDirection=desc. The visible chronological order and Latest
@@ -64,6 +68,7 @@ navigation, and focus/target size.
 This is not a replacement for existing packaged backend/browser integration,
 security checks, real service-worker tests, actual native Codex acceptance,
 or physical iPhone/PWA tests. A shortened viewport approximates keyboard
-space but does not open a real iOS keyboard. Screenshots are failure evidence,
-not a human-approved golden-image baseline. Accessibility checks are limited
+space but does not open a real iOS keyboard. CI captures deterministic synthetic
+screenshots for every executed case; they are review evidence, not an
+automatically approved golden-image baseline. Accessibility checks are limited
 to selected focus and geometry assertions, not a complete WCAG audit.

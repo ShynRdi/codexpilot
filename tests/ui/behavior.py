@@ -321,7 +321,8 @@ def chronology(page, f):
 def latest(page, f):
     home(page)
     open_session(page)
-    page.locator(".message-scroll").evaluate("e => e.scrollTop = 0")
+    page.locator(".message-scroll").evaluate("e => { e.scrollTop = 0; e.dispatchEvent(new Event('scroll', {bubbles: true})); }")
+    page.wait_for_timeout(100)
     expect(page.get_by_role("button", name="Latest", exact=True)).to_be_visible()
     page.get_by_role("button", name="Latest", exact=True).click()
     for _ in range(30):
@@ -337,12 +338,18 @@ def scroll_preservation(page, f):
     home(page)
     open_session(page)
     wait_socket(page, f)
-    page.locator(".message-scroll").evaluate("e => e.scrollTop = 0")
+    page.locator(".message-scroll").evaluate("e => { e.scrollTop = 0; e.dispatchEvent(new Event('scroll', {bubbles: true})); }")
+    page.wait_for_timeout(100)
     expect(page.get_by_role("button", name="Latest", exact=True)).to_be_visible()
+    # Playwright may scroll an overlaid control into view while asserting it;
+    # establish the user's reading position immediately before the live event.
+    page.locator(".message-scroll").evaluate("e => { e.scrollTop = 0; e.dispatchEvent(new Event('scroll', {bubbles: true})); }")
+    page.wait_for_timeout(100)
     f.event(A, "item/agentMessage/delta", {"threadId": A, "delta": "LIVE_SCROLL_MARKER"})
     expect(page.get_by_text("LIVE_SCROLL_MARKER", exact=True)).to_be_attached()
     page.wait_for_timeout(300)
-    require(scroll_info(page)["top"] < 20, "Incoming delta stole the user's reading position")
+    info = scroll_info(page)
+    require(info["top"] < 20, f"Incoming delta stole the user's reading position: {info}")
 
 
 def model(page, f):

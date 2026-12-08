@@ -38,7 +38,7 @@ jobs:
       - name: Run independent behavior scenarios
         run: |
           python -m py_compile tests/ui/behavior.py
-          python tests/ui/behavior.py --dist web/dist --browser ${{ matrix.browser }} --output "$RUNNER_TEMP/ui-report"
+          python tests/ui/behavior.py --dist web/dist --browser ${{ matrix.browser }} --screenshots --output "$RUNNER_TEMP/ui-report"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
