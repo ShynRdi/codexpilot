@@ -12,6 +12,8 @@ pub struct UniversalStore {
     connection: Arc<Mutex<Connection>>,
 }
 
+type PermissionRecord = (String, String, Value, Value, i64);
+
 impl UniversalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let connection = Connection::open(path).context("open universal session database")?;
@@ -242,6 +244,69 @@ impl UniversalStore {
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
         connection.execute("UPDATE turns SET state=?1,native_turn_id=COALESCE(?2,native_turn_id),finished_at=CASE WHEN ?1 IN ('completed','failed','cancelled','unknown_outcome') THEN ?3 ELSE finished_at END WHERE id=?4", params![state, native_turn_id, now(), turn_id])?;
         Ok(())
+    }
+
+    pub fn add_permission(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        runtime_generation: &str,
+        native_request_id: &Value,
+        options: &Value,
+        expires_at: i64,
+    ) -> Result<Value> {
+        let id = opaque_id()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        connection.execute(
+            "INSERT INTO pending_permissions(id,session_id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
+            params![id, session_id, turn_id, runtime_generation, serde_json::to_string(native_request_id)?, serde_json::to_string(options)?, now(), expires_at],
+        )?;
+        connection.execute(
+            "UPDATE turns SET state='awaiting_permission' WHERE id=?1 AND state='running'",
+            params![turn_id],
+        )?;
+        Ok(
+            serde_json::json!({"id":id,"sessionId":session_id,"turnId":turn_id,"runtimeGeneration":runtime_generation,"nativeRequestId":native_request_id,"options":options,"state":"pending","expiresAt":expires_at}),
+        )
+    }
+
+    pub fn permissions(&self, session_id: &str) -> Result<Vec<Value>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
+        let rows = statement.query_map(params![session_id], |row| {
+            let request: String = row.get(3)?;
+            let options: String = row.get(4)?;
+            Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"sessionId":session_id,"turnId":row.get::<_,String>(1)?,"runtimeGeneration":row.get::<_,String>(2)?,"nativeRequestId":serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),"options":serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),"state":row.get::<_,String>(5)?,"createdAt":row.get::<_,i64>(6)?,"expiresAt":row.get::<_,i64>(7)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn consume_permission(
+        &self,
+        session_id: &str,
+        permission_id: &str,
+    ) -> Result<Option<PermissionRecord>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        let row = transaction.query_row("SELECT turn_id,runtime_generation,native_request_id_json,options_json,expires_at FROM pending_permissions WHERE id=?1 AND session_id=?2 AND state='pending'", params![permission_id, session_id], |row| {
+            let request: String = row.get(2)?;
+            let options: String = row.get(3)?;
+            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),row.get::<_,i64>(4)?))
+        }).optional()?;
+        if row.is_some() {
+            transaction.execute("UPDATE pending_permissions SET state='consumed' WHERE id=?1 AND session_id=?2 AND state='pending'", params![permission_id, session_id])?;
+        }
+        transaction.commit()?;
+        Ok(row)
     }
 
     pub fn append_event(

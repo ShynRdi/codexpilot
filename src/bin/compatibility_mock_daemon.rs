@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};

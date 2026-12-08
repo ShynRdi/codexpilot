@@ -521,6 +521,15 @@ struct V2TurnRequest {
     attachments: Vec<Value>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2PermissionDecision {
+    runtime_generation: String,
+    option_id: Option<String>,
+    #[serde(default)]
+    cancel: bool,
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct V2PageQuery {
     limit: Option<usize>,
@@ -951,6 +960,11 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/v2/sessions/{id}/messages", get(v2_messages))
         .route("/v2/sessions/{id}/turns", post(v2_create_turn))
         .route("/v2/sessions/{id}/events", get(v2_events_ws))
+        .route("/v2/sessions/{id}/permissions", get(v2_permissions))
+        .route(
+            "/v2/sessions/{id}/permissions/{permission}",
+            post(v2_permission_decision),
+        )
         .route(
             "/v2/sessions/{id}/turns/{turn}/cancel",
             post(v2_cancel_turn),
@@ -1272,6 +1286,7 @@ async fn v2_create_turn(
     let text = body.text;
     let thread_id = runtime_identity.2.clone();
     let provider_id = runtime_identity.0.clone();
+    let runtime_generation = random_hex(16).map_err(|_| ApiError::backend())?;
     let acp_runtime = if provider_id == "codex" {
         None
     } else {
@@ -1298,7 +1313,21 @@ async fn v2_create_turn(
     };
     let session_id = id.clone();
     let turn_for_task = turn_id.clone();
+    let permission_store = Arc::clone(&state.universal);
+    let permission_runtime = acp_runtime.clone();
+    let permission_session = session_id.clone();
+    let permission_turn = turn_for_task.clone();
+    let permission_generation = runtime_generation.clone();
     tokio::spawn(async move {
+        let monitor = permission_runtime.map(|runtime| {
+            tokio::spawn(watch_acp_permissions(
+                runtime,
+                permission_store,
+                permission_session,
+                permission_turn,
+                permission_generation,
+            ))
+        });
         let result = if let Some(runtime) = acp_runtime {
             runtime.prompt(&thread_id, &text).await
         } else if let Some(client) = native {
@@ -1326,8 +1355,141 @@ async fn v2_create_turn(
                     store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload);
             }
         }
+        if let Some(monitor) = monitor {
+            monitor.abort();
+        }
     });
     Ok((StatusCode::ACCEPTED, Json(turn)))
+}
+
+async fn watch_acp_permissions(
+    runtime: ManagedAcpRuntime,
+    store: Arc<UniversalStore>,
+    session_id: String,
+    turn_id: String,
+    runtime_generation: String,
+) {
+    let mut events = runtime.events();
+    while let Ok(event) = events.recv().await {
+        if event["method"] != "acp/request"
+            || event["params"]["nativeMethod"] != "session/request_permission"
+        {
+            continue;
+        }
+        let params = event["params"]["params"].clone();
+        let request_id = event["params"]["requestId"].clone();
+        let options = params["options"].clone();
+        if !request_id.is_string() && !request_id.is_i64() && !request_id.is_u64() {
+            continue;
+        }
+        let Ok(permission) = store.add_permission(
+            &session_id,
+            &turn_id,
+            &runtime_generation,
+            &request_id,
+            &options,
+            unix_now().saturating_add(600),
+        ) else {
+            continue;
+        };
+        let _ = store.append_event(
+            &session_id,
+            Some(&turn_id),
+            "permission.requested",
+            &permission,
+        );
+    }
+}
+
+async fn v2_permissions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .is_none()
+    {
+        return Err(session_not_found());
+    }
+    Ok(Json(
+        json!({"items": state.universal.permissions(&id).map_err(|_| ApiError::backend())?}),
+    ))
+}
+
+async fn v2_permission_decision(
+    State(state): State<AppState>,
+    Path((id, permission)): Path<(String, String)>,
+    Json(body): Json<V2PermissionDecision>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((turn_id, generation, request_id, options, expires_at)) = state
+        .universal
+        .consume_permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::bad_request(
+            "permission is stale, unknown, or already resolved",
+        ));
+    };
+    if generation != body.runtime_generation || expires_at < unix_now() {
+        return Err(ApiError::bad_request(
+            "permission runtime generation or expiration does not match",
+        ));
+    }
+    let outcome = if body.cancel {
+        json!({"outcome":{"outcome":"cancelled"}})
+    } else {
+        let Some(option_id) = body.option_id.as_deref() else {
+            return Err(ApiError::bad_request("optionId or cancel is required"));
+        };
+        let offered = options
+            .as_array()
+            .is_some_and(|values| values.iter().any(|option| option["optionId"] == option_id));
+        if !offered {
+            return Err(ApiError::bad_request(
+                "optionId was not offered by the agent",
+            ));
+        }
+        json!({"outcome":{"outcome":"selected","optionId":option_id}})
+    };
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let runtime = state
+        .acp
+        .runtime(&SessionIdentity {
+            provider_id: provider,
+            instance_id: instance,
+            native_session_id: native,
+        })
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    runtime
+        .respond(request_id, outcome.clone())
+        .await
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .update_turn(&turn_id, "running", None)
+        .map_err(|_| ApiError::backend())?;
+    let resolved = json!({"permissionId":permission,"turnId":turn_id,"outcome":outcome["outcome"]});
+    state
+        .universal
+        .append_event(
+            &id,
+            resolved["turnId"].as_str(),
+            "permission.resolved",
+            &resolved,
+        )
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(resolved))
 }
 
 async fn v2_resume_session(
