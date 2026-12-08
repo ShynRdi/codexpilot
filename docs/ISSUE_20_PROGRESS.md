@@ -28,7 +28,7 @@ metadata, reproducible commands and evidence classifications.
 | U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` now performs local ZIP checksum verification and staged rollback-safe replacement; PowerShell execution and service lifecycle remain untested. |
 | U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Authenticated `/api/connections` exposes a read-only provider registry; no public provider login/exposure is automated. |
 | U04 | IN PROGRESS | Existing exact Codex thread identity/routing is preserved. Authenticated `/api/agents` now exposes provider, instance and capability metadata with explicit unsupported controls; additional adapters are not claimed. |
-| U05 | NOT STARTED | No ACP claim until negotiated, bounded protocol tests exist. |
+| U05 | IN PROGRESS | Existing JSON-RPC transport now uses a 4 MiB bounded frame encoder/parser, method-size validation and exact protocol negotiation helpers with unit tests. No additional-agent ACP support is claimed until a compatible native agent is tested. |
 | U06 | BLOCKED/PENDING | Additional agent accounts, binaries, protocol terms and native runners are prerequisites. |
 | U07 | IN PROGRESS | PR #19 Chromium fixture is preserved. WebKit/Firefox/physical device screenshot evidence remains separate. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
