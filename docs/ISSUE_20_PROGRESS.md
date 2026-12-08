@@ -18,6 +18,8 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
+- Latest pushed implementation head: `10d1910` (`feature/issue-20-universal-codexpilot`);
+  PR #21 remains open, draft, mergeable and based on PR #19's branch.
 - Phase 00 artifacts were persisted in the repository: this ledger, the master
   roadmap section, platform/agent/connection/design/acceptance matrices, and
   the architecture extension.
@@ -56,16 +58,22 @@ metadata, reproducible commands and evidence classifications.
 - CLI setup smoke: PASS for `setup --provider tailscale-serve`, `connect status` and `connect doctor` using an isolated temporary configuration.
 - PowerShell installer execution: NOT_TESTED locally (`pwsh` is unavailable); deterministic fixture is queued in the native Windows workflow.
 - Local Playwright screenshot run: BLOCKED locally (`python3` has no `playwright` module); CI installs Playwright 1.57 with Chromium/WebKit/Firefox.
+- `cargo audit --no-fetch --stale`: PASS with one existing allowed unmaintained warning
+  (`rustls-pemfile` RUSTSEC-2025-0134; no fixed upgrade available).
+- `cargo deny check`: NOT_COMPLETED because the sandbox cannot acquire the global
+  advisory cache lock; npm audit is similarly NOT_COMPLETED because the registry is
+  unavailable from this environment.
 - Focused post-change Rust checks: PASS, 25 library and 21 server tests; Clippy
   PASS. Consolidated Phase 0/1 verification is PASS.
 
 ## Current release-gate disposition
 
 The implementation branch is reviewable and test-clean for the Linux baseline,
-but it is not a Universal CodexPilot 2.0 release candidate. Native macOS,
-Windows, WSL2 and ARM64 runners; PowerShell execution; real third-party agent
-adapters; provider-specific connection lifecycle tests; WebKit/Firefox and
-physical device evidence; and explicit owner release authorization remain open.
+but it is not a Universal CodexPilot 2.0 release candidate. The native matrix,
+PowerShell, and browser workflows are currently queued on GitHub and therefore
+are not yet evidence. WSL2 and physical-device evidence, real third-party
+authenticated agent sessions, provider credentials/lifecycle acceptance, and
+explicit owner release authorization remain open.
 
 ## Safety boundaries
 
