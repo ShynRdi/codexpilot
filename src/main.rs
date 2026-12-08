@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod server;
 
@@ -643,7 +643,7 @@ async fn print_pairing_code(rotate: bool, qr: bool, svg_path: Option<&Path>) -> 
 async fn local_pairing_request(method: &str) -> Result<Value> {
     #[cfg(unix)]
     {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
         let path = std::env::var_os("CODEXPILOT_CONFIG")
             .map(PathBuf::from)

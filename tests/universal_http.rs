@@ -43,7 +43,7 @@ async fn local_pairing_code(config: &Path) -> Result<String> {
 }
 
 async fn wait_for_health(client: &reqwest::Client, base: &str) -> Result<()> {
-    for _ in 0..100 {
+    for _ in 0..600 {
         if client
             .get(format!("{base}/healthz"))
             .send()

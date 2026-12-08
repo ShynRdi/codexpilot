@@ -35,7 +35,7 @@ $expected = Get-Content -LiteralPath $checksumPath | ForEach-Object {
 if ($null -eq $expected -or @($expected).Count -ne 1) {
     Fail "checksum manifest does not contain $artifactName"
 }
-$expectedHash = ([string]$expected[0]).ToLowerInvariant()
+$expectedHash = ([string]$expected).ToLowerInvariant()
 $actualHash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actualHash -ne $expectedHash) {
     Fail "checksum mismatch; refusing installation"
