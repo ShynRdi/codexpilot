@@ -123,6 +123,13 @@ fn spawn_local_management(auth: Arc<AuthState>) {
     let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else {
         return;
     };
+    // `from_std` requires a nonblocking descriptor. Keeping this conversion
+    // explicit also ensures the local management endpoint never blocks the
+    // Tokio executor while pairing requests are handled.
+    if listener.set_nonblocking(true).is_err() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     let listener = UnixListener::from_std(listener).ok();
     let Some(listener) = listener else { return };
@@ -414,6 +421,18 @@ impl AcpManager {
             .get(identity)
             .cloned()
             .context("managed ACP runtime generation is unavailable")
+    }
+
+    fn remove_disconnected(&self, identity: &SessionIdentity) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(identity);
+        }
+        if let Ok(mut generations) = self.runtime_generations.lock() {
+            generations.remove(identity);
+        }
+        if let Ok(mut reservations) = self.reservations.lock() {
+            reservations.remove(identity);
+        }
     }
 
     fn runtime(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
@@ -1489,6 +1508,8 @@ async fn v2_create_session(
         .map_err(|_| ApiError::backend())?;
     spawn_acp_ingestion(
         runtime,
+        Arc::clone(&state.acp),
+        runtime_identity.clone(),
         Arc::clone(&state.universal),
         state.universal_events.clone(),
         session_id.to_owned(),
@@ -1657,8 +1678,11 @@ async fn v2_create_turn(
     Ok((StatusCode::ACCEPTED, Json(turn)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_acp_ingestion(
     runtime: ManagedAcpRuntime,
+    manager: Arc<AcpManager>,
+    identity: SessionIdentity,
     store: Arc<UniversalStore>,
     event_tx: broadcast::Sender<Value>,
     session_id: String,
@@ -1668,6 +1692,10 @@ fn spawn_acp_ingestion(
     tokio::spawn(async move {
         let mut events = runtime.events();
         while let Ok(event) = events.recv().await {
+            if event["method"] == "acp/disconnected" {
+                manager.remove_disconnected(&identity);
+                let _ = store.update_session_state(&session_id, "disconnected");
+            }
             if let Some(normalized) = session_events::normalize_acp(&event) {
                 if normalized
                     .native_session_id
@@ -1912,6 +1940,8 @@ async fn v2_resume_session(
     publish_universal_event(&state, &id, sequence);
     spawn_acp_ingestion(
         runtime,
+        Arc::clone(&state.acp),
+        identity.clone(),
         Arc::clone(&state.universal),
         state.universal_events.clone(),
         id.clone(),
@@ -2109,6 +2139,25 @@ async fn v2_events_ws(
                 break;
             }
             let page_len = page.len();
+            if let Some(first_sequence) = page[0]["sequence"].as_i64() {
+                if first_sequence > cursor.saturating_add(1) {
+                    let gap = session_events::envelope(
+                        &session_id,
+                        None,
+                        cursor.saturating_add(1),
+                        "event.gap",
+                        json!({"after":cursor,"availableFrom":first_sequence}),
+                        unix_now(),
+                    );
+                    if socket
+                        .send(Message::Text(gap.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
             for event in page {
                 let sequence = event["sequence"].as_i64().unwrap_or(cursor);
                 if sequence > high_water {
@@ -2127,21 +2176,38 @@ async fn v2_events_ws(
                 break;
             }
         }
-        while let Ok(event) = live.recv().await {
-            if event["sessionId"] != json!(session_id) {
-                continue;
-            }
-            let sequence = event["sequence"].as_i64().unwrap_or_default();
-            if sequence <= cursor {
-                continue;
-            }
-            cursor = sequence;
-            if socket
-                .send(Message::Text(event.to_string().into()))
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            match live.recv().await {
+                Ok(event) => {
+                    if event["sessionId"] != json!(session_id) {
+                        continue;
+                    }
+                    let sequence = event["sequence"].as_i64().unwrap_or_default();
+                    if sequence <= cursor {
+                        continue;
+                    }
+                    cursor = sequence;
+                    if socket
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let gap = session_events::envelope(
+                        &session_id,
+                        None,
+                        cursor.saturating_add(1),
+                        "event.gap",
+                        json!({"after":cursor,"reload":"snapshot"}),
+                        unix_now(),
+                    );
+                    let _ = socket.send(Message::Text(gap.to_string().into())).await;
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }))

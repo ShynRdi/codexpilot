@@ -18,12 +18,12 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head: `480d9d4`
-  (`feature/issue-20-universal-codexpilot`); it includes the prior `f327b1f`
-  runtime/UI slice and the Windows fixture correction. The current slice extends
-  exact multi-provider routing, configured-root enforcement, v2 pagination,
-  close-state persistence, permission validation and Agent Monitor instance
-  selection.
+- Latest pushed implementation head before this verification fix: `f49130e`
+  (`feature/issue-20-universal-codexpilot`); it includes the CI/startup fixes,
+  legacy ACP mutation closure, durable turn/session coordinator, normalized ACP
+  event journal and replay, capability-aware ACP resume, restricted local
+  pairing management with QR output, unified ACP conversation controllers, and
+  the interactive setup ownership guard.
   PR #21 remains open, draft, mergeable and based on PR #19's branch.
 - Phase 00 artifacts were persisted in the repository: this ledger, the master
   roadmap section, platform/agent/connection/design/acceptance matrices, and
@@ -41,13 +41,13 @@ metadata, reproducible commands and evidence classifications.
 | Phase | Status | Evidence / limitation |
 | --- | --- | --- |
 | U00 | PASS | Repository and GitHub audit recorded above; architecture artifacts present. |
-| U01 | IN PROGRESS | `platform` and `transport` modules centralize application paths, endpoint override, service-manager metadata and Unix/named-pipe target seams. `.github/workflows/native-platform.yml` now requests native Linux/macOS/Windows x86_64 and ARM64 hosted runners, builds release binaries and executes them; hosted evidence is still pending. |
+| U01 | IN PROGRESS | Windows transport fixture and ACP timing race fixes are committed; Linux/macOS/Windows x86_64 and ARM64 jobs execute compiled targets in workflow configuration. Latest hosted evidence still needs refresh after `f49130e`. |
 | U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement; `scripts/test-installer.ps1` now covers fresh/repeat/checksum/rollback cases, but PowerShell execution remains pending on a Windows runner. |
-| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. `codexpilot setup`, `connect status`, `connect doctor`, explicit `connect start/stop`, `pair --new` and `pair --qr` are implemented with secret-free persisted connection setup and allow-listed provider commands. Real provider credentials/login and public exposure remain untested. |
-| U04 | IN PROGRESS | Exact provider/instance/session identity is represented by `SessionRouter` and the managed server registry. The current slice routes configured ACP providers by exact instance, reserves per-session capacity, and rejects unconfigured instances; native Codex routing remains unchanged. |
-| U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime now negotiates, creates/loads sessions, prompts, streams notifications and permission requests, cancels and fails pending work on disconnect. Deterministic executable fixture and two-provider isolation integration tests pass. Configured workspace roots are now enforced before spawn. Backpressure and real third-party acceptance remain open. |
+| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Setup is interactive or flag-driven; QR uses `qrcode 0.14.1`, an HTTPS fragment, and a restricted Unix management socket. Windows named-pipe ACL management and real provider credentials remain open. |
+| U04 | IN PROGRESS | Exact provider/instance/session identity is represented by `SessionRouter`, `AcpManager`, durable creation reservations and `TurnCoordinator`. Legacy ACP prompt/cancel/close/create mutations return structured HTTP 410; native Codex v2 mutations return 422 `NATIVE_V2_NOT_SUPPORTED` and v1 semantics remain unchanged. |
+| U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime negotiates, creates/loads sessions, prompts, streams notifications and permissions, cancels and fails pending work on disconnect. Durable v2 migration adds atomic active-turn uniqueness, request idempotency, creation operations, monotonic event counters, normalized replay, snapshots and explicit resume/load. Real third-party acceptance remains open. |
 | U06 | IN PROGRESS | OpenCode, GitHub Copilot CLI and Gemini CLI now have fixed documented ACP launch arguments; generic ACP is operator-configurable, Claude remains explicitly non-ACP/unsupported, and unverified providers remain disabled. Real authenticated execution is not tested without disposable accounts. |
-| U07 | IN PROGRESS | Agent Monitor now selects an exact configured ACP instance, creates a durable v2 session, submits prompts, displays streamed events and cancels exact sessions; Connectivity reads configured provider state. Existing PR #19 behavior suite is expanded with agent/connectivity navigation. CI runs Chromium/WebKit/Firefox; local screenshot execution is blocked because Python Playwright is not installed. |
+| U07 | IN PROGRESS | Shared Codex/ACP controller types, unified session catalog, primary ACP Conversation, permission cards and safe fragment pairing UI are committed. Agent Monitor no longer exposes a legacy managed prompt/cancel mini-chat. Local Firefox matrix passes; Chromium sandbox and WebKit `libwoff2dec.so.1.0.2` are environment blockers for local evidence. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |
 
@@ -59,10 +59,20 @@ metadata, reproducible commands and evidence classifications.
   the default sandbox alone cannot bind their disposable sockets (`EPERM`).
 - Frontend typecheck/build: PASS after the ACP/server/UI milestone.
 - Managed ACP integration: PASS, `cargo test --locked --test acp_runtime -- --nocapture` (2 tests).
-- Current full Rust acceptance after the multi-provider slice: PASS with elevated
-  disposable-socket permission — 31 library tests, 21 server tests, 2 ACP
-  fixture tests and 7 mock-daemon tests; `cargo clippy --locked --all-targets
-  -- -D warnings`: PASS.
+- Current full Rust acceptance after the management-socket and Windows-fixture
+  fixes: PASS with elevated disposable-socket permission — 34 library tests,
+  21 server tests, 2 ACP fixture tests and 7 mock-daemon tests;
+  `cargo clippy --locked --all-targets -- -D warnings`: PASS.
+- Packaged no-Codex startup fixture: PASS (`scripts/test-no-codex-startup.sh`).
+- Hosted PR #21 run `48125240217`: Linux x86_64/ARM64, macOS x86_64/ARM64,
+  packaging, security, release and Linux portability checks PASS; the browser
+  jobs PASS on Chromium, Firefox and WebKit. The Windows x86_64/ARM64 jobs
+  failed only in `tests/windows_transport.rs` because the fixture required a
+  timeout even when Windows returned an immediate non-retryable pipe error;
+  the fixture now accepts either documented bounded behavior and rejects a
+  successful second client. The two packaged startup test jobs failed because
+  `UnixListener::from_std` received a blocking descriptor; the management
+  listener now explicitly sets nonblocking before conversion.
 - Current frontend acceptance after Agent Monitor v2 wiring:
   `corepack npm --prefix web run typecheck`: PASS; Vite production build:
   PASS.
@@ -77,6 +87,11 @@ metadata, reproducible commands and evidence classifications.
 - PowerShell installer execution: NOT_TESTED locally (`pwsh` is unavailable); deterministic fixture is queued in the native Windows workflow.
 - Local Playwright 1.57.0 screenshot run: 304 PASS, 0 FAIL, 1 BLOCKED;
   WebKit could not launch because the host lacks `libwoff2dec.so.1.0.2`.
+- Post-UI-change Firefox matrix: 152 PASS, 0 FAIL, 2 BLOCKED; the blocked
+  startup entries are local Chromium sandbox and WebKit host-library failures
+  from the multi-browser invocation. The Firefox screenshot/report set is in
+  `/tmp/codexpilot-ui-final` and was visually inspected for the mobile
+  conversation layout.
 - `cargo audit --no-fetch --stale`: PASS with one existing allowed unmaintained warning
   (`rustls-pemfile` RUSTSEC-2025-0134; no fixed upgrade available).
 - `cargo deny check`: NOT_COMPLETED because the sandbox cannot acquire the global

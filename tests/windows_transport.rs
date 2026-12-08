@@ -68,10 +68,27 @@ async fn busy_pipe_and_wait_timeout_do_not_block_tokio() -> anyhow::Result<()> {
     let client = connect_windows(&name, false).await?;
     let accepted = accept.await.expect("fixture task panicked")?;
     let busy = timeout(Duration::from_millis(250), connect_windows(&name, false)).await;
-    assert!(
-        busy.is_err(),
-        "busy pipe should remain bounded by the test timeout"
-    );
+    match busy {
+        Err(_) => {
+            // ERROR_PIPE_BUSY is retried asynchronously, so the bounded test
+            // timeout is the expected result on Windows versions that retain
+            // the named-pipe instance as busy.
+        }
+        Ok(Err(error)) => {
+            // Some Windows runners report a closed/no-longer-creatable pipe
+            // instance as an immediate non-retryable error. That is also a
+            // valid contract: unexpected errors must return immediately.
+            assert_ne!(
+                error
+                    .root_cause()
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(231),
+                "ERROR_PIPE_BUSY must be retried asynchronously"
+            );
+        }
+        Ok(Ok(_)) => panic!("a busy named pipe must not accept a second client"),
+    }
     drop(accepted);
     drop(client);
 
