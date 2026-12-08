@@ -1,0 +1,47 @@
+name: UI behavior regression
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'tests/ui/**'
+      - '.github/workflows/ui-behavior.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit, firefox]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build checked-out frontend
+        run: |
+          corepack npm --prefix web ci --ignore-scripts
+          corepack npm --prefix web run build
+      - name: Install isolated test browser
+        run: |
+          python -m pip install playwright==1.57.0
+          python -m playwright install --with-deps ${{ matrix.browser }}
+      - name: Run independent behavior scenarios
+        run: |
+          python -m py_compile tests/ui/behavior.py
+          python tests/ui/behavior.py --dist web/dist --browser ${{ matrix.browser }} --screenshots --output "$RUNNER_TEMP/ui-report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-behavior-${{ matrix.browser }}
+          path: ${{ runner.temp }}/ui-report
+          if-no-files-found: warn
