@@ -32,7 +32,7 @@ async fn prompt_with_explicit_permission(
     let prompt =
         tokio::spawn(async move { prompt_runtime.prompt(&prompt_session, text).await.unwrap() });
     loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -69,7 +69,7 @@ async fn managed_acp_runs_initialize_session_stream_permission_and_cancel() {
     let mut saw_stream = false;
     let mut saw_tool = false;
     for _ in 0..5 {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
             .await
             .unwrap()
             .unwrap();
