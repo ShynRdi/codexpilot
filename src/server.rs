@@ -109,7 +109,8 @@ impl NativeProvider {
 
 #[derive(Clone)]
 struct AcpManager {
-    provider: Option<ManagedAcpProvider>,
+    providers: Arc<HashMap<String, ManagedAcpProvider>>,
+    workspace_roots: Arc<HashMap<String, Vec<PathBuf>>>,
     sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
     reservations: Arc<Mutex<HashMap<SessionIdentity, Reservation>>>,
     capacity: Arc<SessionCapacity>,
@@ -120,27 +121,41 @@ impl AcpManager {
         if path.exists() {
             let config = codexpilot::agent::load_config(path)?;
             let current = std::env::current_dir()?;
-            let provider = config
+            let mut providers = HashMap::new();
+            let mut workspace_roots = HashMap::new();
+            for value in config
                 .providers
                 .into_iter()
-                .find(|value| value.enabled && value.protocol == "acp")
-                .map(|value| {
-                    let cwd = value
+                .filter(|value| value.enabled && value.protocol == "acp")
+            {
+                let cwd = value
+                    .workspace_roots
+                    .first()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| current.clone());
+                let provider = ManagedAcpProvider::from_configured(&value, cwd)?;
+                workspace_roots.insert(
+                    value.instance_id.clone(),
+                    value
                         .workspace_roots
-                        .first()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| current.clone());
-                    ManagedAcpProvider::from_configured(&value, cwd)
-                })
-                .transpose()?;
-            return Ok(Self::with_provider(provider));
+                        .into_iter()
+                        .filter_map(|root| fs::canonicalize(root).ok())
+                        .collect(),
+                );
+                providers.insert(value.instance_id, provider);
+            }
+            return Ok(Self::with_providers(providers, workspace_roots));
         }
         Self::from_env()
     }
 
-    fn with_provider(provider: Option<ManagedAcpProvider>) -> Self {
+    fn with_providers(
+        providers: HashMap<String, ManagedAcpProvider>,
+        workspace_roots: HashMap<String, Vec<PathBuf>>,
+    ) -> Self {
         Self {
-            provider,
+            providers: Arc::new(providers),
+            workspace_roots: Arc::new(workspace_roots),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashMap::new())),
             capacity: Arc::new(SessionCapacity::new(SessionCapacity::DEFAULT_LIMIT)),
@@ -149,7 +164,7 @@ impl AcpManager {
 
     fn from_env() -> Result<Self> {
         let Some(executable) = std::env::var_os("CODEXPILOT_ACP_EXECUTABLE") else {
-            return Ok(Self::with_provider(None));
+            return Ok(Self::with_providers(HashMap::new(), HashMap::new()));
         };
         let provider_id =
             std::env::var("CODEXPILOT_ACP_PROVIDER").unwrap_or_else(|_| "custom-acp".to_owned());
@@ -170,11 +185,26 @@ impl AcpManager {
             provider.config.instance_id = instance_id.to_string_lossy().into_owned();
         }
         provider.config.validate()?;
-        Ok(Self::with_provider(Some(provider)))
+        let instance_id = provider.config.instance_id.clone();
+        let cwd = provider.config.cwd.clone();
+        Ok(Self::with_providers(
+            HashMap::from([(instance_id.clone(), provider)]),
+            HashMap::from([(instance_id, vec![cwd])]),
+        ))
     }
 
     fn snapshot(&self) -> Value {
-        let provider = self.provider.as_ref().map(|value| value.descriptor());
+        let providers = self
+            .providers
+            .values()
+            .map(|value| {
+                json!({
+                    "provider": value.descriptor(),
+                    "instance": value.instances().into_iter().next(),
+                    "workspaceRoots": self.workspace_roots.get(&value.config.instance_id).cloned().unwrap_or_default(),
+                })
+            })
+            .collect::<Vec<_>>();
         let sessions = self
             .sessions
             .lock()
@@ -191,18 +221,45 @@ impl AcpManager {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        json!({"configured": self.provider.is_some(), "provider": provider, "sessions": sessions})
+        json!({"configured": !providers.is_empty(), "providers": providers, "sessions": sessions, "capacity": {"active": sessions.len(), "limit": SessionCapacity::DEFAULT_LIMIT}})
     }
 
-    async fn create_session(&self, cwd: &FsPath) -> Result<SessionIdentity> {
+    fn validate_workspace(&self, instance_id: &str, cwd: &FsPath) -> Result<()> {
+        let roots = self
+            .workspace_roots
+            .get(instance_id)
+            .context("no workspace roots are configured for this agent instance")?;
+        if roots.is_empty() || !roots.iter().any(|root| cwd.starts_with(root)) {
+            bail!("workspace is outside the configured roots for this agent instance")
+        }
+        Ok(())
+    }
+
+    fn has_provider(&self, instance_id: &str) -> bool {
+        self.providers.contains_key(instance_id)
+    }
+
+    async fn create_session(
+        &self,
+        instance_id: Option<&str>,
+        cwd: &FsPath,
+    ) -> Result<SessionIdentity> {
+        let provider = match instance_id {
+            Some(id) => self
+                .providers
+                .get(id)
+                .context("exact managed ACP instance is not configured")?,
+            None => self
+                .providers
+                .values()
+                .next()
+                .context("no managed ACP provider is configured")?,
+        };
+        self.validate_workspace(&provider.config.instance_id, cwd)?;
         let reservation = self
             .capacity
             .reserve()
             .context("managed ACP session limit reached; close an existing session first")?;
-        let provider = self
-            .provider
-            .as_ref()
-            .context("no managed ACP provider is configured")?;
         let runtime = provider.connect().await?;
         let native_session_id = runtime.new_session(cwd).await?;
         let identity = runtime.identity(&native_session_id)?;
@@ -1128,11 +1185,23 @@ async fn v2_sessions(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let sessions = state
         .universal
-        .list_sessions(query.limit.unwrap_or(50), query.cursor.as_deref())
+        .list_sessions(limit, query.cursor.as_deref())
         .map_err(|_| ApiError::backend())?;
-    Ok(Json(json!({"items": sessions, "nextCursor": Value::Null})))
+    let next_cursor = if sessions.len() == limit {
+        sessions.last().and_then(|session| {
+            Some(format!(
+                "{}:{}",
+                session["updatedAt"].as_i64()?,
+                session["id"].as_str()?
+            ))
+        })
+    } else {
+        None
+    };
+    Ok(Json(json!({"items": sessions, "nextCursor": next_cursor})))
 }
 
 async fn v2_create_session(
@@ -1168,9 +1237,23 @@ async fn v2_create_session(
                 "native-json-rpc".to_owned(),
             )
         } else {
+            if !state.acp.has_provider(&body.instance_id) {
+                return Err(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "agent instance is not configured",
+                    code: None,
+                    retryable: false,
+                });
+            }
+            state
+                .acp
+                .validate_workspace(&body.instance_id, FsPath::new(&workspace))
+                .map_err(|_| {
+                    ApiError::bad_request("workspace is outside the configured agent roots")
+                })?;
             let identity = state
                 .acp
-                .create_session(FsPath::new(&workspace))
+                .create_session(Some(&body.instance_id), FsPath::new(&workspace))
                 .await
                 .map_err(|_| ApiError::backend())?;
             if identity.instance_id != body.instance_id {
@@ -1190,10 +1273,12 @@ async fn v2_create_session(
         .universal
         .register_instance(&body.instance_id, &provider_id, &display_name, &protocol)
         .map_err(|_| ApiError::backend())?;
-    let session = state
+    let mut session = state
         .universal
         .create_session(&body.instance_id, &native_session_id, &workspace)
         .map_err(|_| ApiError::conflict("session identity already exists"))?;
+    session["providerId"] = json!(provider_id);
+    session["protocol"] = json!(protocol);
     let session_id = session["id"].as_str().ok_or_else(ApiError::backend)?;
     state
         .universal
@@ -1423,9 +1508,9 @@ async fn v2_permission_decision(
     Path((id, permission)): Path<(String, String)>,
     Json(body): Json<V2PermissionDecision>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some((turn_id, generation, request_id, options, expires_at)) = state
+    let Some((_pending_turn_id, generation, _pending_request_id, options, expires_at)) = state
         .universal
-        .consume_permission(&id, &permission)
+        .permission(&id, &permission)
         .map_err(|_| ApiError::backend())?
     else {
         return Err(ApiError::bad_request(
@@ -1452,6 +1537,13 @@ async fn v2_permission_decision(
             ));
         }
         json!({"outcome":{"outcome":"selected","optionId":option_id}})
+    };
+    let Some((turn_id, _generation, request_id, _options, _expires_at)) = state
+        .universal
+        .consume_permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("permission was already resolved"));
     };
     let (provider, instance, native) = state
         .universal
@@ -1527,6 +1619,10 @@ async fn v2_close_session(
     state
         .universal
         .append_event(&id, None, "session.updated", &json!({"state":"closed"}))
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .update_session_state(&id, "closed")
         .map_err(|_| ApiError::backend())?;
     Ok(Json(json!({"closed": true, "id": id})))
 }
@@ -1650,7 +1746,7 @@ async fn acp_create_session(
     }
     let identity = state
         .acp
-        .create_session(cwd)
+        .create_session(None, cwd)
         .await
         .map_err(|_| ApiError::backend())?;
     Ok(Json(json!({

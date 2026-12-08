@@ -18,7 +18,11 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head: `10d1910` (`feature/issue-20-universal-codexpilot`);
+- Latest pushed implementation head before this sprint slice: `b6782ca`
+  (`feature/issue-20-universal-codexpilot`); the current local slice extends
+  exact multi-provider routing, configured-root enforcement, v2 pagination,
+  close-state persistence, permission validation and Agent Monitor instance
+  selection.
   PR #21 remains open, draft, mergeable and based on PR #19's branch.
 - Phase 00 artifacts were persisted in the repository: this ledger, the master
   roadmap section, platform/agent/connection/design/acceptance matrices, and
@@ -39,10 +43,10 @@ metadata, reproducible commands and evidence classifications.
 | U01 | IN PROGRESS | `platform` and `transport` modules centralize application paths, endpoint override, service-manager metadata and Unix/named-pipe target seams. `.github/workflows/native-platform.yml` now requests native Linux/macOS/Windows x86_64 and ARM64 hosted runners, builds release binaries and executes them; hosted evidence is still pending. |
 | U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement; `scripts/test-installer.ps1` now covers fresh/repeat/checksum/rollback cases, but PowerShell execution remains pending on a Windows runner. |
 | U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. `codexpilot setup`, `connect status`, `connect doctor`, explicit `connect start/stop`, `pair --new` and `pair --qr` are implemented with secret-free persisted connection setup and allow-listed provider commands. Real provider credentials/login and public exposure remain untested. |
-| U04 | IN PROGRESS | Exact provider/instance/session identity is now represented by `SessionRouter`; authenticated server routes create, prompt, cancel and stream managed ACP sessions without cross-provider fallback. Native Codex routing remains unchanged. |
-| U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime now negotiates, creates/loads sessions, prompts, streams notifications and permission requests, cancels and fails pending work on disconnect. Deterministic executable fixture and two-provider isolation integration tests pass. Backpressure and real third-party acceptance remain open. |
+| U04 | IN PROGRESS | Exact provider/instance/session identity is represented by `SessionRouter` and the managed server registry. The current slice routes configured ACP providers by exact instance, reserves per-session capacity, and rejects unconfigured instances; native Codex routing remains unchanged. |
+| U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime now negotiates, creates/loads sessions, prompts, streams notifications and permission requests, cancels and fails pending work on disconnect. Deterministic executable fixture and two-provider isolation integration tests pass. Configured workspace roots are now enforced before spawn. Backpressure and real third-party acceptance remain open. |
 | U06 | IN PROGRESS | OpenCode, GitHub Copilot CLI and Gemini CLI now have fixed documented ACP launch arguments; generic ACP is operator-configurable, Claude remains explicitly non-ACP/unsupported, and unverified providers remain disabled. Real authenticated execution is not tested without disposable accounts. |
-| U07 | IN PROGRESS | Agent Monitor now launches configured ACP sessions, submits prompts, displays streamed events and cancels exact sessions; Connectivity reads configured provider state. Existing PR #19 behavior suite is expanded with agent/connectivity navigation. CI runs Chromium/WebKit/Firefox; local screenshot execution is blocked because Python Playwright is not installed. |
+| U07 | IN PROGRESS | Agent Monitor now selects an exact configured ACP instance, creates a durable v2 session, submits prompts, displays streamed events and cancels exact sessions; Connectivity reads configured provider state. Existing PR #19 behavior suite is expanded with agent/connectivity navigation. CI runs Chromium/WebKit/Firefox; local screenshot execution is blocked because Python Playwright is not installed. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |
 
@@ -54,6 +58,13 @@ metadata, reproducible commands and evidence classifications.
   the default sandbox alone cannot bind their disposable sockets (`EPERM`).
 - Frontend typecheck/build: PASS after the ACP/server/UI milestone.
 - Managed ACP integration: PASS, `cargo test --locked --test acp_runtime -- --nocapture` (2 tests).
+- Current full Rust acceptance after the multi-provider slice: PASS with elevated
+  disposable-socket permission — 31 library tests, 21 server tests, 2 ACP
+  fixture tests and 7 mock-daemon tests; `cargo clippy --locked --all-targets
+  -- -D warnings`: PASS.
+- Current frontend acceptance after Agent Monitor v2 wiring:
+  `corepack npm --prefix web run typecheck`: PASS; Vite production build:
+  PASS.
 - Rust all-target compile and Clippy: PASS after the ACP server/runtime milestone.
 - CLI setup smoke: PASS for `setup --provider tailscale-serve`, `connect status` and `connect doctor` using an isolated temporary configuration.
 - PowerShell installer execution: NOT_TESTED locally (`pwsh` is unavailable); deterministic fixture is queued in the native Windows workflow.

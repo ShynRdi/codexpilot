@@ -147,6 +147,18 @@ impl UniversalStore {
         json_session(&connection, id)
     }
 
+    pub fn update_session_state(&self, id: &str, state: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let changed = connection.execute(
+            "UPDATE sessions SET state=?1,updated_at=?2,archived_at=CASE WHEN ?1='archived' THEN ?2 ELSE archived_at END WHERE id=?3",
+            params![state, now(), id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn list_sessions(&self, limit: usize, cursor: Option<&str>) -> Result<Vec<Value>> {
         let connection = self
             .connection
@@ -307,6 +319,25 @@ impl UniversalStore {
         }
         transaction.commit()?;
         Ok(row)
+    }
+
+    pub fn permission(
+        &self,
+        session_id: &str,
+        permission_id: &str,
+    ) -> Result<Option<PermissionRecord>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        connection
+            .query_row("SELECT turn_id,runtime_generation,native_request_id_json,options_json,expires_at FROM pending_permissions WHERE id=?1 AND session_id=?2 AND state='pending'", params![permission_id, session_id], |row| {
+                let request: String = row.get(2)?;
+                let options: String = row.get(3)?;
+                Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),row.get::<_,i64>(4)?))
+            })
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn append_event(
