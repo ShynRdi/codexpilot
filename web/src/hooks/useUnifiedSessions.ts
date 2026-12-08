@@ -1,34 +1,67 @@
-import { useCallback, useEffect, useState } from "react";
-import { sessionKey, SessionRef } from "../lib/sessionTypes";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { sessionKey, Json, SessionRef } from "../lib/sessionTypes";
 
-type Json = Record<string, any>;
+type ProviderState = { loading: boolean; error: string; loaded: boolean };
+const emptyProviderState: ProviderState = { loading: false, error: "", loaded: false };
+
+function value(value: unknown): string { return typeof value === "string" || typeof value === "number" ? String(value) : ""; }
+function asRecord(value: unknown): Json { return value && typeof value === "object" && !Array.isArray(value) ? value as Json : {}; }
+function messageOf(error: unknown, fallback: string) { return error instanceof Error ? error.message : fallback; }
+
+async function getJson(path: string, signal: AbortSignal): Promise<Json> {
+  const response = await fetch(path, { credentials: "include", signal });
+  const payload: unknown = await response.json().catch(() => ({}));
+  if (!response.ok) { const body = asRecord(payload); const detail = asRecord(body.error); throw new Error(value(detail.message ?? body.error) || `Request failed (${response.status})`); }
+  return asRecord(payload);
+}
+
+function codexSessions(data: Json): SessionRef[] {
+  const result: SessionRef[] = [];
+  const workspaces = asRecord(data.workspaces);
+  Object.entries(workspaces).forEach(([workspace, rows]) => {
+    if (!Array.isArray(rows)) return;
+    rows.forEach((raw) => { const row = asRecord(raw); const thread = asRecord(row.thread); const native = value(thread.id); if (native) result.push({ key: sessionKey("codex", "codex", "local-daemon", native), source: "codex", providerId: "codex", instanceId: "local-daemon", nativeSessionId: native, workspace, title: value(thread.name) || undefined }); });
+  });
+  return result;
+}
+
+function acpSessions(data: Json): SessionRef[] {
+  const items = Array.isArray(data.items) ? data.items : [];
+  return items.map((raw) => { const row = asRecord(raw); const providerId = value(row.providerId); const instanceId = value(row.instanceId); const nativeSessionId = value(row.nativeSessionId); return { key: sessionKey("acp", providerId, instanceId, nativeSessionId), source: "acp" as const, providerId, instanceId, nativeSessionId, internalSessionId: value(row.id), workspace: value(row.workspace), title: value(row.title) || undefined, state: value(row.state) || undefined }; }).filter((session) => session.internalSessionId && session.providerId && session.instanceId && session.nativeSessionId);
+}
+
+async function allAcpSessions(signal: AbortSignal): Promise<SessionRef[]> {
+  const result: SessionRef[] = []; let cursor = ""; let pages = 0;
+  do {
+    const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
+    const data = await getJson(`/api/v2/sessions?limit=100${suffix}`, signal);
+    result.push(...acpSessions(data));
+    const next = value(data.nextCursor); cursor = next; pages += 1;
+    if (pages >= 100 && cursor) throw new Error("Session catalog pagination exceeded its safety bound");
+  } while (cursor);
+  return result;
+}
 
 export function useUnifiedSessions(authorized: boolean) {
   const [sessions, setSessions] = useState<SessionRef[]>([]);
   const [loading, setLoading] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
+  const [providerStates, setProviderStates] = useState<{ codex: ProviderState; acp: ProviderState }>({ codex: emptyProviderState, acp: emptyProviderState });
+  const requestRef = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
     if (!authorized) return;
+    requestRef.current?.abort();
+    const abort = new AbortController(); requestRef.current = abort;
     setLoading(true);
-    const [codex, acp] = await Promise.allSettled([
-      fetch("/api/sessions", { credentials: "include" }).then((response) => response.json()),
-      fetch("/api/v2/sessions?limit=100", { credentials: "include" }).then((response) => response.json()),
-    ]);
-    const next: SessionRef[] = [];
-    const nextErrors: string[] = [];
-    if (codex.status === "fulfilled") {
-      for (const [workspace, rows] of Object.entries(codex.value.workspaces || {})) for (const row of rows as Json[]) {
-        const native = String(row.thread?.id || "");
-        if (native) next.push({ key: sessionKey("codex", "codex", "local-daemon", native), source: "codex", providerId: "codex", instanceId: "local-daemon", nativeSessionId: native, workspace, title: row.thread?.name });
-      }
-    } else nextErrors.push("Native Codex sessions could not be loaded");
-    if (acp.status === "fulfilled") for (const row of (acp.value.items || []) as Json[]) {
-      next.push({ key: sessionKey("acp", String(row.providerId || ""), String(row.instanceId || ""), String(row.nativeSessionId || "")), source: "acp", providerId: String(row.providerId || ""), instanceId: String(row.instanceId || ""), nativeSessionId: String(row.nativeSessionId || ""), internalSessionId: String(row.id), workspace: String(row.workspace || ""), title: row.title, state: row.state });
-    }
-    else nextErrors.push("Managed ACP sessions could not be loaded");
-    setSessions(next); setErrors(nextErrors); setLoading(false);
+    setProviderStates((current) => ({ codex: { ...current.codex, loading: true, error: "" }, acp: { ...current.acp, loading: true, error: "" } }));
+    const [codexResult, acpResult] = await Promise.allSettled([getJson("/api/sessions", abort.signal), allAcpSessions(abort.signal)]);
+    if (abort.signal.aborted) return;
+    const next = new Map<string, SessionRef>(); const nextErrors: string[] = [];
+    let codexState: ProviderState; let acpState: ProviderState;
+    if (codexResult.status === "fulfilled") { codexState = { loading: false, error: "", loaded: true }; codexSessions(codexResult.value).forEach((session) => next.set(session.key, session)); } else { codexState = { loading: false, error: messageOf(codexResult.reason, "Native Codex sessions could not be loaded"), loaded: false }; nextErrors.push("Native Codex sessions could not be loaded"); }
+    if (acpResult.status === "fulfilled") { acpState = { loading: false, error: "", loaded: true }; acpResult.value.forEach((session) => next.set(session.key, session)); } else { acpState = { loading: false, error: messageOf(acpResult.reason, "Managed ACP sessions could not be loaded"), loaded: false }; nextErrors.push("Managed ACP sessions could not be loaded"); }
+    setSessions([...next.values()]); setErrors(nextErrors); setProviderStates({ codex: codexState, acp: acpState }); setLoading(false);
   }, [authorized]);
-  useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 10000); return () => window.clearInterval(timer); }, [refresh]);
-  return { sessions, loading, errors, refresh };
+  useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 10000); return () => { window.clearInterval(timer); requestRef.current?.abort(); }; }, [refresh]);
+  return { sessions, loading, errors, providerStates, refresh };
 }
-

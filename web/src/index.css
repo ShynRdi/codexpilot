@@ -219,6 +219,30 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 
 @media (max-width: 760px) { .message-avatar .brand-mark { width: 27px; height: 27px; } }
 
+/* Universal conversation controls share the native conversation surface and keep
+   state visible without introducing a second chat layout. */
+.message-list { min-width: 0; }
+.message-row.assistant .message-bubble, .message-row.tool .message-bubble { min-width: 0; }
+.connection-indicator { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 9px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; font-size: 10px; white-space: nowrap; }
+.connection-indicator.connected { color: var(--success); border-color: rgba(145,201,166,.2); }
+.connection-indicator.reconnecting, .connection-indicator.connecting { color: var(--warning); }
+.conversation-status { display: flex; align-items: center; gap: 7px; margin: 0 0 10px; padding: 10px 12px; color: var(--subtle); background: var(--surface); border: 1px solid var(--line); border-radius: 11px; font-size: 11px; line-height: 1.45; }
+.conversation-status.error, .composer-error, .permission-error { color: var(--error); background: rgba(232,151,151,.08); border-color: rgba(232,151,151,.2); }
+.composer-error, .permission-error { display: flex; align-items: center; gap: 6px; margin: 7px 2px 0; padding: 7px 9px; border: 1px solid; border-radius: 9px; font-size: 10px; }
+.history-loader { padding: 8px; color: var(--muted); text-align: center; font-size: 10px; }
+.latest-button { min-height: 40px; }
+.resume-button { margin-top: 10px; }
+.tool-call-card { margin-bottom: 7px; }
+.tool-call-card .activity-event-icon .spin { animation: spin 1s linear infinite; }
+.approval-actions button, .send-button, .stop-button, .resume-button { min-height: 40px; }
+@media (max-width: 760px) {
+  .connection-indicator { min-height: 40px; }
+  .composer-wrap { padding-bottom: max(7px, env(safe-area-inset-bottom)); }
+  .composer-foot { min-height: 44px; }
+  .send-button { width: 44px; height: 44px; }
+  .stop-button { min-height: 40px; }
+}
+
 /* iOS keyboard/header hotfix: keep the visual viewport and the conversation chrome in one layout. */
 .app-shell { padding-top: env(safe-area-inset-top); }
 .app-shell.codexpilot-keyboard-open { height: var(--codexpilot-viewport-height, 100dvh); min-height: var(--codexpilot-viewport-height, 100dvh); }

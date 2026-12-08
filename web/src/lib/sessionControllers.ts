@@ -1,97 +1,88 @@
-import { ConversationMessage, SessionCapabilities, SessionRef } from "./sessionTypes";
+import {
+  ConversationEvent, ConversationMessage, ConversationSnapshot, Json, PendingPermission,
+  PermissionOption, SessionCapabilities, SessionRef,
+} from "./sessionTypes";
 
-type Json = Record<string, any>;
+export type StreamHandlers = {
+  onEvent: (event: ConversationEvent) => void;
+  onState?: (state: "connecting" | "connected" | "closed") => void;
+  onError?: () => void;
+};
+
+function record(value: unknown): Json { return value && typeof value === "object" && !Array.isArray(value) ? value as Json : {}; }
+function textFrom(value: unknown): string {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if ((trimmed.startsWith("{") || trimmed.startsWith("["))) {
+      try { return textFrom(JSON.parse(trimmed) as unknown); } catch { /* ordinary message text */ }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(textFrom).filter(Boolean).join("\n");
+  if (!value || typeof value !== "object") return "";
+  const item = record(value);
+  return textFrom(item.text ?? item.content ?? item.message ?? item.output ?? item.delta ?? item.value);
+}
+function messageFrom(item: unknown, index = 0): ConversationMessage {
+  const value = record(item);
+  const role = value.role === "user" ? "user" : value.role === "tool" ? "tool" : "assistant";
+  return { id: String(value.id ?? value.nativeItemId ?? value.native_item_id ?? `message-${index}`), role, text: textFrom(value.contentJson ?? value.content_json ?? value.content ?? value.message ?? value), state: value.state === "unknown" ? "unknown" : "complete", clientRequestId: typeof value.clientRequestId === "string" ? value.clientRequestId : undefined, toolCallId: typeof value.toolCallId === "string" ? value.toolCallId : undefined };
+}
+function permissionFrom(item: unknown): PendingPermission {
+  const value = record(item);
+  const options = Array.isArray(value.options) ? value.options.map((raw): PermissionOption => { const option = record(raw); return { optionId: String(option.optionId ?? option.id ?? ""), label: String(option.name ?? option.label ?? option.optionId ?? option.id ?? "Option"), description: typeof option.description === "string" ? option.description : undefined }; }).filter((option) => option.optionId) : [];
+  return { id: String(value.id ?? value.permissionId ?? value.requestId ?? "permission"), sessionId: typeof value.sessionId === "string" ? value.sessionId : undefined, turnId: typeof value.turnId === "string" ? value.turnId : undefined, runtimeGeneration: typeof value.runtimeGeneration === "string" ? value.runtimeGeneration : undefined, requestId: typeof value.requestId === "string" || typeof value.requestId === "number" ? value.requestId : undefined, agent: typeof value.agent === "string" ? value.agent : undefined, action: typeof value.action === "string" ? value.action : undefined, toolCall: record(value.toolCall), options, expiresAt: typeof value.expiresAt === "number" ? value.expiresAt : undefined, state: value.state === "resolved" ? "resolved" : value.state === "unknown" ? "unknown" : "pending" };
+}
+function capabilities(value: unknown): SessionCapabilities { const root = record(value); const instance = record(root.instance); return record(instance.capabilities ?? root.capabilities ?? value); }
+function socketUrl(path: string) { const protocol = location.protocol === "https:" ? "wss:" : "ws:"; return `${protocol}//${location.host}/api${path}`; }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    credentials: "include",
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = payload?.error?.message || payload?.error || `Request failed (${response.status})`;
-    throw new Error(String(message));
-  }
+  const response = await fetch(`/api${path}`, { credentials: "include", ...init, headers: { "Content-Type": "application/json", ...(init?.headers || {}) } });
+  const payload: unknown = await response.json().catch(() => ({}));
+  if (!response.ok) { const body = record(payload); const error = record(body.error); throw new Error(String(error.message ?? body.error ?? `Request failed (${response.status})`)); }
   return payload as T;
 }
 
 export interface SessionController {
   readonly ref: SessionRef;
-  load(): Promise<{ messages: ConversationMessage[]; capabilities: SessionCapabilities }>;
-  loadOlderMessages(cursor?: string): Promise<{ messages: ConversationMessage[]; cursor?: string }>;
-  subscribe(onEvent: (event: Json) => void, onError: () => void): () => void;
+  load(signal?: AbortSignal): Promise<ConversationSnapshot>;
+  loadOlderMessages(cursor?: string, signal?: AbortSignal): Promise<{ messages: ConversationMessage[]; cursor?: string; hasOlder: boolean }>;
+  subscribe(after: number, handlers: StreamHandlers): () => void;
   send(text: string): Promise<Json>;
   cancel(turnId: string): Promise<Json>;
   resume(): Promise<Json>;
   capabilities(): Promise<SessionCapabilities>;
-  pendingPermissions(): Promise<Json[]>;
+  pendingPermissions(): Promise<PendingPermission[]>;
   respondPermission(permissionId: string, optionId?: string, cancel?: boolean): Promise<Json>;
-}
-
-function textFrom(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (!value || typeof value !== "object") return "";
-  const record = value as Json;
-  return textFrom(record.text || record.content || record.message || record.output || record.delta);
-}
-
-function messageFrom(item: Json, index = 0): ConversationMessage {
-  const role = item.role === "user" ? "user" : item.role === "tool" ? "tool" : "assistant";
-  return { id: String(item.id || index), role, text: textFrom(item.content || item) };
 }
 
 export class CodexSessionController implements SessionController {
   constructor(public readonly ref: SessionRef) {}
-  async load() {
-    const data = await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/history`);
-    const messages = Array.isArray(data.items) ? data.items.map((item: Json, index: number) => messageFrom(item, index)) : [];
-    return { messages, capabilities: {} };
-  }
-  async loadOlderMessages() { return this.load(); }
-  subscribe(onEvent: (event: Json) => void, onError: () => void) {
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${protocol}//${location.host}/api/events/${encodeURIComponent(this.ref.nativeSessionId)}`);
-    socket.onmessage = (event) => { try { onEvent(JSON.parse(event.data)); } catch { onError(); } };
-    socket.onerror = onError;
-    return () => socket.close();
-  }
+  async load(signal?: AbortSignal): Promise<ConversationSnapshot> { const data = await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/history`, { signal }); const items = Array.isArray(data.items) ? data.items : []; return { messages: items.map((item, index) => messageFrom(item, index)).reverse(), pendingPermissions: [], capabilities: {}, lastEventSequence: 0 }; }
+  async loadOlderMessages(_cursor?: string, signal?: AbortSignal) { const snapshot = await this.load(signal); return { messages: snapshot.messages, hasOlder: false }; }
+  subscribe(_after: number, handlers: StreamHandlers) { const socket = new WebSocket(socketUrl(`/events/${encodeURIComponent(this.ref.nativeSessionId)}`)); handlers.onState?.("connecting"); socket.onopen = () => handlers.onState?.("connected"); socket.onmessage = (event) => { try { handlers.onEvent(JSON.parse(String(event.data)) as ConversationEvent); } catch { handlers.onError?.(); } }; socket.onerror = () => handlers.onError?.(); socket.onclose = () => handlers.onState?.("closed"); return () => { socket.onclose = null; socket.close(); }; }
   async send(text: string) { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/turns`, { method: "POST", body: JSON.stringify({ text }) }); }
   async cancel(turnId: string) { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/turns/${encodeURIComponent(turnId)}/interrupt`, { method: "POST" }); }
   async resume() { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/resume`, { method: "POST" }); }
   async capabilities() { return {}; }
-  async pendingPermissions() { return (await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals`)).items || []; }
+  async pendingPermissions() { const data = await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals`); return (Array.isArray(data.items) ? data.items : []).map(permissionFrom); }
   async respondPermission(permissionId: string, optionId?: string) { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals/respond`, { method: "POST", body: JSON.stringify({ requestId: permissionId, decision: optionId || "cancel" }) }); }
 }
 
 export class AcpSessionController implements SessionController {
   constructor(public readonly ref: SessionRef) {}
-  async snapshot() { return request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/snapshot`); }
-  async load() {
-    const snapshot = await this.snapshot();
-    const messages = Array.isArray(snapshot.messages) ? snapshot.messages.map((item: Json) => messageFrom(item)) : [];
-    return { messages, capabilities: snapshot.capabilities || {} };
-  }
-  async loadOlderMessages(cursor?: string) {
-    const data = await request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/messages?after=${encodeURIComponent(cursor || "0")}&limit=100`);
-    return { messages: (data.items || []).map((item: Json) => messageFrom(item)), cursor: data.nextCursor };
-  }
-  subscribe(onEvent: (event: Json) => void, onError: () => void) {
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${protocol}//${location.host}/api/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/events`);
-    socket.onmessage = (event) => { try { onEvent(JSON.parse(event.data)); } catch { onError(); } };
-    socket.onerror = onError;
-    return () => socket.close();
-  }
-  async send(text: string) { return request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/turns`, { method: "POST", body: JSON.stringify({ clientRequestId: crypto.randomUUID(), text, attachments: [] }) }); }
-  async cancel(turnId: string) { return request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/turns/${encodeURIComponent(turnId)}/cancel`, { method: "POST" }); }
-  async resume() { return request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/resume`, { method: "POST" }); }
-  async capabilities() { return (await this.snapshot()).capabilities || {}; }
-  async pendingPermissions() { return (await request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/permissions`)).items || []; }
-  async respondPermission(permissionId: string, optionId?: string, cancel = false) { return request<Json>(`/v2/sessions/${encodeURIComponent(this.ref.internalSessionId || "")}/permissions/${encodeURIComponent(permissionId)}`, { method: "POST", body: JSON.stringify(cancel ? { cancel: true } : { optionId }) }); }
+  private id() { return encodeURIComponent(this.ref.internalSessionId || ""); }
+  async snapshot(signal?: AbortSignal): Promise<ConversationSnapshot> { const data = await request<Json>(`/v2/sessions/${this.id()}/snapshot`, { signal }); const rawMessages = Array.isArray(data.messages) ? data.messages : []; const permissions = Array.isArray(data.pendingPermissions) ? data.pendingPermissions : []; return { session: record(data.session), messages: rawMessages.map((item, index) => messageFrom(item, index)), activeTurn: data.activeTurn && typeof data.activeTurn === "object" ? record(data.activeTurn) : null, pendingPermissions: permissions.map(permissionFrom), capabilities: capabilities(data.capabilities), lastEventSequence: typeof data.lastEventSequence === "number" ? data.lastEventSequence : 0 }; }
+  async load(signal?: AbortSignal) { return this.snapshot(signal); }
+  async loadOlderMessages(cursor?: string, signal?: AbortSignal) { const data = await request<Json>(`/v2/sessions/${this.id()}/messages?after=${encodeURIComponent(cursor || "0")}&limit=100`, { signal }); const items = Array.isArray(data.items) ? data.items : []; return { messages: items.map((item, index) => messageFrom(item, index)), cursor: typeof data.nextCursor === "string" ? data.nextCursor : undefined, hasOlder: Boolean(data.nextCursor) }; }
+  subscribe(after: number, handlers: StreamHandlers) { const socket = new WebSocket(`${socketUrl(`/v2/sessions/${this.id()}/events`)}?after=${encodeURIComponent(String(after))}`); handlers.onState?.("connecting"); socket.onopen = () => handlers.onState?.("connected"); socket.onmessage = (event) => { try { handlers.onEvent(JSON.parse(String(event.data)) as ConversationEvent); } catch { handlers.onError?.(); } }; socket.onerror = () => handlers.onError?.(); socket.onclose = () => handlers.onState?.("closed"); return () => { socket.onclose = null; socket.close(); }; }
+  async send(text: string) { const clientRequestId = crypto.randomUUID(); const result = await request<Json>(`/v2/sessions/${this.id()}/turns`, { method: "POST", body: JSON.stringify({ clientRequestId, text, attachments: [] }) }); return { ...result, clientRequestId }; }
+  async cancel(turnId: string) { return request<Json>(`/v2/sessions/${this.id()}/turns/${encodeURIComponent(turnId)}/cancel`, { method: "POST" }); }
+  async resume() { return request<Json>(`/v2/sessions/${this.id()}/resume`, { method: "POST" }); }
+  async capabilities() { return (await this.snapshot()).capabilities; }
+  async pendingPermissions() { const data = await request<Json>(`/v2/sessions/${this.id()}/permissions`); return (Array.isArray(data.items) ? data.items : []).map(permissionFrom); }
+  async respondPermission(permissionId: string, optionId?: string, cancel = false) { return request<Json>(`/v2/sessions/${this.id()}/permissions/${encodeURIComponent(permissionId)}`, { method: "POST", body: JSON.stringify(cancel ? { cancel: true } : { optionId }) }); }
 }
 
-export function controllerFor(ref: SessionRef): SessionController {
-  return ref.source === "acp" ? new AcpSessionController(ref) : new CodexSessionController(ref);
-}
-
+const controllerCache = new Map<string, SessionController>();
+export function controllerFor(ref: SessionRef): SessionController { const cached = controllerCache.get(ref.key); if (cached) return cached; const controller = ref.source === "acp" ? new AcpSessionController(ref) : new CodexSessionController(ref); controllerCache.set(ref.key, controller); return controller; }
