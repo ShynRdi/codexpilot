@@ -316,7 +316,7 @@ def chronology(page, f):
     expected = [f"TURN_{i:02d}_USER" for i in range(1, 13)]
     bubbles = page.locator(".message-row.user .message-bubble")
     expect(bubbles).to_have_text(expected, use_inner_text=True)
-    actual = bubbles.all_inner_texts()
+    actual = [text.strip() for text in bubbles.all_inner_texts()]
     require(actual == expected, f"History is not oldest-to-newest: {actual}")
     roles = page.locator(".message-row").evaluate_all(
         "rows => rows.map(e => e.classList.contains('user') ? 'user' : 'assistant')")
