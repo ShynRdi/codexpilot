@@ -87,14 +87,12 @@ impl ConnectionConfig {
     pub fn stop_plan(&self) -> Result<Option<CommandPlan>> {
         self.validate()?;
         Ok(match self.provider.as_str() {
-            "tailscale-serve" => Some(CommandPlan {
-                program: "tailscale",
-                args: vec!["serve".into(), "off".into()],
-            }),
-            "tailscale-funnel" => Some(CommandPlan {
-                program: "tailscale",
-                args: vec!["funnel".into(), "reset".into()],
-            }),
+            // Tailscale's global `serve off` / `funnel reset` commands can
+            // remove unrelated operator-owned routes. CodexPilot only
+            // manages resources with an exact owned identifier; until the
+            // detected CLI exposes that scoped operation, stop is explicit
+            // and does not issue a destructive provider command.
+            "tailscale-serve" | "tailscale-funnel" => None,
             "cloudflare-named-tunnel" => None,
             "quick-tunnel" => None,
             _ => None,
@@ -174,13 +172,7 @@ mod tests {
                 args: vec!["serve".into(), "--bg".into(), "8787".into()]
             })
         );
-        assert_eq!(
-            config("tailscale-funnel").stop_plan().unwrap(),
-            Some(CommandPlan {
-                program: "tailscale",
-                args: vec!["funnel".into(), "reset".into()]
-            })
-        );
+        assert_eq!(config("tailscale-funnel").stop_plan().unwrap(), None);
         assert_eq!(config("quick-tunnel").start_plan().unwrap(), None);
     }
 

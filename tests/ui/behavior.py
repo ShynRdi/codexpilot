@@ -171,6 +171,8 @@ class Fixture:
             return send({"workspaces": {WORKSPACE: [
                 {"loadedOnDaemon": self.loaded[t], "thread": data}
                 for t, data in self.thread.items()]}})
+        if p == "/api/v2/sessions":
+            return send({"items": [], "nextCursor": None})
         if p == "/api/capabilities":
             return send({"commands": []})  # Exercise the shipped command registry.
         if p == "/api/agents":

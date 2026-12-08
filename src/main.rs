@@ -64,7 +64,7 @@ enum Command {
     /// Create or replace the local, secret-free connection provider setup.
     Setup {
         #[arg(long)]
-        provider: String,
+        provider: Option<String>,
         #[arg(long, env = "CODEXPILOT_BIND", default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
         #[arg(long)]
@@ -264,7 +264,7 @@ async fn management_command(command: &Command) -> Result<()> {
             bind,
             endpoint,
             tunnel_name,
-        } => setup_connection(provider, *bind, endpoint.clone(), tunnel_name.clone()),
+        } => setup_connection(provider.as_deref(), *bind, endpoint.clone(), tunnel_name.clone()),
         Command::Connect { command } => manage_connection(command).await,
         Command::Update => bail!("automatic update is disabled; download a verified release artifact and run scripts/install.sh --artifact PATH --checksums PATH"),
         Command::Uninstall => {
@@ -414,25 +414,70 @@ fn connection_config_path() -> Result<PathBuf> {
 }
 
 fn setup_connection(
-    provider: &str,
+    provider: Option<&str>,
     bind: SocketAddr,
     endpoint: Option<String>,
     tunnel_name: Option<String>,
 ) -> Result<()> {
+    let provider = match provider {
+        Some(provider) => provider.to_owned(),
+        None => interactive_provider()?,
+    };
     let config = ConnectionConfig {
-        provider: provider.to_owned(),
+        provider,
         bind: bind.to_string(),
         endpoint,
         tunnel_name,
         pid: None,
     };
     let path = connection_config_path()?;
+    println!(
+        "Planned local changes: write {} and keep the backend on {}",
+        path.display(),
+        config.bind
+    );
+    if std::env::var_os("CODEXPILOT_NONINTERACTIVE").is_none() && std::env::var_os("CI").is_none() {
+        print!("Apply this connection configuration? [y/N] ");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            bail!("setup cancelled; no connection changes were applied")
+        }
+    }
     connection_setup::save(&path, &config)?;
     println!(
         "{}",
         serde_json::json!({"configured": true, "path": path, "connection": config})
     );
     Ok(())
+}
+
+fn interactive_provider() -> Result<String> {
+    println!(
+        "Detected platform: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("Choose a private connection provider:");
+    for (index, provider) in connection_setup::PROVIDERS.iter().enumerate() {
+        println!("  {}. {}", index + 1, provider);
+    }
+    print!("Provider [1]: ");
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    let mut choice = String::new();
+    std::io::stdin().read_line(&mut choice)?;
+    let index = choice
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(1)
+        .saturating_sub(1);
+    connection_setup::PROVIDERS
+        .get(index)
+        .map(|provider| (*provider).to_owned())
+        .context("invalid connection provider selection")
 }
 
 async fn manage_connection(command: &ConnectCommand) -> Result<()> {
