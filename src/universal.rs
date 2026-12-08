@@ -14,6 +14,22 @@ pub struct UniversalStore {
 
 type PermissionRecord = (String, String, Value, Value, i64);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnReservation {
+    Created,
+    Existing,
+    PayloadConflict,
+    ActiveConflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionCreationReservation {
+    Reserved(String),
+    Existing(String),
+    InProgress,
+    Conflict,
+}
+
 impl UniversalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let connection = Connection::open(path).context("open universal session database")?;
@@ -94,6 +110,40 @@ impl UniversalStore {
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES(1)",
             [],
         )?;
+        let version: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if version < 2 {
+            connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE turns ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT '';
+                 CREATE TABLE IF NOT EXISTS session_counters (
+                     session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                     next_sequence INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS session_creation_operations (
+                     operation_id TEXT PRIMARY KEY,
+                     client_request_id TEXT NOT NULL UNIQUE,
+                     instance_id TEXT NOT NULL,
+                     workspace TEXT NOT NULL,
+                     request_fingerprint TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     session_id TEXT,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO session_counters(session_id,next_sequence)
+                     SELECT id, COALESCE((SELECT MAX(sequence) + 1 FROM session_events WHERE session_id=sessions.id), 1)
+                     FROM sessions;
+                 CREATE UNIQUE INDEX IF NOT EXISTS turns_one_active_per_session
+                     ON turns(session_id)
+                     WHERE state IN ('queued','running','awaiting_permission','cancelling');
+                 INSERT OR IGNORE INTO schema_migrations(version) VALUES(2);
+                 COMMIT;",
+            )?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -136,7 +186,90 @@ impl UniversalStore {
             "INSERT INTO sessions(id,instance_id,native_session_id,workspace,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'idle',?5,?5)",
             params![id, instance_id, native_session_id, workspace, now],
         )?;
+        connection.execute(
+            "INSERT INTO session_counters(session_id,next_sequence) VALUES(?1,1)",
+            params![id],
+        )?;
         json_session(&connection, &id)?.context("created universal session disappeared")
+    }
+
+    pub fn reserve_session_creation(
+        &self,
+        client_request_id: &str,
+        instance_id: &str,
+        workspace: &str,
+    ) -> Result<SessionCreationReservation> {
+        let fingerprint = format!("{instance_id}\0{workspace}");
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        if let Some(existing) = transaction
+            .query_row(
+                "SELECT operation_id,instance_id,workspace,request_fingerprint,state,session_id FROM session_creation_operations WHERE client_request_id=?1",
+                params![client_request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let (_, old_instance, old_workspace, old_fingerprint, state, session_id) = existing;
+            let result = if old_instance != instance_id
+                || old_workspace != workspace
+                || old_fingerprint != fingerprint
+            {
+                SessionCreationReservation::Conflict
+            } else if state == "completed" {
+                session_id
+                    .map(SessionCreationReservation::Existing)
+                    .unwrap_or(SessionCreationReservation::Conflict)
+            } else {
+                SessionCreationReservation::InProgress
+            };
+            transaction.commit()?;
+            return Ok(result);
+        }
+        let operation_id = opaque_id()?;
+        let timestamp = now();
+        transaction.execute(
+            "INSERT INTO session_creation_operations(operation_id,client_request_id,instance_id,workspace,request_fingerprint,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'reserved',?6,?6)",
+            params![operation_id, client_request_id, instance_id, workspace, fingerprint, timestamp],
+        )?;
+        transaction.commit()?;
+        Ok(SessionCreationReservation::Reserved(operation_id))
+    }
+
+    pub fn complete_session_creation(&self, operation_id: &str, session_id: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let changed = connection.execute(
+            "UPDATE session_creation_operations SET state='completed',session_id=?1,updated_at=?2 WHERE operation_id=?3 AND state='reserved'",
+            params![session_id, now(), operation_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn fail_session_creation(&self, operation_id: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let changed = connection.execute(
+            "UPDATE session_creation_operations SET state='failed',updated_at=?1 WHERE operation_id=?2 AND state='reserved'",
+            params![now(), operation_id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn session(&self, id: &str) -> Result<Option<Value>> {
@@ -198,6 +331,149 @@ impl UniversalStore {
         )
     }
 
+    pub fn reserve_turn(
+        &self,
+        session_id: &str,
+        client_request_id: &str,
+        request_fingerprint: &str,
+        text: &str,
+    ) -> Result<(TurnReservation, Value)> {
+        let id = opaque_id()?;
+        let started = now();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        let session_state: Option<String> = transaction
+            .query_row(
+                "SELECT state FROM sessions WHERE id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_state) = session_state else {
+            anyhow::bail!("session not found")
+        };
+        if matches!(
+            session_state.as_str(),
+            "closed" | "archived" | "unknown_outcome" | "failed"
+        ) {
+            anyhow::bail!("session is not available for a new turn")
+        }
+        if let Some(existing) = transaction
+            .query_row(
+                "SELECT id,client_request_id,request_fingerprint,state,started_at,finished_at,native_turn_id FROM turns WHERE session_id=?1 AND client_request_id=?2",
+                params![session_id, client_request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let (existing_id, request_id, fingerprint, state, started_at, finished_at, native_id) =
+                existing;
+            let reservation = if fingerprint == request_fingerprint {
+                TurnReservation::Existing
+            } else {
+                TurnReservation::PayloadConflict
+            };
+            let value = serde_json::json!({
+                "id": existing_id,
+                "sessionId": session_id,
+                "clientRequestId": request_id,
+                "state": state,
+                "startedAt": started_at,
+                "finishedAt": finished_at,
+                "nativeTurnId": native_id,
+            });
+            transaction.commit()?;
+            return Ok((reservation, value));
+        }
+        let active: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM turns WHERE session_id=?1 AND state IN ('queued','running','awaiting_permission','cancelling') LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(active) = active {
+            transaction.commit()?;
+            return Ok((
+                TurnReservation::ActiveConflict,
+                serde_json::json!({"id": active, "sessionId": session_id}),
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO turns(id,session_id,client_request_id,request_fingerprint,state,started_at) VALUES(?1,?2,?3,?4,'queued',?5)",
+            params![id, session_id, client_request_id, request_fingerprint, started],
+        )?;
+        let message_id = opaque_id()?;
+        let message_sequence: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO messages(id,session_id,turn_id,role,content_json,sequence,created_at) VALUES(?1,?2,?3,'user',?4,?5,?6)",
+            params![message_id, session_id, id, serde_json::to_string(&serde_json::json!({"type":"text","text":text}))?, message_sequence, started],
+        )?;
+        let event_sequence = next_event_sequence(&transaction, session_id)?;
+        transaction.execute(
+            "INSERT INTO session_events(session_id,sequence,turn_id,kind,payload_json,created_at) VALUES(?1,?2,?3,'turn.started',?4,?5)",
+            params![session_id, event_sequence, id, serde_json::to_string(&serde_json::json!({"id":id,"sessionId":session_id,"clientRequestId":client_request_id,"state":"queued","startedAt":started}))?, started],
+        )?;
+        transaction.execute(
+            "DELETE FROM session_events
+             WHERE session_id=?1 AND sequence < ?2 - 10000
+               AND kind <> 'permission.requested'",
+            params![session_id, event_sequence],
+        )?;
+        transaction.commit()?;
+        Ok((
+            TurnReservation::Created,
+            serde_json::json!({"id":id,"sessionId":session_id,"clientRequestId":client_request_id,"state":"queued","startedAt":started,"messageId":message_id,"eventSequence":event_sequence}),
+        ))
+    }
+
+    pub fn turn(&self, session_id: &str, turn_id: &str) -> Result<Option<Value>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        connection
+            .query_row(
+                "SELECT id,session_id,client_request_id,state,started_at,finished_at,native_turn_id FROM turns WHERE id=?1 AND session_id=?2",
+                params![turn_id, session_id],
+                turn_value,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn active_turn(&self, session_id: &str) -> Result<Option<Value>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        connection
+            .query_row(
+                "SELECT id,session_id,client_request_id,state,started_at,finished_at,native_turn_id FROM turns WHERE session_id=?1 AND state IN ('queued','running','awaiting_permission','cancelling')",
+                params![session_id],
+                turn_value,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn session_runtime(&self, session_id: &str) -> Result<Option<(String, String, String)>> {
         let connection = self
             .connection
@@ -231,6 +507,51 @@ impl UniversalStore {
         Ok(id)
     }
 
+    pub fn append_assistant_delta(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        native_item_id: &str,
+        text: &str,
+    ) -> Result<String> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        let existing: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT id,content_json FROM messages WHERE session_id=?1 AND native_item_id=?2",
+                params![session_id, native_item_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, content)) = existing {
+            let mut value: Value = serde_json::from_str(&content)
+                .unwrap_or_else(|_| serde_json::json!({"type":"text","text":""}));
+            let current = value["text"].as_str().unwrap_or_default().to_owned();
+            value["text"] = Value::String(format!("{current}{text}"));
+            transaction.execute(
+                "UPDATE messages SET content_json=?1 WHERE id=?2 AND session_id=?3",
+                params![serde_json::to_string(&value)?, id, session_id],
+            )?;
+            transaction.commit()?;
+            return Ok(id);
+        }
+        let id = opaque_id()?;
+        let sequence: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO messages(id,session_id,turn_id,native_item_id,role,content_json,sequence,created_at) VALUES(?1,?2,?3,?4,'assistant',?5,?6,?7)",
+            params![id, session_id, turn_id, native_item_id, serde_json::to_string(&serde_json::json!({"type":"text","text":text}))?, sequence, now()],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
     pub fn messages(&self, session_id: &str, after: i64, limit: usize) -> Result<Vec<Value>> {
         let connection = self
             .connection
@@ -256,6 +577,24 @@ impl UniversalStore {
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
         connection.execute("UPDATE turns SET state=?1,native_turn_id=COALESCE(?2,native_turn_id),finished_at=CASE WHEN ?1 IN ('completed','failed','cancelled','unknown_outcome') THEN ?3 ELSE finished_at END WHERE id=?4", params![state, native_turn_id, now(), turn_id])?;
         Ok(())
+    }
+
+    pub fn update_turn_scoped(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        state: &str,
+        native_turn_id: Option<&str>,
+    ) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let changed = connection.execute(
+            "UPDATE turns SET state=?1,native_turn_id=COALESCE(?2,native_turn_id),finished_at=CASE WHEN ?1 IN ('completed','failed','cancelled','unknown_outcome') THEN ?3 ELSE finished_at END WHERE id=?4 AND session_id=?5",
+            params![state, native_turn_id, now(), turn_id, session_id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn add_permission(
@@ -351,13 +690,36 @@ impl UniversalStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
-        let sequence: i64 = connection.query_row(
-            "SELECT COALESCE(MAX(sequence),0)+1 FROM session_events WHERE session_id=?1",
-            params![session_id],
-            |row| row.get(0),
+        let transaction = connection.unchecked_transaction()?;
+        let sequence = next_event_sequence(&transaction, session_id)?;
+        transaction.execute(
+            "INSERT INTO session_events(session_id,sequence,turn_id,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![session_id, sequence, turn_id, kind, serde_json::to_string(payload)?, now()],
         )?;
-        connection.execute("INSERT INTO session_events(session_id,sequence,turn_id,kind,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![session_id, sequence, turn_id, kind, serde_json::to_string(payload)?, now()])?;
+        transaction.execute(
+            "DELETE FROM session_events
+             WHERE session_id=?1 AND sequence < ?2 - 10000
+               AND kind <> 'permission.requested'",
+            params![session_id, sequence],
+        )?;
+        transaction.commit()?;
         Ok(sequence)
+    }
+
+    pub fn last_event_sequence(&self, session_id: &str) -> Result<i64> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        connection
+            .query_row(
+                "SELECT next_sequence - 1 FROM session_counters WHERE session_id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(0))
+            .map_err(Into::into)
     }
 
     pub fn events(&self, session_id: &str, after: i64, limit: usize) -> Result<Vec<Value>> {
@@ -372,6 +734,42 @@ impl UniversalStore {
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    pub fn event(&self, session_id: &str, sequence: i64) -> Result<Option<Value>> {
+        Ok(self
+            .events(session_id, sequence.saturating_sub(1), 1)?
+            .into_iter()
+            .next())
+    }
+}
+
+fn turn_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(serde_json::json!({
+        "id": row.get::<_, String>(0)?,
+        "sessionId": row.get::<_, String>(1)?,
+        "clientRequestId": row.get::<_, String>(2)?,
+        "state": row.get::<_, String>(3)?,
+        "startedAt": row.get::<_, i64>(4)?,
+        "finishedAt": row.get::<_, Option<i64>>(5)?,
+        "nativeTurnId": row.get::<_, Option<String>>(6)?,
+    }))
+}
+
+fn next_event_sequence(transaction: &rusqlite::Transaction<'_>, session_id: &str) -> Result<i64> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO session_counters(session_id,next_sequence) VALUES(?1,1)",
+        params![session_id],
+    )?;
+    let sequence: i64 = transaction.query_row(
+        "SELECT next_sequence FROM session_counters WHERE session_id=?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "UPDATE session_counters SET next_sequence=next_sequence+1 WHERE session_id=?1",
+        params![session_id],
+    )?;
+    Ok(sequence)
 }
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -428,6 +826,41 @@ mod tests {
                 .append_event(id, None, "connection.changed", &serde_json::json!({}))
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn turn_reservation_is_idempotent_and_single_active() {
+        let store = UniversalStore::open(":memory:").unwrap();
+        store
+            .register_instance("fixture", "custom-acp", "Fixture", "acp")
+            .unwrap();
+        let session = store
+            .create_session("fixture", "native", "/tmp/workspace")
+            .unwrap();
+        let id = session["id"].as_str().unwrap();
+        let (first, turn) = store
+            .reserve_turn(id, "request-1", "fingerprint-1", "hello")
+            .unwrap();
+        assert_eq!(first, TurnReservation::Created);
+        let (repeat, same_turn) = store
+            .reserve_turn(id, "request-1", "fingerprint-1", "hello")
+            .unwrap();
+        assert_eq!(repeat, TurnReservation::Existing);
+        assert_eq!(same_turn["id"], turn["id"]);
+        assert_eq!(
+            store
+                .reserve_turn(id, "request-1", "fingerprint-2", "different")
+                .unwrap()
+                .0,
+            TurnReservation::PayloadConflict
+        );
+        assert_eq!(
+            store
+                .reserve_turn(id, "request-2", "fingerprint-2", "different")
+                .unwrap()
+                .0,
+            TurnReservation::ActiveConflict
         );
     }
 }

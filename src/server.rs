@@ -35,9 +35,10 @@ use codexpilot::{
     acp_runtime::ManagedAcpRuntime,
     agent::{AgentProvider, AgentRegistry, ManagedAcpProvider, SessionIdentity},
     agents::supervisor::{Reservation, SessionCapacity},
-    commands, connection, connection_setup, platform, relevant_event,
+    commands, connection, connection_setup, platform, relevant_event, session_events,
     telemetry::{RateLimitResponse, TelemetryStore},
-    universal::UniversalStore,
+    turn_coordinator::TurnCoordinator,
+    universal::{TurnReservation, UniversalStore},
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
 
@@ -76,6 +77,8 @@ struct AppState {
     telemetry: Arc<TelemetryStore>,
     productivity: Arc<ProductivityStore>,
     universal: Arc<UniversalStore>,
+    turns: TurnCoordinator,
+    universal_events: broadcast::Sender<Value>,
     push: Arc<PushSender>,
     agents: AgentRegistry,
     connections: connection::ConnectionSnapshot,
@@ -112,6 +115,7 @@ struct AcpManager {
     providers: Arc<HashMap<String, ManagedAcpProvider>>,
     workspace_roots: Arc<HashMap<String, Vec<PathBuf>>>,
     sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
+    runtime_generations: Arc<Mutex<HashMap<SessionIdentity, String>>>,
     reservations: Arc<Mutex<HashMap<SessionIdentity, Reservation>>>,
     capacity: Arc<SessionCapacity>,
 }
@@ -157,6 +161,7 @@ impl AcpManager {
             providers: Arc::new(providers),
             workspace_roots: Arc::new(workspace_roots),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            runtime_generations: Arc::new(Mutex::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashMap::new())),
             capacity: Arc::new(SessionCapacity::new(SessionCapacity::DEFAULT_LIMIT)),
         }
@@ -267,6 +272,10 @@ impl AcpManager {
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .insert(identity.clone(), runtime);
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), random_hex(16)?);
         self.reservations
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
@@ -285,7 +294,60 @@ impl AcpManager {
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .remove(identity);
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity);
         runtime.shutdown().await
+    }
+
+    async fn resume(&self, identity: &SessionIdentity, cwd: &FsPath) -> Result<ManagedAcpRuntime> {
+        if let Ok(runtime) = self.runtime(identity) {
+            return Ok(runtime);
+        }
+        self.validate_workspace(&identity.instance_id, cwd)?;
+        let provider = self
+            .providers
+            .get(&identity.instance_id)
+            .context("exact managed ACP instance is not configured")?;
+        let reservation = self
+            .capacity
+            .reserve()
+            .context("managed ACP session limit reached; close an existing session first")?;
+        let runtime = provider.connect().await?;
+        if let Err(error) = runtime.load_session(&identity.native_session_id, cwd).await {
+            let _ = runtime.shutdown().await;
+            drop(reservation);
+            return Err(error);
+        }
+        let runtime_identity = runtime.identity(&identity.native_session_id)?;
+        if runtime_identity != *identity {
+            let _ = runtime.shutdown().await;
+            drop(reservation);
+            bail!("ACP runtime returned a mismatched session identity")
+        }
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), runtime.clone());
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), random_hex(16)?);
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), reservation);
+        Ok(runtime)
+    }
+
+    fn runtime_generation(&self, identity: &SessionIdentity) -> Result<String> {
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .get(identity)
+            .cloned()
+            .context("managed ACP runtime generation is unavailable")
     }
 
     fn runtime(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
@@ -530,6 +592,15 @@ impl ApiError {
             retryable: false,
         }
     }
+
+    fn resume_unsupported() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the configured ACP provider does not support session/load",
+            code: Some("RESUME_UNSUPPORTED"),
+            retryable: false,
+        }
+    }
 }
 
 fn session_not_found() -> ApiError {
@@ -589,7 +660,6 @@ struct V2TurnRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct V2PermissionDecision {
-    runtime_generation: String,
     option_id: Option<String>,
     #[serde(default)]
     cancel: bool,
@@ -895,6 +965,8 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
     let universal = Arc::new(UniversalStore::open(
         config_path.with_file_name("universal.sqlite3"),
     )?);
+    let turns = TurnCoordinator::new(Arc::clone(&universal));
+    let (universal_events, _) = broadcast::channel(2048);
     let (events, _) = broadcast::channel(2048);
     if let Some(client) = client.as_ref() {
         let mut daemon_events = client.events();
@@ -959,6 +1031,8 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
         telemetry,
         productivity,
         universal,
+        turns,
+        universal_events,
         push,
         agents: AgentRegistry::universal_catalog(CODEX_PROTOCOL_VERSION),
         connections: connection::snapshot(
@@ -1021,6 +1095,7 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/v2/sessions", get(v2_sessions).post(v2_create_session))
         .route("/v2/sessions/{id}", get(v2_session))
         .route("/v2/sessions/{id}/resume", post(v2_resume_session))
+        .route("/v2/sessions/{id}/snapshot", get(v2_snapshot))
         .route("/v2/sessions/{id}/close", post(v2_close_session))
         .route("/v2/sessions/{id}/messages", get(v2_messages))
         .route("/v2/sessions/{id}/turns", post(v2_create_turn))
@@ -1230,7 +1305,7 @@ async fn v2_create_session(
         return Err(ApiError::bad_request("workspace is not a directory"));
     }
     let workspace = workspace.to_string_lossy().into_owned();
-    let (provider_id, native_session_id, display_name, protocol) =
+    let (provider_id, native_session_id, display_name, protocol, operation_id) =
         if body.instance_id == "local-daemon" {
             return Err(ApiError::native_v2_not_supported());
         } else {
@@ -1248,13 +1323,47 @@ async fn v2_create_session(
                 .map_err(|_| {
                     ApiError::bad_request("workspace is outside the configured agent roots")
                 })?;
-            let identity = state
+            let operation = state
+                .universal
+                .reserve_session_creation(&body.client_request_id, &body.instance_id, &workspace)
+                .map_err(|_| ApiError::backend())?;
+            let operation_id = match operation {
+                codexpilot::universal::SessionCreationReservation::Existing(session_id) => {
+                    let session = state
+                        .universal
+                        .session(&session_id)
+                        .map_err(|_| ApiError::backend())?
+                        .ok_or_else(ApiError::backend)?;
+                    return Ok((StatusCode::OK, Json(session)));
+                }
+                codexpilot::universal::SessionCreationReservation::InProgress => {
+                    return Err(ApiError::conflict(
+                        "session creation is already in progress",
+                    ));
+                }
+                codexpilot::universal::SessionCreationReservation::Conflict => {
+                    return Err(ApiError::conflict(
+                        "clientRequestId was already used for a different session request",
+                    ));
+                }
+                codexpilot::universal::SessionCreationReservation::Reserved(operation_id) => {
+                    operation_id
+                }
+            };
+            let identity = match state
                 .acp
                 .create_session(Some(&body.instance_id), FsPath::new(&workspace))
                 .await
-                .map_err(|_| ApiError::backend())?;
+            {
+                Ok(identity) => identity,
+                Err(_) => {
+                    let _ = state.universal.fail_session_creation(&operation_id);
+                    return Err(ApiError::backend());
+                }
+            };
             if identity.instance_id != body.instance_id {
                 let _ = state.acp.close(&identity).await;
+                let _ = state.universal.fail_session_creation(&operation_id);
                 return Err(ApiError::bad_request(
                     "instanceId is not the configured runtime instance",
                 ));
@@ -1264,22 +1373,64 @@ async fn v2_create_session(
                 identity.native_session_id,
                 "Managed ACP agent".to_owned(),
                 "agent-client-protocol-stdio".to_owned(),
+                operation_id,
             )
         };
     state
         .universal
         .register_instance(&body.instance_id, &provider_id, &display_name, &protocol)
         .map_err(|_| ApiError::backend())?;
-    let mut session = state
-        .universal
-        .create_session(&body.instance_id, &native_session_id, &workspace)
-        .map_err(|_| ApiError::conflict("session identity already exists"))?;
+    let mut session =
+        match state
+            .universal
+            .create_session(&body.instance_id, &native_session_id, &workspace)
+        {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = state.universal.fail_session_creation(&operation_id);
+                let _ = state
+                    .acp
+                    .close(&SessionIdentity {
+                        provider_id: provider_id.clone(),
+                        instance_id: body.instance_id.clone(),
+                        native_session_id: native_session_id.clone(),
+                    })
+                    .await;
+                return Err(ApiError::conflict("session identity already exists"));
+            }
+        };
     session["providerId"] = json!(provider_id);
     session["protocol"] = json!(protocol);
     let session_id = session["id"].as_str().ok_or_else(ApiError::backend)?;
-    state
+    let event_sequence = state
         .universal
         .append_event(session_id, None, "session.created", &session)
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, session_id, event_sequence);
+    let runtime_identity = SessionIdentity {
+        provider_id: provider_id.clone(),
+        instance_id: body.instance_id.clone(),
+        native_session_id: native_session_id.clone(),
+    };
+    let runtime = state
+        .acp
+        .runtime(&runtime_identity)
+        .map_err(|_| ApiError::backend())?;
+    let generation = state
+        .acp
+        .runtime_generation(&runtime_identity)
+        .map_err(|_| ApiError::backend())?;
+    spawn_acp_ingestion(
+        runtime,
+        Arc::clone(&state.universal),
+        state.universal_events.clone(),
+        session_id.to_owned(),
+        native_session_id.clone(),
+        generation,
+    );
+    state
+        .universal
+        .complete_session_creation(&operation_id, session_id)
         .map_err(|_| ApiError::backend())?;
     Ok((StatusCode::CREATED, Json(session)))
 }
@@ -1346,149 +1497,168 @@ async fn v2_create_turn(
     if provider_id == "codex" {
         return Err(ApiError::native_v2_not_supported());
     }
-    let turn = state
+    let runtime_identity = state
         .universal
-        .create_turn(&id, &body.client_request_id)
-        .map_err(|_| ApiError::conflict("a turn with this clientRequestId already exists"))?;
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let acp_runtime = state
+        .acp
+        .runtime(&SessionIdentity {
+            provider_id: runtime_identity.0.clone(),
+            instance_id: runtime_identity.1.clone(),
+            native_session_id: runtime_identity.2.clone(),
+        })
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    let (reservation, turn) = state
+        .turns
+        .reserve(&id, &body.client_request_id, &body.text, &body.attachments)
+        .map_err(|_| ApiError::conflict("session is not available for a new turn"))?;
+    match reservation {
+        TurnReservation::Existing => {
+            return Ok((StatusCode::ACCEPTED, Json(turn)));
+        }
+        TurnReservation::PayloadConflict => {
+            return Err(ApiError::conflict(
+                "clientRequestId was already used with a different payload",
+            ));
+        }
+        TurnReservation::ActiveConflict => {
+            return Err(ApiError::conflict(
+                "another turn is already active for this session",
+            ));
+        }
+        TurnReservation::Created => {
+            if let Some(sequence) = turn["eventSequence"].as_i64() {
+                publish_universal_event(&state, &id, sequence);
+            }
+        }
+    }
     let turn_id = turn["id"]
         .as_str()
         .ok_or_else(ApiError::backend)?
         .to_owned();
     state
         .universal
-        .append_message(
-            &id,
-            Some(&turn_id),
-            "user",
-            &json!({"type":"text","text":body.text}),
-        )
+        .update_turn_scoped(&id, &turn_id, "running", None)
         .map_err(|_| ApiError::backend())?;
-    state
-        .universal
-        .append_event(&id, Some(&turn_id), "turn.started", &turn)
-        .map_err(|_| ApiError::backend())?;
-    let runtime_identity = state
-        .universal
-        .session_runtime(&id)
-        .map_err(|_| ApiError::backend())?
-        .ok_or_else(ApiError::backend)?;
     let store = Arc::clone(&state.universal);
+    let event_tx = state.universal_events.clone();
     let text = body.text;
     let thread_id = runtime_identity.2.clone();
-    let provider_id = runtime_identity.0.clone();
-    let runtime_generation = random_hex(16).map_err(|_| ApiError::backend())?;
-    let acp_runtime = if provider_id == "codex" {
-        None
-    } else {
-        Some(
-            state
-                .acp
-                .runtime(&SessionIdentity {
-                    provider_id: runtime_identity.0.clone(),
-                    instance_id: runtime_identity.1.clone(),
-                    native_session_id: runtime_identity.2.clone(),
-                })
-                .map_err(|_| ApiError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "managed runtime is unavailable",
-                    code: Some("AGENT_UNAVAILABLE"),
-                    retryable: true,
-                })?,
-        )
-    };
-    let native = if provider_id == "codex" {
-        Some(state.client.require()?.clone())
-    } else {
-        None
-    };
     let session_id = id.clone();
     let turn_for_task = turn_id.clone();
-    let permission_store = Arc::clone(&state.universal);
-    let permission_runtime = acp_runtime.clone();
-    let permission_session = session_id.clone();
-    let permission_turn = turn_for_task.clone();
-    let permission_generation = runtime_generation.clone();
     tokio::spawn(async move {
-        let monitor = permission_runtime.map(|runtime| {
-            tokio::spawn(watch_acp_permissions(
-                runtime,
-                permission_store,
-                permission_session,
-                permission_turn,
-                permission_generation,
-            ))
-        });
-        let result = if let Some(runtime) = acp_runtime {
-            runtime.prompt(&thread_id, &text).await
-        } else if let Some(client) = native {
-            client.start_turn(&thread_id, &text).await
-        } else {
-            Err(anyhow::anyhow!("runtime unavailable"))
-        };
+        let result = acp_runtime.prompt(&thread_id, &text).await;
         match result {
             Ok(response) => {
-                let _ =
-                    store.append_message(&session_id, Some(&turn_for_task), "assistant", &response);
-                let _ =
-                    store.update_turn(&turn_for_task, "completed", response["turn"]["id"].as_str());
-                let _ = store.append_event(
-                    &session_id,
-                    Some(&turn_for_task),
-                    "turn.completed",
-                    &response,
-                );
+                let (state, kind) = match response["stopReason"].as_str() {
+                    Some("cancelled") => ("cancelled", "turn.cancelled"),
+                    Some("error") => ("failed", "turn.failed"),
+                    Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => {
+                        ("completed", "turn.completed")
+                    }
+                    _ => ("unknown_outcome", "turn.unknown"),
+                };
+                let _ = store.update_turn_scoped(&session_id, &turn_for_task, state, None);
+                if let Ok(sequence) =
+                    store.append_event(&session_id, Some(&turn_for_task), kind, &response)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
             }
             Err(error) => {
                 let payload = json!({"message": error.to_string()});
-                let _ = store.update_turn(&turn_for_task, "failed", None);
-                let _ =
-                    store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload);
+                let _ = store.update_turn_scoped(&session_id, &turn_for_task, "failed", None);
+                if let Ok(sequence) =
+                    store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
             }
-        }
-        if let Some(monitor) = monitor {
-            monitor.abort();
         }
     });
     Ok((StatusCode::ACCEPTED, Json(turn)))
 }
 
-async fn watch_acp_permissions(
+fn spawn_acp_ingestion(
     runtime: ManagedAcpRuntime,
     store: Arc<UniversalStore>,
+    event_tx: broadcast::Sender<Value>,
     session_id: String,
-    turn_id: String,
+    native_session_id: String,
     runtime_generation: String,
 ) {
-    let mut events = runtime.events();
-    while let Ok(event) = events.recv().await {
-        if event["method"] != "acp/request"
-            || event["params"]["nativeMethod"] != "session/request_permission"
-        {
-            continue;
+    tokio::spawn(async move {
+        let mut events = runtime.events();
+        while let Ok(event) = events.recv().await {
+            if let Some(normalized) = session_events::normalize_acp(&event) {
+                if normalized
+                    .native_session_id
+                    .as_deref()
+                    .is_some_and(|value| value != native_session_id)
+                {
+                    continue;
+                }
+                let active_turn = store.active_turn(&session_id).ok().flatten();
+                let turn_id = active_turn.as_ref().and_then(|turn| turn["id"].as_str());
+                if normalized.kind == "permission.requested" {
+                    let request_id = normalized.payload["requestId"].clone();
+                    let options = normalized.payload["options"].clone();
+                    let Some(turn_id) = turn_id else { continue };
+                    let Ok(permission) = store.add_permission(
+                        &session_id,
+                        turn_id,
+                        &runtime_generation,
+                        &request_id,
+                        &options,
+                        unix_now().saturating_add(600),
+                    ) else {
+                        continue;
+                    };
+                    if let Ok(sequence) =
+                        store.append_event(&session_id, Some(turn_id), normalized.kind, &permission)
+                    {
+                        if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                            let _ = event_tx.send(value);
+                        }
+                    }
+                    continue;
+                }
+                let message_id = normalized
+                    .message_id
+                    .unwrap_or_else(|| format!("{}:assistant", turn_id.unwrap_or("session")));
+                if normalized.kind == "message.delta" {
+                    if let Some(turn_id) = turn_id {
+                        if let Some(text) = normalized.payload["text"].as_str() {
+                            let _ = store.append_assistant_delta(
+                                &session_id,
+                                turn_id,
+                                &message_id,
+                                text,
+                            );
+                        }
+                    }
+                }
+                if let Ok(sequence) =
+                    store.append_event(&session_id, turn_id, normalized.kind, &normalized.payload)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+            }
         }
-        let params = event["params"]["params"].clone();
-        let request_id = event["params"]["requestId"].clone();
-        let options = params["options"].clone();
-        if !request_id.is_string() && !request_id.is_i64() && !request_id.is_u64() {
-            continue;
-        }
-        let Ok(permission) = store.add_permission(
-            &session_id,
-            &turn_id,
-            &runtime_generation,
-            &request_id,
-            &options,
-            unix_now().saturating_add(600),
-        ) else {
-            continue;
-        };
-        let _ = store.append_event(
-            &session_id,
-            Some(&turn_id),
-            "permission.requested",
-            &permission,
-        );
-    }
+    });
 }
 
 async fn v2_permissions(
@@ -1513,7 +1683,7 @@ async fn v2_permission_decision(
     Path((id, permission)): Path<(String, String)>,
     Json(body): Json<V2PermissionDecision>,
 ) -> Result<Json<Value>, ApiError> {
-    let Some((_pending_turn_id, generation, _pending_request_id, options, expires_at)) = state
+    let Some((pending_turn_id, generation, _pending_request_id, options, expires_at)) = state
         .universal
         .permission(&id, &permission)
         .map_err(|_| ApiError::backend())?
@@ -1522,7 +1692,42 @@ async fn v2_permission_decision(
             "permission is stale, unknown, or already resolved",
         ));
     };
-    if generation != body.runtime_generation || expires_at < unix_now() {
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let identity = SessionIdentity {
+        provider_id: provider,
+        instance_id: instance,
+        native_session_id: native,
+    };
+    let runtime = state.acp.runtime(&identity).map_err(|_| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "managed runtime is unavailable",
+        code: Some("AGENT_UNAVAILABLE"),
+        retryable: true,
+    })?;
+    let current_generation = state
+        .acp
+        .runtime_generation(&identity)
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime generation is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    let Some(active) = state
+        .universal
+        .active_turn(&id)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("permission turn is no longer active"));
+    };
+    if active["id"] != json!(pending_turn_id)
+        || generation != current_generation
+        || expires_at < unix_now()
+    {
         return Err(ApiError::bad_request(
             "permission runtime generation or expiration does not match",
         ));
@@ -1550,34 +1755,26 @@ async fn v2_permission_decision(
     else {
         return Err(ApiError::conflict("permission was already resolved"));
     };
-    let (provider, instance, native) = state
-        .universal
-        .session_runtime(&id)
-        .map_err(|_| ApiError::backend())?
-        .ok_or_else(session_not_found)?;
-    let runtime = state
-        .acp
-        .runtime(&SessionIdentity {
-            provider_id: provider,
-            instance_id: instance,
-            native_session_id: native,
-        })
-        .map_err(|_| ApiError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "managed runtime is unavailable",
-            code: Some("AGENT_UNAVAILABLE"),
-            retryable: true,
-        })?;
-    runtime
-        .respond(request_id, outcome.clone())
-        .await
-        .map_err(|_| ApiError::backend())?;
+    if let Err(error) = runtime.respond(request_id, outcome.clone()).await {
+        let _ = state
+            .universal
+            .update_turn_scoped(&id, &turn_id, "unknown_outcome", None);
+        if let Ok(sequence) = state.universal.append_event(
+            &id,
+            Some(&turn_id),
+            "turn.unknown",
+            &json!({"message":error.to_string()}),
+        ) {
+            publish_universal_event(&state, &id, sequence);
+        }
+        return Err(ApiError::backend());
+    }
     state
         .universal
-        .update_turn(&turn_id, "running", None)
+        .update_turn_scoped(&id, &turn_id, "running", None)
         .map_err(|_| ApiError::backend())?;
     let resolved = json!({"permissionId":permission,"turnId":turn_id,"outcome":outcome["outcome"]});
-    state
+    let sequence = state
         .universal
         .append_event(
             &id,
@@ -1586,6 +1783,7 @@ async fn v2_permission_decision(
             &resolved,
         )
         .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
     Ok(Json(resolved))
 }
 
@@ -1593,7 +1791,103 @@ async fn v2_resume_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    v2_session(State(state), Path(id)).await
+    let session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider == "codex" {
+        return Err(ApiError::native_v2_not_supported());
+    }
+    let workspace = fs::canonicalize(
+        session["workspace"]
+            .as_str()
+            .ok_or_else(ApiError::backend)?,
+    )
+    .map_err(|_| ApiError::bad_request("stored workspace is unavailable"))?;
+    let identity = SessionIdentity {
+        provider_id: provider,
+        instance_id: instance,
+        native_session_id: native.clone(),
+    };
+    let runtime = match state.acp.resume(&identity, &workspace).await {
+        Ok(runtime) => runtime,
+        Err(error) if error.to_string().contains("unsupported") => {
+            return Err(ApiError::resume_unsupported())
+        }
+        Err(_) => {
+            let _ = state.universal.update_session_state(&id, "disconnected");
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "managed runtime could not resume the stored ACP session",
+                code: Some("AGENT_UNAVAILABLE"),
+                retryable: true,
+            });
+        }
+    };
+    let generation = state
+        .acp
+        .runtime_generation(&identity)
+        .map_err(|_| ApiError::backend())?;
+    let sequence = state
+        .universal
+        .append_event(&id, None, "session.updated", &json!({"state":"idle"}))
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .update_session_state(&id, "idle")
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
+    spawn_acp_ingestion(
+        runtime,
+        Arc::clone(&state.universal),
+        state.universal_events.clone(),
+        id.clone(),
+        native,
+        generation,
+    );
+    let mut result = session;
+    result["state"] = json!("idle");
+    result["resumed"] = json!(true);
+    Ok(Json(result))
+}
+
+async fn v2_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let runtime = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?;
+    let capabilities = runtime
+        .as_ref()
+        .and_then(|(_, instance, _)| {
+            state.acp.snapshot()["providers"]
+                .as_array()?
+                .iter()
+                .find(|provider| provider["instance"]["instanceId"] == json!(instance))
+                .cloned()
+        })
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "session": session,
+        "activeTurn": state.universal.active_turn(&id).map_err(|_| ApiError::backend())?,
+        "messages": state.universal.messages(&id, 0, 500).map_err(|_| ApiError::backend())?,
+        "pendingPermissions": state.universal.permissions(&id).map_err(|_| ApiError::backend())?,
+        "lastEventSequence": state.universal.last_event_sequence(&id).map_err(|_| ApiError::backend())?,
+        "capabilities": capabilities,
+    })))
 }
 
 async fn v2_close_session(
@@ -1611,20 +1905,27 @@ async fn v2_close_session(
             .session_runtime(&id)
             .map_err(|_| ApiError::backend())?
         {
-            let _ = state
+            state
                 .acp
                 .close(&SessionIdentity {
                     provider_id: provider,
                     instance_id: instance,
                     native_session_id: native,
                 })
-                .await;
+                .await
+                .map_err(|_| ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "managed runtime shutdown outcome is uncertain",
+                    code: Some("AGENT_UNAVAILABLE"),
+                    retryable: true,
+                })?;
         }
     }
-    state
+    let sequence = state
         .universal
         .append_event(&id, None, "session.updated", &json!({"state":"closed"}))
         .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
     state
         .universal
         .update_session_state(&id, "closed")
@@ -1636,6 +1937,23 @@ async fn v2_cancel_turn(
     State(state): State<AppState>,
     Path((id, turn)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    let requested = state
+        .universal
+        .turn(&id, &turn)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let Some(active) = state
+        .universal
+        .active_turn(&id)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("turn is no longer active"));
+    };
+    if active["id"] != requested["id"] {
+        return Err(ApiError::conflict(
+            "requested turn is not the active turn for this session",
+        ));
+    }
     let (provider, instance, native) = state
         .universal
         .session_runtime(&id)
@@ -1643,33 +1961,51 @@ async fn v2_cancel_turn(
         .ok_or_else(session_not_found)?;
     if provider == "codex" {
         return Err(ApiError::native_v2_not_supported());
-    } else {
-        state
-            .acp
-            .runtime(&SessionIdentity {
-                provider_id: provider,
-                instance_id: instance,
-                native_session_id: native.clone(),
-            })
-            .map_err(|_| ApiError::backend())?
-            .cancel(&native)
-            .await
-            .map_err(|_| ApiError::backend())?;
     }
+    let runtime = state
+        .acp
+        .runtime(&SessionIdentity {
+            provider_id: provider.clone(),
+            instance_id: instance.clone(),
+            native_session_id: native.clone(),
+        })
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
     state
         .universal
-        .update_turn(&turn, "cancelling", None)
+        .update_turn_scoped(&id, &turn, "cancelling", None)
         .map_err(|_| ApiError::backend())?;
-    state
+    let sequence = state
         .universal
         .append_event(
             &id,
             Some(&turn),
-            "turn.cancelled",
+            "turn.cancelling",
             &json!({"state":"cancelling"}),
         )
         .map_err(|_| ApiError::backend())?;
-    Ok(Json(json!({"accepted": true, "turnId": turn})))
+    publish_universal_event(&state, &id, sequence);
+    if let Err(error) = runtime.cancel(&native).await {
+        let _ = state
+            .universal
+            .update_turn_scoped(&id, &turn, "unknown_outcome", None);
+        if let Ok(sequence) = state.universal.append_event(
+            &id,
+            Some(&turn),
+            "turn.unknown",
+            &json!({"message":error.to_string()}),
+        ) {
+            publish_universal_event(&state, &id, sequence);
+        }
+        return Err(ApiError::backend());
+    }
+    Ok(Json(
+        json!({"accepted": true, "state":"cancelling", "turnId": turn}),
+    ))
 }
 
 async fn v2_events_ws(
@@ -1678,47 +2014,67 @@ async fn v2_events_ws(
     axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let (provider, instance, native) = state
+    if state
         .universal
-        .session_runtime(&id)
+        .session(&id)
         .map_err(|_| ApiError::backend())?
-        .ok_or_else(session_not_found)?;
-    let replay = state
-        .universal
-        .events(&id, query.after.unwrap_or(0), 500)
-        .map_err(|_| ApiError::backend())?;
-    let runtime = if provider == "codex" {
-        None
-    } else {
-        state
-            .acp
-            .runtime(&SessionIdentity {
-                provider_id: provider,
-                instance_id: instance,
-                native_session_id: native,
-            })
-            .ok()
-    };
+        .is_none()
+    {
+        return Err(session_not_found());
+    }
+    let after = query.after.unwrap_or(0);
+    let live = state.universal_events.subscribe();
+    let store = Arc::clone(&state.universal);
+    let session_id = id.clone();
     Ok(ws.on_upgrade(move |mut socket| async move {
-        for event in replay {
-            if socket
-                .send(Message::Text(event.to_string().into()))
-                .await
-                .is_err()
-            {
-                return;
+        let mut live = live;
+        let high_water = match store.last_event_sequence(&session_id) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let mut cursor = after;
+        loop {
+            let page = match store.events(&session_id, cursor, 500) {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            if page.is_empty() {
+                break;
             }
-        }
-        if let Some(runtime) = runtime {
-            let mut events = runtime.events();
-            while let Ok(event) = events.recv().await {
+            let page_len = page.len();
+            for event in page {
+                let sequence = event["sequence"].as_i64().unwrap_or(cursor);
+                if sequence > high_water {
+                    break;
+                }
+                cursor = sequence;
                 if socket
                     .send(Message::Text(event.to_string().into()))
                     .await
                     .is_err()
                 {
-                    break;
+                    return;
                 }
+            }
+            if cursor >= high_water || page_len < 500 {
+                break;
+            }
+        }
+        while let Ok(event) = live.recv().await {
+            if event["sessionId"] != json!(session_id) {
+                continue;
+            }
+            let sequence = event["sequence"].as_i64().unwrap_or_default();
+            if sequence <= cursor {
+                continue;
+            }
+            cursor = sequence;
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
             }
         }
     }))
@@ -3120,6 +3476,12 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn publish_universal_event(state: &AppState, session_id: &str, sequence: i64) {
+    if let Ok(Some(event)) = state.universal.event(session_id, sequence) {
+        let _ = state.universal_events.send(event);
+    }
 }
 
 fn host_snapshot(state: &AppState, sessions: &Value) -> Value {

@@ -21,8 +21,10 @@ pub mod commands;
 pub mod connection;
 pub mod connection_setup;
 pub mod platform;
+pub mod session_events;
 pub mod telemetry;
 pub mod transport;
+pub mod turn_coordinator;
 pub mod universal;
 
 const DEADLINE: Duration = Duration::from_secs(30);
