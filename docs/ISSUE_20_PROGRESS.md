@@ -18,8 +18,9 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head before this sprint slice: `b6782ca`
-  (`feature/issue-20-universal-codexpilot`); the current local slice extends
+- Latest pushed implementation head: `480d9d4`
+  (`feature/issue-20-universal-codexpilot`); it includes the prior `f327b1f`
+  runtime/UI slice and the Windows fixture correction. The current slice extends
   exact multi-provider routing, configured-root enforcement, v2 pagination,
   close-state persistence, permission validation and Agent Monitor instance
   selection.
