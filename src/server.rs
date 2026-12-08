@@ -86,6 +86,8 @@ struct AcpManager {
 }
 
 impl AcpManager {
+    const MAX_SESSIONS: usize = 8;
+
     fn from_env() -> Result<Self> {
         let Some(executable) = std::env::var_os("CODEXPILOT_ACP_EXECUTABLE") else {
             return Ok(Self {
@@ -140,6 +142,15 @@ impl AcpManager {
     }
 
     async fn create_session(&self, cwd: &FsPath) -> Result<SessionIdentity> {
+        if self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .len()
+            >= Self::MAX_SESSIONS
+        {
+            bail!("managed ACP session limit reached; close an existing session first");
+        }
         let provider = self
             .provider
             .as_ref()
@@ -152,6 +163,16 @@ impl AcpManager {
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .insert(identity.clone(), runtime);
         Ok(identity)
+    }
+
+    async fn close(&self, identity: &SessionIdentity) -> Result<()> {
+        let runtime = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity)
+            .context("exact ACP provider, instance and session identity is not active")?;
+        runtime.shutdown().await
     }
 
     fn runtime(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
@@ -809,6 +830,10 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
             post(acp_cancel),
         )
         .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/close",
+            post(acp_close),
+        )
+        .route(
             "/agents/runtime/sessions/{provider}/{instance}/{session}/events",
             get(acp_events_ws),
         )
@@ -1017,6 +1042,19 @@ async fn acp_cancel(
     Ok(Json(json!({"cancelled": true})))
 }
 
+async fn acp_close(
+    State(state): State<AppState>,
+    Path(parts): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = acp_identity(parts);
+    state
+        .acp
+        .close(&identity)
+        .await
+        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
+    Ok(Json(json!({"closed": true})))
+}
+
 async fn acp_events_ws(
     State(state): State<AppState>,
     Path(parts): Path<(String, String, String)>,
@@ -1043,9 +1081,14 @@ async fn acp_events_ws(
 
 async fn connections(State(state): State<AppState>) -> Json<Value> {
     let mut snapshot = serde_json::to_value(&state.connections).unwrap_or_else(|_| json!({}));
-    if let Ok(path) =
-        platform::application_paths().map(|paths| paths.config_dir.join("connections.json"))
-    {
+    let configured_path = std::env::var_os("CODEXPILOT_CONNECTION_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            platform::application_paths()
+                .ok()
+                .map(|paths| paths.config_dir.join("connections.json"))
+        });
+    if let Some(path) = configured_path {
         if let Ok(config) = connection_setup::load(&path) {
             snapshot["configured"] = Value::Bool(config.is_some());
             snapshot["configuredProvider"] = config
