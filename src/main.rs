@@ -4,6 +4,7 @@ use codexpilot::{
     connection_setup::{self, ConnectionConfig},
     is_server_request, platform, relevant_event, Client,
 };
+use qrcode::{render::svg, render::unicode, EcLevel, QrCode};
 use serde_json::Value;
 use std::{
     fs,
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 mod server;
 
@@ -57,6 +58,8 @@ enum Command {
         new: bool,
         #[arg(long)]
         qr: bool,
+        #[arg(long, value_name = "PATH")]
+        svg: Option<PathBuf>,
     },
     /// Create or replace the local, secret-free connection provider setup.
     Setup {
@@ -255,7 +258,7 @@ async fn management_command(command: &Command) -> Result<()> {
             run_fixed("systemctl", &["--user", "--no-pager", "--plain", "status", "codexpilot.service"]).await
         }
         Command::Doctor => doctor().await,
-        Command::Pair { new, qr } => print_pairing_code(*new, *qr),
+        Command::Pair { new, qr, svg } => print_pairing_code(*new, *qr, svg.as_deref()).await,
         Command::Setup {
             provider,
             bind,
@@ -559,69 +562,84 @@ async fn stop_pid(pid: u32) -> Result<()> {
     Ok(())
 }
 
-fn print_pairing_code(rotate: bool, qr: bool) -> Result<()> {
-    let path = std::env::var_os("CODEXPILOT_CONFIG")
-        .map(PathBuf::from)
-        .or_else(default_config_path)
-        .context("configuration path unavailable")?;
-    let mut value: Value = serde_json::from_slice(
-        &fs::read(&path)
-            .with_context(|| format!("read local configuration at {}", path.display()))?,
-    )
-    .context("invalid CodexPilot configuration")?;
-    if rotate {
-        let pairing = value
-            .as_object_mut()
-            .context("CodexPilot configuration must be an object")?
-            .entry("pairing")
-            .or_insert_with(|| serde_json::json!({}));
-        let pairing = pairing
-            .as_object_mut()
-            .context("pairing configuration must be an object")?;
-        pairing.insert("code".to_owned(), Value::String(secure_hex(5)?));
-        pairing.insert("expires_at".to_owned(), Value::from(unix_now() + 600));
-        pairing.insert("attempts".to_owned(), Value::from(0));
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(&value)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temporary, &path)?;
-    }
-    let pairing = value
-        .get("pairing")
-        .or_else(|| value.get("pairingCode"))
-        .context("no active pairing challenge; start CodexPilot to create one")?;
-    let code = pairing
-        .get("code")
-        .or_else(|| pairing.get("pairingCode"))
-        .and_then(Value::as_str)
-        .context("pairing challenge has no code")?;
+async fn print_pairing_code(rotate: bool, qr: bool, svg_path: Option<&Path>) -> Result<()> {
+    let response = local_pairing_request(if rotate {
+        "pairing.rotate"
+    } else {
+        "pairing.get"
+    })
+    .await?;
+    let code = response["code"]
+        .as_str()
+        .context("local service returned no active pairing challenge")?;
     println!("Pairing code (local operator only): {code}");
-    if qr {
-        println!("Pairing QR payload: codexpilot://pair?code={code}");
+    if qr || svg_path.is_some() {
+        let endpoint = verified_pairing_endpoint()?;
+        let payload = format!("{}/#pair={code}", endpoint.trim_end_matches('/'));
+        if let Some(path) = svg_path {
+            let qr = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)?;
+            fs::write(path, qr.render::<svg::Color>().build())?;
+            println!("Pairing QR SVG: {}", path.display());
+        } else {
+            let qr = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)?;
+            println!(
+                "{}",
+                qr.render::<unicode::Dense1x2>().quiet_zone(true).build()
+            );
+        }
+        println!("Pairing URL: {payload}");
     }
-    if let Some(expires) = pairing
-        .get("expiresAt")
-        .or_else(|| pairing.get("expires_at"))
-        .and_then(Value::as_i64)
-    {
+    if let Some(expires) = response["expiresAt"].as_i64() {
         println!("Expires at (unix): {expires}");
     }
     Ok(())
 }
 
-fn secure_hex(bytes: usize) -> Result<String> {
-    let mut value = vec![0_u8; bytes];
-    getrandom::fill(&mut value).context("secure random generation failed")?;
-    Ok(value.iter().map(|byte| format!("{byte:02x}")).collect())
+async fn local_pairing_request(method: &str) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+        let path = std::env::var_os("CODEXPILOT_CONFIG")
+            .map(PathBuf::from)
+            .or_else(default_config_path)
+            .context("configuration path unavailable")?
+            .with_file_name("codexpilot-management.sock");
+        let mut stream = UnixStream::connect(&path)
+            .await
+            .with_context(|| format!("connect local management socket {}", path.display()))?;
+        stream
+            .write_all(format!("{{\"method\":\"{method}\"}}\n").as_bytes())
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        let value: Value = serde_json::from_str(&response)?;
+        if let Some(error) = value["error"].as_str() {
+            bail!("{error}");
+        }
+        Ok(value)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = method;
+        bail!("local pairing management is unavailable on this build")
+    }
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+fn verified_pairing_endpoint() -> Result<String> {
+    if let Some(endpoint) = std::env::var_os("CODEXPILOT_PAIRING_ENDPOINT") {
+        let endpoint = endpoint.to_string_lossy().to_string();
+        if endpoint.starts_with("https://") {
+            return Ok(endpoint);
+        }
+    }
+    let path = connection_config_path()?;
+    if let Some(config) = connection_setup::load(&path)? {
+        if let Some(endpoint) = config.endpoint {
+            if endpoint.starts_with("https://") {
+                return Ok(endpoint);
+            }
+        }
+    }
+    bail!("no verified HTTPS endpoint is configured; set CODEXPILOT_PAIRING_ENDPOINT or configure a connection provider")
 }

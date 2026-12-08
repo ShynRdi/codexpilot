@@ -27,6 +27,10 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
@@ -108,6 +112,68 @@ impl NativeProvider {
     fn connected(&self) -> Option<&Client> {
         self.connected.as_ref()
     }
+}
+
+#[cfg(unix)]
+fn spawn_local_management(auth: Arc<AuthState>) {
+    let path = auth.path.with_file_name("codexpilot-management.sock");
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else {
+        return;
+    };
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let listener = UnixListener::from_std(listener).ok();
+    let Some(listener) = listener else { return };
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let auth = Arc::clone(&auth);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let Some(Ok(line)) = lines.next_line().await.transpose() else {
+                    return;
+                };
+                let request = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+                let response = match request["method"].as_str() {
+                    Some("pairing.get") => auth
+                        .config
+                        .lock()
+                        .ok()
+                        .and_then(|config| config.pairing.clone())
+                        .map_or_else(
+                            || json!({"error":"no active pairing challenge"}),
+                            |pairing| json!({"code":pairing.code,"expiresAt":pairing.expires_at}),
+                        ),
+                    Some("pairing.rotate") => match auth.config.lock() {
+                        Ok(mut config) => match new_pairing_challenge() {
+                            Ok(pairing) => {
+                                let response =
+                                    json!({"code":pairing.code,"expiresAt":pairing.expires_at});
+                                config.pairing = Some(pairing);
+                                match save_config(&auth.path, &config) {
+                                    Ok(()) => response,
+                                    Err(error) => json!({"error":error.to_string()}),
+                                }
+                            }
+                            Err(error) => json!({"error":error.to_string()}),
+                        },
+                        Err(_) => json!({"error":"authentication state is unavailable"}),
+                    },
+                    _ => json!({"error":"unsupported local management method"}),
+                };
+                let _ = write.write_all(format!("{}\n", response).as_bytes()).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_local_management(_auth: Arc<AuthState>) {
+    // Windows named-pipe ACL management is implemented by the native service
+    // packaging target; no unauthenticated TCP fallback is permitted here.
 }
 
 #[derive(Clone)]
@@ -955,6 +1021,7 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
         attempts: Mutex::new(HashMap::new()),
         secure_cookie,
     });
+    spawn_local_management(Arc::clone(&auth));
     let attachments = Arc::new(AttachmentStore::new()?);
     let telemetry = Arc::new(TelemetryStore::open(
         config_path.with_file_name("telemetry.sqlite3"),
