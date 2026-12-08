@@ -18,7 +18,7 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head: `e6c45bf`
+- Latest pushed implementation head: `09e6f2b`
   (`feature/issue-20-universal-codexpilot`); it includes the CI/startup fixes,
   legacy ACP mutation closure, durable turn/session coordinator, normalized ACP
   event journal and replay, capability-aware ACP resume, restricted local
