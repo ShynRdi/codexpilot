@@ -101,6 +101,36 @@ impl AgentProvider for ManagedAcpProvider {
 }
 
 impl ManagedAcpProvider {
+    /// Build a provider only for integrations whose documented CLI exposes ACP
+    /// over stdio. The executable path is supplied by the operator; arguments
+    /// are fixed here so API callers cannot turn this into a shell launcher.
+    pub fn for_known_provider(
+        provider_id: &str,
+        executable: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+    ) -> Result<Self> {
+        let (display_name, args) = match provider_id {
+            "opencode" => ("OpenCode", vec!["acp".to_owned()]),
+            "github-copilot-cli" => (
+                "GitHub Copilot CLI",
+                vec!["--acp".to_owned(), "--stdio".to_owned()],
+            ),
+            "gemini-cli" => ("Gemini CLI", vec!["--experimental-acp".to_owned()]),
+            "custom-acp" => ("Custom ACP agent", Vec::new()),
+            other => bail!("no verified managed ACP adapter for provider {other}"),
+        };
+        Ok(Self {
+            descriptor: managed_acp_descriptor(provider_id, display_name),
+            config: ManagedAcpConfig {
+                provider_id: provider_id.to_owned(),
+                instance_id: format!("{provider_id}-managed"),
+                executable,
+                args,
+                cwd,
+            },
+        })
+    }
+
     pub async fn connect(&self) -> Result<ManagedAcpRuntime> {
         if self.descriptor.status == CapabilityStatus::Unsupported
             || self.descriptor.status == CapabilityStatus::Blocked
@@ -113,6 +143,36 @@ impl ManagedAcpProvider {
         let runtime = ManagedAcpRuntime::spawn(self.config.clone()).await?;
         runtime.initialize().await?;
         Ok(runtime)
+    }
+}
+
+fn managed_acp_descriptor(provider_id: &str, display_name: &str) -> AgentDescriptor {
+    let capabilities = AgentCapabilities {
+        discovery: CapabilityStatus::Experimental,
+        history: CapabilityStatus::Experimental,
+        resume: CapabilityStatus::Experimental,
+        live_attach: CapabilityStatus::Experimental,
+        streaming: CapabilityStatus::Experimental,
+        tools: CapabilityStatus::Experimental,
+        permissions: CapabilityStatus::Experimental,
+        cancellation: CapabilityStatus::Experimental,
+        steering: CapabilityStatus::Unsupported,
+        models: CapabilityStatus::Experimental,
+        attachments: CapabilityStatus::Unsupported,
+        usage: CapabilityStatus::Unsupported,
+        commands: CapabilityStatus::Unsupported,
+    };
+    AgentDescriptor {
+        provider_id: provider_id.to_owned(),
+        display_name: display_name.to_owned(),
+        protocol: "agent-client-protocol-stdio".to_owned(),
+        version: "v1".to_owned(),
+        status: CapabilityStatus::Experimental,
+        capabilities,
+        limitation: Some(
+            "ACP support is experimental and depends on the locally installed CLI and its authentication state."
+                .to_owned(),
+        ),
     }
 }
 
@@ -222,31 +282,31 @@ impl AgentRegistry {
                 "custom-acp",
                 "Custom ACP agent",
                 CapabilityStatus::Experimental,
-                "Protocol negotiation is available; no process adapter is enabled yet.",
+                "Generic ACP is available when an operator supplies an absolute executable and working directory.",
             ),
             (
                 "claude-code",
                 "Claude Code",
                 CapabilityStatus::Unsupported,
-                "No verified structured adapter or native runner evidence is present.",
+                "The official Claude Code integration surface is its CLI/Agent SDK; no ACP adapter is claimed here.",
             ),
             (
                 "opencode",
                 "OpenCode",
-                CapabilityStatus::Unsupported,
-                "No verified structured adapter or native runner evidence is present.",
+                CapabilityStatus::Experimental,
+                "OpenCode ACP is available when the locally installed CLI is launched with its ACP subcommand.",
             ),
             (
                 "github-copilot-cli",
                 "GitHub Copilot CLI",
-                CapabilityStatus::Unsupported,
-                "The existing GitHub Center is read-only repository metadata, not an agent adapter.",
+                CapabilityStatus::Experimental,
+                "GitHub Copilot CLI ACP is available in its documented preview mode when the CLI is installed and authenticated.",
             ),
             (
                 "gemini-cli",
                 "Gemini CLI",
-                CapabilityStatus::Unsupported,
-                "No verified structured adapter or native runner evidence is present.",
+                CapabilityStatus::Experimental,
+                "Gemini CLI ACP is experimental and requires the locally installed CLI's experimental ACP flag.",
             ),
             (
                 "cursor-cli",
@@ -341,5 +401,49 @@ mod tests {
             .unwrap();
         assert_eq!(aider["status"], "BLOCKED");
         assert_eq!(aider["capabilities"]["streaming"], "UNSUPPORTED");
+    }
+
+    #[test]
+    fn known_acp_launchers_use_fixed_protocol_arguments() {
+        let cwd = std::env::current_dir().unwrap();
+        let opencode = ManagedAcpProvider::for_known_provider(
+            "opencode",
+            std::path::PathBuf::from("/usr/local/bin/opencode"),
+            cwd.clone(),
+        )
+        .unwrap();
+        assert_eq!(opencode.config.args, ["acp"]);
+        assert_eq!(opencode.descriptor.protocol, "agent-client-protocol-stdio");
+
+        let copilot = ManagedAcpProvider::for_known_provider(
+            "github-copilot-cli",
+            std::path::PathBuf::from("/usr/local/bin/copilot"),
+            cwd.clone(),
+        )
+        .unwrap();
+        assert_eq!(copilot.config.args, ["--acp", "--stdio"]);
+
+        let gemini = ManagedAcpProvider::for_known_provider(
+            "gemini-cli",
+            std::path::PathBuf::from("/usr/local/bin/gemini"),
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(gemini.config.args, ["--experimental-acp"]);
+    }
+
+    #[test]
+    fn unknown_provider_cannot_become_an_arbitrary_process_adapter() {
+        let result = ManagedAcpProvider::for_known_provider(
+            "not-a-provider",
+            std::path::PathBuf::from("/tmp/agent"),
+            std::env::current_dir().unwrap(),
+        );
+        match result {
+            Ok(_) => panic!("unknown provider must be rejected"),
+            Err(error) => assert!(error
+                .to_string()
+                .contains("no verified managed ACP adapter")),
+        }
     }
 }

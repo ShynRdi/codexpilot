@@ -32,8 +32,9 @@ use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use codexpilot::{
-    agent::AgentRegistry,
-    commands, connection, platform, relevant_event,
+    acp_runtime::ManagedAcpRuntime,
+    agent::{AgentProvider, AgentRegistry, ManagedAcpProvider, SessionIdentity},
+    commands, connection, connection_setup, platform, relevant_event,
     telemetry::{RateLimitResponse, TelemetryStore},
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
@@ -75,6 +76,92 @@ struct AppState {
     push: Arc<PushSender>,
     agents: AgentRegistry,
     connections: connection::ConnectionSnapshot,
+    acp: Arc<AcpManager>,
+}
+
+#[derive(Clone)]
+struct AcpManager {
+    provider: Option<ManagedAcpProvider>,
+    sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
+}
+
+impl AcpManager {
+    fn from_env() -> Result<Self> {
+        let Some(executable) = std::env::var_os("CODEXPILOT_ACP_EXECUTABLE") else {
+            return Ok(Self {
+                provider: None,
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+            });
+        };
+        let provider_id =
+            std::env::var("CODEXPILOT_ACP_PROVIDER").unwrap_or_else(|_| "custom-acp".to_owned());
+        let cwd = std::env::var_os("CODEXPILOT_ACP_CWD")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let mut provider =
+            ManagedAcpProvider::for_known_provider(&provider_id, PathBuf::from(executable), cwd)?;
+        if provider_id == "custom-acp" {
+            let args = match std::env::var("CODEXPILOT_ACP_ARGS") {
+                Ok(value) => serde_json::from_str::<Vec<String>>(&value)
+                    .context("CODEXPILOT_ACP_ARGS must be a JSON string array")?,
+                Err(_) => Vec::new(),
+            };
+            provider.config.args = args;
+        }
+        if let Some(instance_id) = std::env::var_os("CODEXPILOT_ACP_INSTANCE") {
+            provider.config.instance_id = instance_id.to_string_lossy().into_owned();
+        }
+        provider.config.validate()?;
+        Ok(Self {
+            provider: Some(provider),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn snapshot(&self) -> Value {
+        let provider = self.provider.as_ref().map(|value| value.descriptor());
+        let sessions = self
+            .sessions
+            .lock()
+            .map(|values| {
+                values
+                    .keys()
+                    .map(|identity| {
+                        json!({
+                            "providerId": identity.provider_id,
+                            "instanceId": identity.instance_id,
+                            "nativeSessionId": identity.native_session_id,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        json!({"configured": self.provider.is_some(), "provider": provider, "sessions": sessions})
+    }
+
+    async fn create_session(&self, cwd: &FsPath) -> Result<SessionIdentity> {
+        let provider = self
+            .provider
+            .as_ref()
+            .context("no managed ACP provider is configured")?;
+        let runtime = provider.connect().await?;
+        let native_session_id = runtime.new_session(cwd).await?;
+        let identity = runtime.identity(&native_session_id)?;
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), runtime);
+        Ok(identity)
+    }
+
+    fn runtime(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .get(identity)
+            .cloned()
+            .context("exact ACP provider, instance and session identity is not active")
+    }
 }
 
 struct AttachmentStore {
@@ -288,6 +375,16 @@ struct PairRequest {
 #[derive(Debug, Deserialize)]
 struct NewSessionRequest {
     cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcpSessionRequest {
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcpPromptRequest {
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -652,6 +749,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
             options.tls_cert.is_some(),
             options.secure_cookies,
         ),
+        acp: Arc::new(AcpManager::from_env()?),
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -700,6 +798,20 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
         .route("/agents", get(agents))
+        .route("/agents/runtime", get(acp_runtime_status))
+        .route("/agents/runtime/sessions", post(acp_create_session))
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/prompt",
+            post(acp_prompt),
+        )
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/cancel",
+            post(acp_cancel),
+        )
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/events",
+            get(acp_events_ws),
+        )
         .route("/connections", get(connections))
         .route("/models", get(models))
         .route("/usage", get(usage))
@@ -831,11 +943,118 @@ async fn capabilities() -> Json<Value> {
 }
 
 async fn agents(State(state): State<AppState>) -> Json<Value> {
-    Json(state.agents.snapshot())
+    let mut snapshot = state.agents.snapshot();
+    snapshot["runtime"] = state.acp.snapshot();
+    Json(snapshot)
+}
+
+async fn acp_runtime_status(State(state): State<AppState>) -> Json<Value> {
+    Json(state.acp.snapshot())
+}
+
+async fn acp_create_session(
+    State(state): State<AppState>,
+    Json(body): Json<AcpSessionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let cwd = FsPath::new(&body.cwd);
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(ApiError::bad_request(
+            "ACP cwd must be an existing absolute directory",
+        ));
+    }
+    let identity = state
+        .acp
+        .create_session(cwd)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({
+        "providerId": identity.provider_id,
+        "instanceId": identity.instance_id,
+        "nativeSessionId": identity.native_session_id,
+    })))
+}
+
+fn acp_identity(parts: (String, String, String)) -> SessionIdentity {
+    SessionIdentity {
+        provider_id: parts.0,
+        instance_id: parts.1,
+        native_session_id: parts.2,
+    }
+}
+
+async fn acp_prompt(
+    State(state): State<AppState>,
+    Path(parts): Path<(String, String, String)>,
+    Json(body): Json<AcpPromptRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = acp_identity(parts);
+    let runtime = state
+        .acp
+        .runtime(&identity)
+        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
+    let result = runtime
+        .prompt(&identity.native_session_id, &body.text)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(
+        json!({"providerId": identity.provider_id, "instanceId": identity.instance_id, "nativeSessionId": identity.native_session_id, "response": result}),
+    ))
+}
+
+async fn acp_cancel(
+    State(state): State<AppState>,
+    Path(parts): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = acp_identity(parts);
+    let runtime = state
+        .acp
+        .runtime(&identity)
+        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
+    runtime
+        .cancel(&identity.native_session_id)
+        .await
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"cancelled": true})))
+}
+
+async fn acp_events_ws(
+    State(state): State<AppState>,
+    Path(parts): Path<(String, String, String)>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let identity = acp_identity(parts);
+    let runtime = state
+        .acp
+        .runtime(&identity)
+        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let mut events = runtime.events();
+        while let Ok(event) = events.recv().await {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }))
 }
 
 async fn connections(State(state): State<AppState>) -> Json<Value> {
-    Json(serde_json::to_value(&state.connections).unwrap_or_else(|_| json!({})))
+    let mut snapshot = serde_json::to_value(&state.connections).unwrap_or_else(|_| json!({}));
+    if let Ok(path) =
+        platform::application_paths().map(|paths| paths.config_dir.join("connections.json"))
+    {
+        if let Ok(config) = connection_setup::load(&path) {
+            snapshot["configured"] = Value::Bool(config.is_some());
+            snapshot["configuredProvider"] = config
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok())
+                .unwrap_or(Value::Null);
+        }
+    }
+    Json(snapshot)
 }
 
 async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {

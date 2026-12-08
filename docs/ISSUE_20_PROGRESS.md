@@ -34,13 +34,13 @@ metadata, reproducible commands and evidence classifications.
 | Phase | Status | Evidence / limitation |
 | --- | --- | --- |
 | U00 | PASS | Repository and GitHub audit recorded above; architecture artifacts present. |
-| U01 | IN PROGRESS | `platform` and `transport` modules now centralize application paths, endpoint override, service-manager metadata and Unix/named-pipe target seams. Linux compiles/tests; native macOS/Windows/WSL runners are not available here. |
-| U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` now performs local ZIP checksum verification and staged rollback-safe replacement; PowerShell execution and service lifecycle remain untested. |
-| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Authenticated `/api/connections` exposes a read-only provider registry; no public provider login/exposure is automated. |
-| U04 | IN PROGRESS | Existing exact Codex thread identity/routing is preserved. Authenticated `/api/agents` now exposes provider, instance and capability metadata with explicit unsupported controls; additional adapters are not claimed. |
-| U05 | IN PROGRESS | Existing JSON-RPC transport now uses a 4 MiB bounded frame encoder/parser, method-size validation and exact protocol negotiation helpers with unit tests. No additional-agent ACP support is claimed until a compatible native agent is tested. |
-| U06 | IN PROGRESS / BLOCKED | `/api/agents` now catalogs Codex as VERIFIED, custom ACP as EXPERIMENTAL, additional named integrations as UNSUPPORTED, and Aider as BLOCKED. Additional agent binaries, accounts, protocol terms and native runners remain prerequisites for real adapters. |
-| U07 | IN PROGRESS | PR #19 Chromium fixture is preserved. WebKit/Firefox/physical device screenshot evidence remains separate. |
+| U01 | IN PROGRESS | `platform` and `transport` modules centralize application paths, endpoint override, service-manager metadata and Unix/named-pipe target seams. `.github/workflows/native-platform.yml` now requests native Linux/macOS/Windows x86_64 and ARM64 hosted runners, builds release binaries and executes them; hosted evidence is still pending. |
+| U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement; `scripts/test-installer.ps1` now covers fresh/repeat/checksum/rollback cases, but PowerShell execution remains pending on a Windows runner. |
+| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. `codexpilot setup`, `connect status`, `connect doctor`, explicit `connect start/stop`, `pair --new` and `pair --qr` are implemented with secret-free persisted connection setup and allow-listed provider commands. Real provider credentials/login and public exposure remain untested. |
+| U04 | IN PROGRESS | Exact provider/instance/session identity is now represented by `SessionRouter`; authenticated server routes create, prompt, cancel and stream managed ACP sessions without cross-provider fallback. Native Codex routing remains unchanged. |
+| U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime now negotiates, creates/loads sessions, prompts, streams notifications and permission requests, cancels and fails pending work on disconnect. Deterministic executable fixture and two-provider isolation integration tests pass. Backpressure and real third-party acceptance remain open. |
+| U06 | IN PROGRESS | OpenCode, GitHub Copilot CLI and Gemini CLI now have fixed documented ACP launch arguments; generic ACP is operator-configurable, Claude remains explicitly non-ACP/unsupported, and unverified providers remain disabled. Real authenticated execution is not tested without disposable accounts. |
+| U07 | IN PROGRESS | Agent Monitor now launches configured ACP sessions, submits prompts, displays streamed events and cancels exact sessions; Connectivity reads configured provider state. Existing PR #19 behavior suite is expanded with agent/connectivity navigation. CI runs Chromium/WebKit/Firefox; local screenshot execution is blocked because Python Playwright is not installed. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |
 
@@ -50,7 +50,12 @@ metadata, reproducible commands and evidence classifications.
 - Library/server unit tests: PASS, 16 + 21 tests.
 - Mock Unix-socket integration tests: PASS with approved elevated permission;
   the default sandbox alone cannot bind their disposable sockets (`EPERM`).
-- Frontend typecheck/build: PASS after the first implementation milestone.
+- Frontend typecheck/build: PASS after the ACP/server/UI milestone.
+- Managed ACP integration: PASS, `cargo test --locked --test acp_runtime -- --nocapture` (2 tests).
+- Rust all-target compile and Clippy: PASS after the ACP server/runtime milestone.
+- CLI setup smoke: PASS for `setup --provider tailscale-serve`, `connect status` and `connect doctor` using an isolated temporary configuration.
+- PowerShell installer execution: NOT_TESTED locally (`pwsh` is unavailable); deterministic fixture is queued in the native Windows workflow.
+- Local Playwright screenshot run: BLOCKED locally (`python3` has no `playwright` module); CI installs Playwright 1.57 with Chromium/WebKit/Firefox.
 - Focused post-change Rust checks: PASS, 25 library and 21 server tests; Clippy
   PASS. Consolidated Phase 0/1 verification is PASS.
 

@@ -173,6 +173,14 @@ class Fixture:
                 for t, data in self.thread.items()]}})
         if p == "/api/capabilities":
             return send({"commands": []})  # Exercise the shipped command registry.
+        if p == "/api/agents":
+            return send({"providers": [{"providerId": "codex", "displayName": "Codex app-server",
+                                         "protocol": "fixture", "version": "test", "status": "VERIFIED"}],
+                         "instances": [], "runtime": {"configured": False, "sessions": []}})
+        if p == "/api/connections":
+            return send({"bind": "127.0.0.1:8787", "loopback": True, "secureOrigin": False,
+                         "providers": [{"id": "loopback", "displayName": "Loopback", "status": "ready",
+                                        "limitation": "Fixture private path"}]})
         if p == "/api/models":
             return send({"data": [
                 {"id": "fixture-catalog", "model": "fixture-model", "displayName": "Fixture model",
@@ -561,6 +569,19 @@ def nav(page, f):
     require(not f.posts(), "Read-only navigation emitted mutations")
 
 
+def agent_connectivity_surfaces(page, f):
+    home(page)
+    page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+    page.get_by_role("button", name=re.compile(r"Agent monitor")).click()
+    expect(page.get_by_text("Managed ACP runtime is not configured")).to_be_visible()
+    geometry(page)
+    page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+    page.get_by_role("button", name=re.compile(r"Connectivity")).click()
+    expect(page.get_by_text("Private by default.")).to_be_visible()
+    expect(page.get_by_text("Loopback")).to_be_visible()
+    require(not f.posts(), "Agent/connectivity read-only surfaces emitted mutations")
+
+
 def focus_touch(page, f):
     home(page)
     open_session(page)
@@ -583,6 +604,7 @@ CASES = {
     "steer-interrupt": steer_interrupt, "stored-resume": stored_resume, "pairing": pairing,
     "attachment": attachment, "queue": queue, "approval-readonly": approval_readonly,
     "navigation": nav, "focus-touch": focus_touch,
+    "agent-connectivity": agent_connectivity_surfaces,
 }
 
 

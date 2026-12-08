@@ -18,6 +18,7 @@ pub mod acp_runtime;
 pub mod agent;
 pub mod commands;
 pub mod connection;
+pub mod connection_setup;
 pub mod platform;
 pub mod telemetry;
 pub mod transport;

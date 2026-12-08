@@ -344,6 +344,13 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 .connection-summary > div > .status-dot { position: absolute; top: 3px; left: 0; }
 .security-event { display: flex; align-items: center; gap: 11px; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
 .ecosystem-setting .secondary-button { min-width: 64px; }
+.managed-agent-card { align-items: flex-start; }
+.managed-agent-card > div { min-width: 0; width: 100%; }
+.managed-agent-card .inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.managed-agent-card input { min-width: 0; flex: 1 1 220px; min-height: 38px; padding: 0 11px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; outline: 0; }
+.managed-agent-card input:focus { border-color: rgba(197,181,244,.55); }
+.managed-agent-card .activity-list { margin-top: 14px; }
+.managed-agent-card .error-copy { margin: 10px 0 0; color: var(--error); font-size: 11px; }
 .push-status-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 .push-control { justify-content: space-between; flex-wrap: wrap; }
 .button-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
