@@ -66,12 +66,13 @@ async fn busy_pipe_and_wait_timeout_do_not_block_tokio() -> anyhow::Result<()> {
     let server = ServerOptions::new().max_instances(1).create(&name)?;
     let accept = tokio::spawn(async move { server.connect().await });
     let client = connect_windows(&name, false).await?;
-    accept.await.expect("fixture task panicked")?;
+    let accepted = accept.await.expect("fixture task panicked")?;
     let busy = timeout(Duration::from_millis(250), connect_windows(&name, false)).await;
     assert!(
         busy.is_err(),
         "busy pipe should remain bounded by the test timeout"
     );
+    drop(accepted);
     drop(client);
 
     let missing = pipe_name("wait-timeout");

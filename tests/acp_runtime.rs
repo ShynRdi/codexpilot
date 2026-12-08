@@ -31,24 +31,28 @@ async fn prompt_with_explicit_permission(
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_runtime.prompt(&prompt_session, text).await.unwrap() });
-    loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        if event["method"] == "acp/request" {
-            runtime
-                .respond(
-                    event["params"]["requestId"].clone(),
-                    json!({"outcome":{"outcome":"selected","optionId":"reject"}}),
-                )
-                .await
-                .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::pin!(prompt);
+        loop {
+            tokio::select! {
+                result = &mut prompt => return result.unwrap(),
+                event = events.recv() => {
+                    let event = event.unwrap();
+                    if event["method"] == "acp/request" {
+                        runtime
+                            .respond(
+                                event["params"]["requestId"].clone(),
+                                json!({"outcome":{"outcome":"selected","optionId":"reject"}}),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
         }
-        if prompt.is_finished() {
-            return prompt.await.unwrap();
-        }
-    }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

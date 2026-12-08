@@ -512,6 +512,24 @@ impl ApiError {
             retryable: true,
         }
     }
+
+    fn native_v2_not_supported() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "native Codex v2 mutations are not enabled until version-matched event evidence is available",
+            code: Some("NATIVE_V2_NOT_SUPPORTED"),
+            retryable: false,
+        }
+    }
+
+    fn legacy_acp_mutation_gone() -> Self {
+        Self {
+            status: StatusCode::GONE,
+            message: "legacy managed ACP mutation removed; use the authenticated /api/v2 session coordinator",
+            code: Some("ACP_LEGACY_MUTATION_GONE"),
+            retryable: false,
+        }
+    }
 }
 
 fn session_not_found() -> ApiError {
@@ -549,16 +567,6 @@ struct PairRequest {
 #[derive(Debug, Deserialize)]
 struct NewSessionRequest {
     cwd: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcpSessionRequest {
-    cwd: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AcpPromptRequest {
-    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1224,18 +1232,7 @@ async fn v2_create_session(
     let workspace = workspace.to_string_lossy().into_owned();
     let (provider_id, native_session_id, display_name, protocol) =
         if body.instance_id == "local-daemon" {
-            let client = state.client.require()?;
-            let thread = client
-                .start_thread(Some(FsPath::new(&workspace)))
-                .await
-                .map_err(|_| ApiError::backend())?;
-            let native = thread["id"].as_str().ok_or_else(ApiError::backend)?;
-            (
-                "codex".to_owned(),
-                native.to_owned(),
-                "Codex app-server".to_owned(),
-                "native-json-rpc".to_owned(),
-            )
+            return Err(ApiError::native_v2_not_supported());
         } else {
             if !state.acp.has_provider(&body.instance_id) {
                 return Err(ApiError {
@@ -1341,6 +1338,14 @@ async fn v2_create_turn(
         .session(&id)
         .map_err(|_| ApiError::backend())?
         .ok_or_else(session_not_found)?;
+    let (provider_id, _instance_id, _native_session_id) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider_id == "codex" {
+        return Err(ApiError::native_v2_not_supported());
+    }
     let turn = state
         .universal
         .create_turn(&id, &body.client_request_id)
@@ -1637,12 +1642,7 @@ async fn v2_cancel_turn(
         .map_err(|_| ApiError::backend())?
         .ok_or_else(session_not_found)?;
     if provider == "codex" {
-        state
-            .client
-            .require()?
-            .interrupt(&native, &turn)
-            .await
-            .map_err(|_| ApiError::backend())?;
+        return Err(ApiError::native_v2_not_supported());
     } else {
         state
             .acp
@@ -1734,26 +1734,8 @@ async fn acp_runtime_status(State(state): State<AppState>) -> Json<Value> {
     Json(state.acp.snapshot())
 }
 
-async fn acp_create_session(
-    State(state): State<AppState>,
-    Json(body): Json<AcpSessionRequest>,
-) -> Result<Json<Value>, ApiError> {
-    let cwd = FsPath::new(&body.cwd);
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(ApiError::bad_request(
-            "ACP cwd must be an existing absolute directory",
-        ));
-    }
-    let identity = state
-        .acp
-        .create_session(None, cwd)
-        .await
-        .map_err(|_| ApiError::backend())?;
-    Ok(Json(json!({
-        "providerId": identity.provider_id,
-        "instanceId": identity.instance_id,
-        "nativeSessionId": identity.native_session_id,
-    })))
+async fn acp_create_session(State(_state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Err(ApiError::legacy_acp_mutation_gone())
 }
 
 fn acp_identity(parts: (String, String, String)) -> SessionIdentity {
@@ -1765,51 +1747,24 @@ fn acp_identity(parts: (String, String, String)) -> SessionIdentity {
 }
 
 async fn acp_prompt(
-    State(state): State<AppState>,
-    Path(parts): Path<(String, String, String)>,
-    Json(body): Json<AcpPromptRequest>,
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let identity = acp_identity(parts);
-    let runtime = state
-        .acp
-        .runtime(&identity)
-        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
-    let result = runtime
-        .prompt(&identity.native_session_id, &body.text)
-        .await
-        .map_err(|_| ApiError::backend())?;
-    Ok(Json(
-        json!({"providerId": identity.provider_id, "instanceId": identity.instance_id, "nativeSessionId": identity.native_session_id, "response": result}),
-    ))
+    Err(ApiError::legacy_acp_mutation_gone())
 }
 
 async fn acp_cancel(
-    State(state): State<AppState>,
-    Path(parts): Path<(String, String, String)>,
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let identity = acp_identity(parts);
-    let runtime = state
-        .acp
-        .runtime(&identity)
-        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
-    runtime
-        .cancel(&identity.native_session_id)
-        .await
-        .map_err(|_| ApiError::backend())?;
-    Ok(Json(json!({"cancelled": true})))
+    Err(ApiError::legacy_acp_mutation_gone())
 }
 
 async fn acp_close(
-    State(state): State<AppState>,
-    Path(parts): Path<(String, String, String)>,
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let identity = acp_identity(parts);
-    state
-        .acp
-        .close(&identity)
-        .await
-        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
-    Ok(Json(json!({"closed": true})))
+    Err(ApiError::legacy_acp_mutation_gone())
 }
 
 async fn acp_events_ws(
