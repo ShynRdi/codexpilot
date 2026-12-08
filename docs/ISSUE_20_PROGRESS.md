@@ -65,10 +65,17 @@ metadata, reproducible commands and evidence classifications.
 - Current frontend acceptance after Agent Monitor v2 wiring:
   `corepack npm --prefix web run typecheck`: PASS; Vite production build:
   PASS.
+- Local Playwright 1.57.0 matrix: 304 PASS, 0 FAIL, 1 BLOCKED across
+  Chromium/Firefox and the full configured viewport/case matrix; the blocked
+  case is WebKit startup because this host lacks `libwoff2dec.so.1.0.2`.
+  Screenshots and reports are in `/tmp/codexpilot-ui-all` and were visually
+  inspected for representative mobile conversation, desktop Connectivity and
+  desktop navigation screens.
 - Rust all-target compile and Clippy: PASS after the ACP server/runtime milestone.
 - CLI setup smoke: PASS for `setup --provider tailscale-serve`, `connect status` and `connect doctor` using an isolated temporary configuration.
 - PowerShell installer execution: NOT_TESTED locally (`pwsh` is unavailable); deterministic fixture is queued in the native Windows workflow.
-- Local Playwright screenshot run: BLOCKED locally (`python3` has no `playwright` module); CI installs Playwright 1.57 with Chromium/WebKit/Firefox.
+- Local Playwright 1.57.0 screenshot run: 304 PASS, 0 FAIL, 1 BLOCKED;
+  WebKit could not launch because the host lacks `libwoff2dec.so.1.0.2`.
 - `cargo audit --no-fetch --stale`: PASS with one existing allowed unmaintained warning
   (`rustls-pemfile` RUSTSEC-2025-0134; no fixed upgrade available).
 - `cargo deny check`: NOT_COMPLETED because the sandbox cannot acquire the global
