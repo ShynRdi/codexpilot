@@ -2,6 +2,42 @@
 
 The roadmap is the source of truth. Implementation, tests and real-host acceptance are separate gates. Do not claim a phase is complete without evidence. Keep later phases in order; security prerequisites apply from the beginning.
 
+## Universal CodexPilot 2.0 — issue #20 master roadmap
+
+Issue #20 is the authoritative expansion roadmap for the next product line. The
+existing phases below remain the verified v1/v1.0.x baseline and must not be
+regressed. The 2.0 work is tracked in dependency order as U00–U09; a checked
+box means the corresponding evidence is recorded in
+[`docs/ISSUE_20_PROGRESS.md`](docs/ISSUE_20_PROGRESS.md), not that a design
+document or mock is being treated as an implementation.
+
+- [x] **U00 — Baseline and architecture:** current `main`, PR #19, release state,
+  native protocol, current capabilities, and test boundaries audited; roadmap,
+  matrices, design system and evidence ledger persisted.
+- [ ] **U01 — Cross-platform runtime:** local transport, platform paths, service
+  lifecycle and native-target evidence for Linux, macOS, Windows and WSL2.
+- [ ] **U02 — Universal installer:** checksum-verified POSIX and PowerShell
+  installation, idempotent upgrade/uninstall, doctor and rollback evidence.
+- [ ] **U03 — Connection manager:** provider-neutral detection and guided,
+  consent-gated connection lifecycle with secure pairing and WebSocket checks.
+- [ ] **U04 — Universal agent core:** provider/instance/session identity and
+  capability-driven routing while preserving exact Codex thread isolation.
+- [ ] **U05 — ACP:** negotiated protocol surface, bounded messages, cancellation,
+  backpressure and safe callbacks for compatible agents.
+- [ ] **U06 — Agent integrations:** Codex preservation plus separately evidenced
+  adapters; unsupported or blocked capabilities stay visible and disabled.
+- [ ] **U07 — Premium UI/UX:** responsive, accessible, capability-driven surfaces
+  and reviewed screenshot baselines across supported client families.
+- [ ] **U08 — Security and reliability:** isolation, SSRF/path safety, resource
+  limits, crash/reconnect and connection/provider failure testing.
+- [ ] **U09 — Acceptance and release:** cross-browser/device/package/native
+  matrix, performance evidence, reviewable PRs and explicit release approval.
+
+The current branch is intentionally based on the verified PR #19 candidate
+(`fe4b9ca`) so its UI regression suite and security corrections remain in scope.
+No public exposure, production change, automatic merge, issue close, release
+publication, or native-daemon restart is authorized by this roadmap.
+
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Technical Proof of Concept | PASS — disposable real-host two-client acceptance complete |
