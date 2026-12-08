@@ -24,10 +24,10 @@ metadata, reproducible commands and evidence classifications.
 | Phase | Status | Evidence / limitation |
 | --- | --- | --- |
 | U00 | PASS | Repository and GitHub audit recorded above; architecture artifacts present. |
-| U01 | IN PROGRESS | Existing Linux Unix-socket transport is verified. Cross-platform transport/path abstraction is next; native macOS/Windows/WSL runners are not available in this workspace. |
-| U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. PowerShell installer and cross-platform lifecycle tests are next. |
-| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Provider registry is next; no public provider login/exposure will be automated. |
-| U04 | IN PROGRESS | Existing exact Codex thread identity/routing is preserved. Provider-neutral capability model is next. |
+| U01 | IN PROGRESS | `platform` and `transport` modules now centralize application paths, endpoint override, service-manager metadata and Unix/named-pipe target seams. Linux compiles/tests; native macOS/Windows/WSL runners are not available here. |
+| U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` now performs local ZIP checksum verification and staged rollback-safe replacement; PowerShell execution and service lifecycle remain untested. |
+| U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Authenticated `/api/connections` exposes a read-only provider registry; no public provider login/exposure is automated. |
+| U04 | IN PROGRESS | Existing exact Codex thread identity/routing is preserved. Authenticated `/api/agents` now exposes provider, instance and capability metadata with explicit unsupported controls; additional adapters are not claimed. |
 | U05 | NOT STARTED | No ACP claim until negotiated, bounded protocol tests exist. |
 | U06 | BLOCKED/PENDING | Additional agent accounts, binaries, protocol terms and native runners are prerequisites. |
 | U07 | IN PROGRESS | PR #19 Chromium fixture is preserved. WebKit/Firefox/physical device screenshot evidence remains separate. |
@@ -41,8 +41,10 @@ metadata, reproducible commands and evidence classifications.
 - Mock Unix-socket integration tests: NOT PASS in the default sandbox because
   socket bind returned `Operation not permitted`; rerun with approved elevated
   test permission is required and must remain disposable.
-- Frontend typecheck/build did not run in the chained baseline command after the
-  socket-test failure; it is a required next gate.
+- Frontend typecheck/build: PASS after the first implementation milestone.
+- Focused post-change Rust checks: PASS, 22 library and 21 server tests; Clippy
+  PASS. Full mock-socket rerun still requires the approved elevated sandbox
+  permission.
 
 ## Safety boundaries
 
