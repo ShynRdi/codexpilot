@@ -16,12 +16,14 @@ use tokio_tungstenite::{client_async, tungstenite::Message};
 pub mod acp;
 pub mod acp_runtime;
 pub mod agent;
+pub mod agents;
 pub mod commands;
 pub mod connection;
 pub mod connection_setup;
 pub mod platform;
 pub mod telemetry;
 pub mod transport;
+pub mod universal;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_PAGE_COUNT: usize = 1_000;

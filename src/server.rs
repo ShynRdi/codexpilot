@@ -34,8 +34,10 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 use codexpilot::{
     acp_runtime::ManagedAcpRuntime,
     agent::{AgentProvider, AgentRegistry, ManagedAcpProvider, SessionIdentity},
+    agents::supervisor::{Reservation, SessionCapacity},
     commands, connection, connection_setup, platform, relevant_event,
     telemetry::{RateLimitResponse, TelemetryStore},
+    universal::UniversalStore,
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
 
@@ -73,6 +75,7 @@ struct AppState {
     attachments: Arc<AttachmentStore>,
     telemetry: Arc<TelemetryStore>,
     productivity: Arc<ProductivityStore>,
+    universal: Arc<UniversalStore>,
     push: Arc<PushSender>,
     agents: AgentRegistry,
     connections: connection::ConnectionSnapshot,
@@ -108,17 +111,45 @@ impl NativeProvider {
 struct AcpManager {
     provider: Option<ManagedAcpProvider>,
     sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
+    reservations: Arc<Mutex<HashMap<SessionIdentity, Reservation>>>,
+    capacity: Arc<SessionCapacity>,
 }
 
 impl AcpManager {
-    const MAX_SESSIONS: usize = 8;
+    fn from_config_path(path: &FsPath) -> Result<Self> {
+        if path.exists() {
+            let config = codexpilot::agent::load_config(path)?;
+            let current = std::env::current_dir()?;
+            let provider = config
+                .providers
+                .into_iter()
+                .find(|value| value.enabled && value.protocol == "acp")
+                .map(|value| {
+                    let cwd = value
+                        .workspace_roots
+                        .first()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| current.clone());
+                    ManagedAcpProvider::from_configured(&value, cwd)
+                })
+                .transpose()?;
+            return Ok(Self::with_provider(provider));
+        }
+        Self::from_env()
+    }
+
+    fn with_provider(provider: Option<ManagedAcpProvider>) -> Self {
+        Self {
+            provider,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            reservations: Arc::new(Mutex::new(HashMap::new())),
+            capacity: Arc::new(SessionCapacity::new(SessionCapacity::DEFAULT_LIMIT)),
+        }
+    }
 
     fn from_env() -> Result<Self> {
         let Some(executable) = std::env::var_os("CODEXPILOT_ACP_EXECUTABLE") else {
-            return Ok(Self {
-                provider: None,
-                sessions: Arc::new(Mutex::new(HashMap::new())),
-            });
+            return Ok(Self::with_provider(None));
         };
         let provider_id =
             std::env::var("CODEXPILOT_ACP_PROVIDER").unwrap_or_else(|_| "custom-acp".to_owned());
@@ -139,10 +170,7 @@ impl AcpManager {
             provider.config.instance_id = instance_id.to_string_lossy().into_owned();
         }
         provider.config.validate()?;
-        Ok(Self {
-            provider: Some(provider),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Ok(Self::with_provider(Some(provider)))
     }
 
     fn snapshot(&self) -> Value {
@@ -167,15 +195,10 @@ impl AcpManager {
     }
 
     async fn create_session(&self, cwd: &FsPath) -> Result<SessionIdentity> {
-        if self
-            .sessions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
-            .len()
-            >= Self::MAX_SESSIONS
-        {
-            bail!("managed ACP session limit reached; close an existing session first");
-        }
+        let reservation = self
+            .capacity
+            .reserve()
+            .context("managed ACP session limit reached; close an existing session first")?;
         let provider = self
             .provider
             .as_ref()
@@ -187,6 +210,10 @@ impl AcpManager {
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .insert(identity.clone(), runtime);
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), reservation);
         Ok(identity)
     }
 
@@ -197,6 +224,10 @@ impl AcpManager {
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .remove(identity)
             .context("exact ACP provider, instance and session identity is not active")?;
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity);
         runtime.shutdown().await
     }
 
@@ -426,6 +457,15 @@ impl ApiError {
     }
 }
 
+fn session_not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: "session not found",
+        code: None,
+        retryable: false,
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(code) = self.code {
@@ -462,6 +502,30 @@ struct AcpSessionRequest {
 #[derive(Debug, Deserialize)]
 struct AcpPromptRequest {
     text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2SessionRequest {
+    instance_id: String,
+    workspace: String,
+    client_request_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2TurnRequest {
+    #[serde(rename = "clientRequestId")]
+    client_request_id: String,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct V2PageQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+    after: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -754,6 +818,9 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
     let productivity = Arc::new(ProductivityStore::open(
         config_path.with_file_name("productivity.sqlite3"),
     )?);
+    let universal = Arc::new(UniversalStore::open(
+        config_path.with_file_name("universal.sqlite3"),
+    )?);
     let (events, _) = broadcast::channel(2048);
     if let Some(client) = client.as_ref() {
         let mut daemon_events = client.events();
@@ -817,6 +884,7 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
         attachments,
         telemetry,
         productivity,
+        universal,
         push,
         agents: AgentRegistry::universal_catalog(CODEX_PROTOCOL_VERSION),
         connections: connection::snapshot(
@@ -824,7 +892,9 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
             options.tls_cert.is_some(),
             options.secure_cookies,
         ),
-        acp: Arc::new(AcpManager::from_env()?),
+        acp: Arc::new(AcpManager::from_config_path(
+            &config_path.with_file_name("agents.json"),
+        )?),
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -873,6 +943,18 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
         .route("/agents", get(agents))
+        .route("/v2/agents", get(v2_agents))
+        .route("/v2/sessions", get(v2_sessions).post(v2_create_session))
+        .route("/v2/sessions/{id}", get(v2_session))
+        .route("/v2/sessions/{id}/resume", post(v2_resume_session))
+        .route("/v2/sessions/{id}/close", post(v2_close_session))
+        .route("/v2/sessions/{id}/messages", get(v2_messages))
+        .route("/v2/sessions/{id}/turns", post(v2_create_turn))
+        .route("/v2/sessions/{id}/events", get(v2_events_ws))
+        .route(
+            "/v2/sessions/{id}/turns/{turn}/cancel",
+            post(v2_cancel_turn),
+        )
         .route("/agents/runtime", get(acp_runtime_status))
         .route("/agents/runtime/sessions", post(acp_create_session))
         .route(
@@ -1018,6 +1100,369 @@ async fn capabilities() -> Json<Value> {
         "commands": commands::registry(),
         "offlineResume": {"supported": true, "scope": "explicit exact-thread resume on this authenticated daemon connection", "limitations": ["No implicit resume", "No daemon-wide ownership lock", "Uncertain outcomes require reconciliation"]},
         "remoteApproval": {"supported": true, "scope": "command and file approvals originating on this CodexPilot daemon connection", "limitations": ["Permission requests are display-only", "Requests owned by another client are not answerable", "Disconnect fails closed"]}
+    }))
+}
+
+async fn v2_agents(State(state): State<AppState>) -> Json<Value> {
+    let mut snapshot = state.agents.snapshot();
+    snapshot["runtime"] = state.acp.snapshot();
+    snapshot["apiVersion"] = json!("v2");
+    Json(snapshot)
+}
+
+async fn v2_sessions(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let sessions = state
+        .universal
+        .list_sessions(query.limit.unwrap_or(50), query.cursor.as_deref())
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"items": sessions, "nextCursor": Value::Null})))
+}
+
+async fn v2_create_session(
+    State(state): State<AppState>,
+    Json(body): Json<V2SessionRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if body.instance_id.trim().is_empty()
+        || body.instance_id.len() > 128
+        || body.client_request_id.len() > 256
+    {
+        return Err(ApiError::bad_request(
+            "instanceId and clientRequestId are invalid",
+        ));
+    }
+    let workspace = fs::canonicalize(&body.workspace)
+        .map_err(|_| ApiError::bad_request("workspace is unavailable"))?;
+    if !workspace.is_dir() {
+        return Err(ApiError::bad_request("workspace is not a directory"));
+    }
+    let workspace = workspace.to_string_lossy().into_owned();
+    let (provider_id, native_session_id, display_name, protocol) =
+        if body.instance_id == "local-daemon" {
+            let client = state.client.require()?;
+            let thread = client
+                .start_thread(Some(FsPath::new(&workspace)))
+                .await
+                .map_err(|_| ApiError::backend())?;
+            let native = thread["id"].as_str().ok_or_else(ApiError::backend)?;
+            (
+                "codex".to_owned(),
+                native.to_owned(),
+                "Codex app-server".to_owned(),
+                "native-json-rpc".to_owned(),
+            )
+        } else {
+            let identity = state
+                .acp
+                .create_session(FsPath::new(&workspace))
+                .await
+                .map_err(|_| ApiError::backend())?;
+            if identity.instance_id != body.instance_id {
+                let _ = state.acp.close(&identity).await;
+                return Err(ApiError::bad_request(
+                    "instanceId is not the configured runtime instance",
+                ));
+            }
+            (
+                identity.provider_id,
+                identity.native_session_id,
+                "Managed ACP agent".to_owned(),
+                "agent-client-protocol-stdio".to_owned(),
+            )
+        };
+    state
+        .universal
+        .register_instance(&body.instance_id, &provider_id, &display_name, &protocol)
+        .map_err(|_| ApiError::backend())?;
+    let session = state
+        .universal
+        .create_session(&body.instance_id, &native_session_id, &workspace)
+        .map_err(|_| ApiError::conflict("session identity already exists"))?;
+    let session_id = session["id"].as_str().ok_or_else(ApiError::backend)?;
+    state
+        .universal
+        .append_event(session_id, None, "session.created", &session)
+        .map_err(|_| ApiError::backend())?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+async fn v2_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .map(Json)
+        .ok_or_else(session_not_found)
+}
+
+async fn v2_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .is_none()
+    {
+        return Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: "session not found",
+            code: None,
+            retryable: false,
+        });
+    }
+    Ok(Json(
+        json!({"items": state.universal.messages(&id, query.after.unwrap_or(0), query.limit.unwrap_or(100)).map_err(|_| ApiError::backend())?}),
+    ))
+}
+
+async fn v2_create_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<V2TurnRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if body.text.trim().is_empty()
+        || body.text.len() > 65_536
+        || body.client_request_id.trim().is_empty()
+        || !body.attachments.is_empty()
+    {
+        return Err(ApiError::bad_request(
+            "turn text, clientRequestId or attachments are invalid",
+        ));
+    }
+    let _session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let turn = state
+        .universal
+        .create_turn(&id, &body.client_request_id)
+        .map_err(|_| ApiError::conflict("a turn with this clientRequestId already exists"))?;
+    let turn_id = turn["id"]
+        .as_str()
+        .ok_or_else(ApiError::backend)?
+        .to_owned();
+    state
+        .universal
+        .append_message(
+            &id,
+            Some(&turn_id),
+            "user",
+            &json!({"type":"text","text":body.text}),
+        )
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .append_event(&id, Some(&turn_id), "turn.started", &turn)
+        .map_err(|_| ApiError::backend())?;
+    let runtime_identity = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(ApiError::backend)?;
+    let store = Arc::clone(&state.universal);
+    let text = body.text;
+    let thread_id = runtime_identity.2.clone();
+    let provider_id = runtime_identity.0.clone();
+    let acp_runtime = if provider_id == "codex" {
+        None
+    } else {
+        Some(
+            state
+                .acp
+                .runtime(&SessionIdentity {
+                    provider_id: runtime_identity.0.clone(),
+                    instance_id: runtime_identity.1.clone(),
+                    native_session_id: runtime_identity.2.clone(),
+                })
+                .map_err(|_| ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "managed runtime is unavailable",
+                    code: Some("AGENT_UNAVAILABLE"),
+                    retryable: true,
+                })?,
+        )
+    };
+    let native = if provider_id == "codex" {
+        Some(state.client.require()?.clone())
+    } else {
+        None
+    };
+    let session_id = id.clone();
+    let turn_for_task = turn_id.clone();
+    tokio::spawn(async move {
+        let result = if let Some(runtime) = acp_runtime {
+            runtime.prompt(&thread_id, &text).await
+        } else if let Some(client) = native {
+            client.start_turn(&thread_id, &text).await
+        } else {
+            Err(anyhow::anyhow!("runtime unavailable"))
+        };
+        match result {
+            Ok(response) => {
+                let _ =
+                    store.append_message(&session_id, Some(&turn_for_task), "assistant", &response);
+                let _ =
+                    store.update_turn(&turn_for_task, "completed", response["turn"]["id"].as_str());
+                let _ = store.append_event(
+                    &session_id,
+                    Some(&turn_for_task),
+                    "turn.completed",
+                    &response,
+                );
+            }
+            Err(error) => {
+                let payload = json!({"message": error.to_string()});
+                let _ = store.update_turn(&turn_for_task, "failed", None);
+                let _ =
+                    store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload);
+            }
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(turn)))
+}
+
+async fn v2_resume_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    v2_session(State(state), Path(id)).await
+}
+
+async fn v2_close_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if session["instanceId"] != "local-daemon" {
+        if let Some((provider, instance, native)) = state
+            .universal
+            .session_runtime(&id)
+            .map_err(|_| ApiError::backend())?
+        {
+            let _ = state
+                .acp
+                .close(&SessionIdentity {
+                    provider_id: provider,
+                    instance_id: instance,
+                    native_session_id: native,
+                })
+                .await;
+        }
+    }
+    state
+        .universal
+        .append_event(&id, None, "session.updated", &json!({"state":"closed"}))
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"closed": true, "id": id})))
+}
+
+async fn v2_cancel_turn(
+    State(state): State<AppState>,
+    Path((id, turn)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider == "codex" {
+        state
+            .client
+            .require()?
+            .interrupt(&native, &turn)
+            .await
+            .map_err(|_| ApiError::backend())?;
+    } else {
+        state
+            .acp
+            .runtime(&SessionIdentity {
+                provider_id: provider,
+                instance_id: instance,
+                native_session_id: native.clone(),
+            })
+            .map_err(|_| ApiError::backend())?
+            .cancel(&native)
+            .await
+            .map_err(|_| ApiError::backend())?;
+    }
+    state
+        .universal
+        .update_turn(&turn, "cancelling", None)
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .append_event(
+            &id,
+            Some(&turn),
+            "turn.cancelled",
+            &json!({"state":"cancelling"}),
+        )
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"accepted": true, "turnId": turn})))
+}
+
+async fn v2_events_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let replay = state
+        .universal
+        .events(&id, query.after.unwrap_or(0), 500)
+        .map_err(|_| ApiError::backend())?;
+    let runtime = if provider == "codex" {
+        None
+    } else {
+        state
+            .acp
+            .runtime(&SessionIdentity {
+                provider_id: provider,
+                instance_id: instance,
+                native_session_id: native,
+            })
+            .ok()
+    };
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        for event in replay {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some(runtime) = runtime {
+            let mut events = runtime.events();
+            while let Ok(event) = events.recv().await {
+                if socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
     }))
 }
 
@@ -1280,9 +1725,6 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     record_security_event(&mut config, "device_revoked", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_revoked");
-    if let Some(pairing) = config.pairing.as_ref() {
-        eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
-    }
     let mut response = Json(json!({"paired": false})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -1351,11 +1793,6 @@ async fn revoke_device(
     }
     record_security_event(&mut config, "device_revoked", Some(&id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
-    if current == id {
-        if let Some(pairing) = config.pairing.as_ref() {
-            eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
-        }
-    }
     let mut response = Json(json!({"revoked": true, "current": current == id})).into_response();
     if current == id {
         response.headers_mut().insert(
@@ -1393,12 +1830,6 @@ async fn revoke_all_devices(
     config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
     record_security_event(&mut config, "devices_revoked_all", Some(&current));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
-    if let Some(pairing) = config.pairing.as_ref() {
-        eprintln!(
-            "codexpilot_pairing_code={} (all devices revoked)",
-            pairing.code
-        );
-    }
     let mut response = Json(json!({"paired": false})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,

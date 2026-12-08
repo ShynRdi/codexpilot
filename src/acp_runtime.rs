@@ -18,7 +18,11 @@ use tokio::{
     time::timeout,
 };
 
-const RPC_DEADLINE: Duration = Duration::from_secs(30);
+const INITIALIZE_DEADLINE: Duration = Duration::from_secs(30);
+const SESSION_DEADLINE: Duration = Duration::from_secs(60);
+const CANCELLATION_DEADLINE: Duration = Duration::from_secs(30);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PROMPT_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug)]
@@ -116,7 +120,7 @@ impl ManagedAcpRuntime {
     }
 
     pub async fn initialize(&self) -> Result<Value> {
-        self.request(
+        let response = self.request_with_deadline(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -127,14 +131,34 @@ impl ManagedAcpRuntime {
                     "elicitation": false
                 }
             }),
+            INITIALIZE_DEADLINE,
         )
-        .await
+        .await;
+        let response = response?;
+        let version = response
+            .get("protocolVersion")
+            .and_then(Value::as_u64)
+            .context("ACP initialize response missing numeric protocolVersion")?;
+        if version != 1 {
+            bail!("unsupported ACP protocol version {version}; expected 1");
+        }
+        if !response
+            .get("agentCapabilities")
+            .is_some_and(Value::is_object)
+        {
+            bail!("ACP initialize response missing agentCapabilities");
+        }
+        Ok(response)
     }
 
     pub async fn new_session(&self, cwd: &Path) -> Result<String> {
         let cwd = absolute_utf8_path(cwd, "session cwd")?;
         let result = self
-            .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+            .request_with_deadline(
+                "session/new",
+                json!({"cwd": cwd, "mcpServers": []}),
+                SESSION_DEADLINE,
+            )
             .await?;
         let id = result
             .get("sessionId")
@@ -147,9 +171,10 @@ impl ManagedAcpRuntime {
     pub async fn load_session(&self, session_id: &str, cwd: &Path) -> Result<Value> {
         validate_identity(session_id, "session")?;
         let cwd = absolute_utf8_path(cwd, "session cwd")?;
-        self.request(
+        self.request_with_deadline(
             "session/load",
             json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []}),
+            SESSION_DEADLINE,
         )
         .await
     }
@@ -159,17 +184,22 @@ impl ManagedAcpRuntime {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             bail!("ACP prompt must contain 1–65536 bytes");
         }
-        self.request(
+        self.request_with_deadline(
             "session/prompt",
             json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+            prompt_deadline(),
         )
         .await
     }
 
     pub async fn cancel(&self, session_id: &str) -> Result<()> {
         validate_identity(session_id, "session")?;
-        self.notify("session/cancel", json!({"sessionId": session_id}))
-            .await
+        self.notify(
+            "session/cancel",
+            json!({"sessionId": session_id}),
+            CANCELLATION_DEADLINE,
+        )
+        .await
     }
 
     /// Answer one exact ACP agent request. Callers must obtain the request ID
@@ -179,8 +209,11 @@ impl ManagedAcpRuntime {
         if !request_id.is_string() && !request_id.is_u64() && !request_id.is_i64() {
             bail!("ACP request id must be a string or integer");
         }
-        self.write_message(json!({"jsonrpc":"2.0", "id": request_id, "result": result}))
-            .await
+        self.write_message(
+            json!({"jsonrpc":"2.0", "id": request_id, "result": result}),
+            CANCELLATION_DEADLINE,
+        )
+        .await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -189,12 +222,17 @@ impl ManagedAcpRuntime {
         }
         let mut child = self.inner.child.lock().await;
         child.kill().await.context("stop ACP agent process")?;
-        let _ = timeout(RPC_DEADLINE, child.wait()).await;
+        let _ = timeout(SHUTDOWN_GRACE, child.wait()).await;
         self.fail_pending("ACP agent stopped").await;
         Ok(())
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    async fn request_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+    ) -> Result<Value> {
         if !self.is_connected() {
             bail!("ACP agent connection is unavailable; refusing request");
         }
@@ -206,13 +244,14 @@ impl ManagedAcpRuntime {
         if let Err(error) = self
             .write_message(
                 json!({"jsonrpc":"2.0", "id": request_id, "method": method, "params": params}),
+                WRITE_DEADLINE,
             )
             .await
         {
             self.inner.pending.lock().await.remove(&key);
             return Err(error);
         }
-        match timeout(RPC_DEADLINE, response).await {
+        match timeout(deadline, response).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => bail!("ACP response channel closed"),
             Err(_) => {
@@ -222,26 +261,32 @@ impl ManagedAcpRuntime {
         }
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<()> {
+    async fn notify(&self, method: &str, params: Value, deadline: Duration) -> Result<()> {
         if !self.is_connected() {
             bail!("ACP agent connection is unavailable; refusing notification");
         }
-        self.write_message(json!({"jsonrpc":"2.0", "method": method, "params": params}))
-            .await
+        self.write_message(
+            json!({"jsonrpc":"2.0", "method": method, "params": params}),
+            deadline,
+        )
+        .await
     }
 
-    async fn write_message(&self, value: Value) -> Result<()> {
+    async fn write_message(&self, value: Value, deadline: Duration) -> Result<()> {
         let line = acp::encode(&value)?;
         let mut writer = self.inner.writer.lock().await;
-        writer
-            .write_all(line.as_bytes())
+        timeout(deadline, writer.write_all(line.as_bytes()))
             .await
+            .context("ACP message write timed out")?
             .context("write ACP message")?;
-        writer
-            .write_all(b"\n")
+        timeout(deadline, writer.write_all(b"\n"))
             .await
+            .context("ACP delimiter write timed out")?
             .context("write ACP delimiter")?;
-        writer.flush().await.context("flush ACP message")?;
+        timeout(deadline, writer.flush())
+            .await
+            .context("ACP message flush timed out")?
+            .context("flush ACP message")?;
         Ok(())
     }
 
@@ -380,4 +425,12 @@ fn validate_identity(value: &str, label: &str) -> Result<()> {
         bail!("{label} identity is invalid");
     }
     Ok(())
+}
+
+fn prompt_deadline() -> Duration {
+    std::env::var("CODEXPILOT_PROMPT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map_or(Duration::from_secs(60 * 60), Duration::from_secs)
 }

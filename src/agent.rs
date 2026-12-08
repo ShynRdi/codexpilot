@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::acp_runtime::{ManagedAcpConfig, ManagedAcpRuntime};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -54,6 +54,90 @@ pub struct AgentInstance {
     pub instance_id: String,
     pub label: String,
     pub status: CapabilityStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfiguredAgent {
+    pub provider_id: String,
+    pub instance_id: String,
+    pub display_name: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub protocol: String,
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub providers: Vec<ConfiguredAgent>,
+}
+
+const PROVIDER_IDS: &[&str] = &[
+    "codex",
+    "opencode",
+    "claude-code",
+    "github-copilot-cli",
+    "gemini-cli",
+    "antigravity-cli",
+    "cursor-cli",
+    "hermes-agent",
+    "qwen-code",
+    "custom-acp",
+];
+
+pub fn load_config(path: &std::path::Path) -> Result<AgentConfigFile> {
+    if !path.exists() {
+        return Ok(AgentConfigFile {
+            schema_version: 1,
+            providers: Vec::new(),
+        });
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read agent configuration {}", path.display()))?;
+    let config: AgentConfigFile = serde_json::from_slice(&bytes).context("parse agents.json")?;
+    if config.schema_version != 1 {
+        bail!("unsupported agents.json schema version")
+    }
+    for provider in &config.providers {
+        if !PROVIDER_IDS.contains(&provider.provider_id.as_str()) {
+            bail!("unsupported provider identifier {}", provider.provider_id)
+        }
+        if provider.instance_id.trim().is_empty() || provider.instance_id.len() > 128 {
+            bail!("invalid agent instance identifier")
+        }
+        if provider.protocol != "acp" && provider.provider_id != "codex" {
+            bail!("unsupported protocol for {}", provider.provider_id)
+        }
+        if provider.provider_id != "codex" {
+            let executable = std::fs::canonicalize(&provider.executable)
+                .with_context(|| format!("resolve agent executable {}", provider.executable))?;
+            if !executable.is_file() {
+                bail!("agent executable is not a file")
+            }
+        }
+        if provider
+            .args
+            .iter()
+            .any(|arg| arg.contains('\0') || arg.len() > 4096)
+        {
+            bail!("agent launch arguments are invalid")
+        }
+        for root in &provider.workspace_roots {
+            let root = std::fs::canonicalize(root)
+                .with_context(|| format!("resolve workspace root {root}"))?;
+            if !root.is_dir() {
+                bail!("workspace root is not a directory")
+            }
+        }
+    }
+    Ok(config)
 }
 
 #[derive(Clone, Debug, Hash, Serialize, PartialEq, Eq)]
@@ -129,6 +213,23 @@ impl ManagedAcpProvider {
                 cwd,
             },
         })
+    }
+
+    pub fn from_configured(config: &ConfiguredAgent, cwd: std::path::PathBuf) -> Result<Self> {
+        let executable = std::fs::canonicalize(&config.executable)
+            .with_context(|| format!("resolve agent executable {}", config.executable))?;
+        let mut provider = Self::for_known_provider(&config.provider_id, executable, cwd)?;
+        if config.provider_id == "custom-acp" {
+            provider.config.args = config.args.clone();
+        } else if !config.args.is_empty() && config.args != provider.config.args {
+            bail!(
+                "launch arguments for {} are fixed by its adapter",
+                config.provider_id
+            )
+        }
+        provider.config.instance_id = config.instance_id.clone();
+        provider.descriptor.display_name = config.display_name.clone();
+        Ok(provider)
     }
 
     pub async fn connect(&self) -> Result<ManagedAcpRuntime> {
@@ -327,10 +428,10 @@ impl AgentRegistry {
                 "No verified structured adapter or native runner evidence is present.",
             ),
             (
-                "aider",
-                "Aider",
-                CapabilityStatus::Blocked,
-                "Separate protocol, authentication and terms investigation is required.",
+                "antigravity-cli",
+                "Antigravity CLI",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
             ),
         ] {
             registry.descriptors.push(AgentDescriptor {
@@ -393,14 +494,14 @@ mod tests {
         let registry = AgentRegistry::universal_catalog("0.173.0");
         let snapshot = registry.snapshot();
         assert_eq!(snapshot["providers"].as_array().unwrap().len(), 10);
-        let aider = snapshot["providers"]
+        let antigravity = snapshot["providers"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|provider| provider["providerId"] == "aider")
+            .find(|provider| provider["providerId"] == "antigravity-cli")
             .unwrap();
-        assert_eq!(aider["status"], "BLOCKED");
-        assert_eq!(aider["capabilities"]["streaming"], "UNSUPPORTED");
+        assert_eq!(antigravity["status"], "UNSUPPORTED");
+        assert_eq!(antigravity["capabilities"]["streaming"], "UNSUPPORTED");
     }
 
     #[test]
