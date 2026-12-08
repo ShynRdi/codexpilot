@@ -118,8 +118,13 @@ class Fixture:
 
     def ws(self, route):
         url = urlparse(route.url)
-        if url.netloc != urlparse(ORIGIN).netloc or not url.path.startswith("/api/events/"):
+        if url.netloc != urlparse(ORIGIN).netloc or not (
+                url.path.startswith("/api/events/")
+                or url.path == "/api/v2/sessions/internal-fixture-session/events"):
             route.close()
+            return
+        if url.path.startswith("/api/v2/"):
+            route.on_message(lambda _: None)
             return
         thread = url.path.rsplit("/", 1)[-1]
         if thread not in self.thread:
@@ -172,6 +177,25 @@ class Fixture:
                 {"loadedOnDaemon": self.loaded[t], "thread": data}
                 for t, data in self.thread.items()]}})
         if p == "/api/v2/sessions":
+            if req.method == "POST":
+                require(body.get("instanceId") == "fixture-acp", "Managed session used the wrong agent instance")
+                require(body.get("workspace") == WORKSPACE, "Managed session used an unapproved workspace")
+                return send({"id": "internal-fixture-session", "providerId": "custom-acp",
+                             "instanceId": "fixture-acp", "nativeSessionId": "native-fixture-session",
+                             "workspace": WORKSPACE, "title": "Fixture ACP session", "state": "idle"}, 201)
+            return send({"items": [], "nextCursor": None})
+        if p == "/api/v2/agents":
+            return send({"providers": [], "instances": [], "runtime": {
+                "configured": True,
+                "providers": [{"provider": {"providerId": "custom-acp", "displayName": "Fixture ACP"},
+                               "instance": {"instanceId": "fixture-acp"},
+                               "workspaceRoots": [WORKSPACE]}],
+                "sessions": []}})
+        if p == "/api/v2/sessions/internal-fixture-session/snapshot":
+            return send({"session": {"id": "internal-fixture-session", "state": "idle"},
+                         "messages": [], "pendingPermissions": [], "lastEventSequence": 1,
+                         "capabilities": {"streaming": "EXPERIMENTAL"}})
+        if p == "/api/v2/sessions/internal-fixture-session/messages":
             return send({"items": [], "nextCursor": None})
         if p == "/api/capabilities":
             return send({"commands": []})  # Exercise the shipped command registry.
@@ -586,6 +610,20 @@ def agent_connectivity_surfaces(page, f):
     require(not f.posts(), "Agent/connectivity read-only surfaces emitted mutations")
 
 
+def unified_new_session(page, f):
+    home(page)
+    page.get_by_role("button", name="New session", exact=True).first.click()
+    expect(page.get_by_role("dialog", name="Choose an agent and workspace")).to_be_visible()
+    page.get_by_label("Agent instance").select_option("fixture-acp")
+    page.locator("#cwd").select_option(WORKSPACE)
+    page.get_by_role("button", name="Create session", exact=True).click()
+    expect(page.locator(".conversation-screen")).to_be_visible()
+    expect(page.get_by_text("Fixture ACP session")).to_be_visible()
+    created = f.posts("/api/v2/sessions")
+    require(len(created) == 1 and created[0]["body"]["instanceId"] == "fixture-acp",
+            f"Managed session was not created through v2: {created}")
+
+
 def focus_touch(page, f):
     home(page)
     open_session(page)
@@ -609,6 +647,7 @@ CASES = {
     "attachment": attachment, "queue": queue, "approval-readonly": approval_readonly,
     "navigation": nav, "focus-touch": focus_touch,
     "agent-connectivity": agent_connectivity_surfaces,
+    "unified-new-session": unified_new_session,
 }
 
 

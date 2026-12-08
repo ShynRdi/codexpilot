@@ -18,7 +18,7 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head before this verification fix: `f49130e`
+- Latest pushed implementation head: `e6c45bf`
   (`feature/issue-20-universal-codexpilot`); it includes the CI/startup fixes,
   legacy ACP mutation closure, durable turn/session coordinator, normalized ACP
   event journal and replay, capability-aware ACP resume, restricted local
@@ -41,13 +41,13 @@ metadata, reproducible commands and evidence classifications.
 | Phase | Status | Evidence / limitation |
 | --- | --- | --- |
 | U00 | PASS | Repository and GitHub audit recorded above; architecture artifacts present. |
-| U01 | IN PROGRESS | Windows transport fixture and ACP timing race fixes are committed; Linux/macOS/Windows x86_64 and ARM64 jobs execute compiled targets in workflow configuration. Latest hosted evidence still needs refresh after `f49130e`. |
+| U01 | IN PROGRESS | Windows transport fixture and ACP timing race fixes are committed; Linux/macOS/Windows x86_64 and ARM64 jobs execute compiled targets in workflow configuration. The prior hosted run exposed and was fixed for the blocking Unix management descriptor and Windows busy-pipe assertion; the `e6c45bf` matrix is queued for confirmation. |
 | U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement; `scripts/test-installer.ps1` now covers fresh/repeat/checksum/rollback cases, but PowerShell execution remains pending on a Windows runner. |
 | U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Setup is interactive or flag-driven; QR uses `qrcode 0.14.1`, an HTTPS fragment, and a restricted Unix management socket. Windows named-pipe ACL management and real provider credentials remain open. |
 | U04 | IN PROGRESS | Exact provider/instance/session identity is represented by `SessionRouter`, `AcpManager`, durable creation reservations and `TurnCoordinator`. Legacy ACP prompt/cancel/close/create mutations return structured HTTP 410; native Codex v2 mutations return 422 `NATIVE_V2_NOT_SUPPORTED` and v1 semantics remain unchanged. |
 | U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime negotiates, creates/loads sessions, prompts, streams notifications and permissions, cancels and fails pending work on disconnect. Durable v2 migration adds atomic active-turn uniqueness, request idempotency, creation operations, monotonic event counters, normalized replay, snapshots and explicit resume/load. Real third-party acceptance remains open. |
 | U06 | IN PROGRESS | OpenCode, GitHub Copilot CLI and Gemini CLI now have fixed documented ACP launch arguments; generic ACP is operator-configurable, Claude remains explicitly non-ACP/unsupported, and unverified providers remain disabled. Real authenticated execution is not tested without disposable accounts. |
-| U07 | IN PROGRESS | Shared Codex/ACP controller types, unified session catalog, primary ACP Conversation, permission cards and safe fragment pairing UI are committed. Agent Monitor no longer exposes a legacy managed prompt/cancel mini-chat. Local Firefox matrix passes; Chromium sandbox and WebKit `libwoff2dec.so.1.0.2` are environment blockers for local evidence. |
+| U07 | IN PROGRESS | Shared Codex/ACP controller types, unified session catalog, primary ACP Conversation, permission cards, common agent/workspace New Session flow and safe fragment pairing UI are committed. Agent Monitor no longer exposes a legacy managed prompt/cancel mini-chat. Local Firefox matrix passes; Chromium sandbox and WebKit `libwoff2dec.so.1.0.2` are environment blockers for local evidence. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |
 
@@ -92,6 +92,12 @@ metadata, reproducible commands and evidence classifications.
   from the multi-browser invocation. The Firefox screenshot/report set is in
   `/tmp/codexpilot-ui-final` and was visually inspected for the mobile
   conversation layout.
+- Expanded Firefox matrix after the common managed New Session flow: 160 PASS,
+  0 FAIL, 0 BLOCKED across the full eight-viewport matrix. The focused managed
+  session scenario verifies agent selection, approved-root selection,
+  `/api/v2/sessions` creation and opening the shared Conversation. Its
+  inspected screenshot is in `/tmp/codexpilot-ui-unified` and the full report
+  is in `/tmp/codexpilot-ui-expanded`.
 - `cargo audit --no-fetch --stale`: PASS with one existing allowed unmaintained warning
   (`rustls-pemfile` RUSTSEC-2025-0134; no fixed upgrade available).
 - `cargo deny check`: NOT_COMPLETED because the sandbox cannot acquire the global
