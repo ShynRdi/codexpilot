@@ -14,6 +14,7 @@ use tokio::{
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
 pub mod acp;
+pub mod acp_runtime;
 pub mod agent;
 pub mod commands;
 pub mod connection;

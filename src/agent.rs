@@ -1,5 +1,12 @@
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use crate::acp_runtime::{ManagedAcpConfig, ManagedAcpRuntime};
+use anyhow::{bail, Result};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -49,7 +56,7 @@ pub struct AgentInstance {
     pub status: CapabilityStatus,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionIdentity {
     pub provider_id: String,
@@ -70,6 +77,87 @@ pub enum SessionOperation {
 pub trait AgentProvider: Send + Sync {
     fn descriptor(&self) -> AgentDescriptor;
     fn instances(&self) -> Vec<AgentInstance>;
+}
+
+#[derive(Clone)]
+pub struct ManagedAcpProvider {
+    pub descriptor: AgentDescriptor,
+    pub config: ManagedAcpConfig,
+}
+
+impl AgentProvider for ManagedAcpProvider {
+    fn descriptor(&self) -> AgentDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn instances(&self) -> Vec<AgentInstance> {
+        vec![AgentInstance {
+            provider_id: self.config.provider_id.clone(),
+            instance_id: self.config.instance_id.clone(),
+            label: format!("Managed {} ACP agent", self.descriptor.display_name),
+            status: self.descriptor.status,
+        }]
+    }
+}
+
+impl ManagedAcpProvider {
+    pub async fn connect(&self) -> Result<ManagedAcpRuntime> {
+        if self.descriptor.status == CapabilityStatus::Unsupported
+            || self.descriptor.status == CapabilityStatus::Blocked
+        {
+            bail!(
+                "agent provider is not enabled: {}",
+                self.descriptor.display_name
+            );
+        }
+        let runtime = ManagedAcpRuntime::spawn(self.config.clone()).await?;
+        runtime.initialize().await?;
+        Ok(runtime)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SessionRouter {
+    sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
+}
+
+impl SessionRouter {
+    pub fn register(
+        &self,
+        runtime: ManagedAcpRuntime,
+        native_session_id: &str,
+    ) -> Result<SessionIdentity> {
+        let identity = runtime.identity(native_session_id)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session router unavailable"))?;
+        if sessions.contains_key(&identity) {
+            bail!("session identity is already registered");
+        }
+        sessions.insert(identity.clone(), runtime);
+        Ok(identity)
+    }
+
+    pub fn route(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session router unavailable"))?
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("exact provider, instance and session identity is not registered")
+            })
+    }
+
+    pub fn remove(&self, identity: &SessionIdentity) -> Result<()> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session router unavailable"))?
+            .remove(identity)
+            .map(|_| ())
+            .ok_or_else(|| anyhow::anyhow!("exact session identity is not registered"))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
