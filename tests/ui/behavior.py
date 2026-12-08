@@ -310,12 +310,14 @@ def layout(page, f):
 def chronology(page, f):
     home(page)
     open_session(page)
-    # WebKit can paint the session shell before the asynchronous history list
-    # has committed.  Wait for the complete fixture, then assert its order.
-    expect(page.locator(".message-row.user .message-bubble")).to_have_count(12)
-    actual = page.locator(".message-row.user .message-bubble").all_inner_texts()
-    require(actual == [f"TURN_{i:02d}_USER" for i in range(1, 13)],
-            f"History is not oldest-to-newest: {actual}")
+    # WebKit can expose the final row count before asynchronous history text
+    # updates have settled. Waiting for the exact sequence keeps this a strict
+    # ordering assertion while avoiding an engine-specific rendering race.
+    expected = [f"TURN_{i:02d}_USER" for i in range(1, 13)]
+    bubbles = page.locator(".message-row.user .message-bubble")
+    expect(bubbles).to_have_text(expected, use_inner_text=True)
+    actual = bubbles.all_inner_texts()
+    require(actual == expected, f"History is not oldest-to-newest: {actual}")
     roles = page.locator(".message-row").evaluate_all(
         "rows => rows.map(e => e.classList.contains('user') ? 'user' : 'assistant')")
     require(roles == ["user", "assistant"] * 12, "Items lost their within-turn ordering")
