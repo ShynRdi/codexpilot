@@ -18,7 +18,7 @@ metadata, reproducible commands and evidence classifications.
 - Review handoff: draft dependent PR #21,
   `https://github.com/ShynRdi/codexpilot/pull/21`, targets the PR #19 branch and
   references issue #20. It is intentionally not merged.
-- Latest pushed implementation head: `09e6f2b`
+- Latest pushed implementation head: `5abdace`
   (`feature/issue-20-universal-codexpilot`); it includes the CI/startup fixes,
   legacy ACP mutation closure, durable turn/session coordinator, normalized ACP
   event journal and replay, capability-aware ACP resume, restricted local
@@ -41,13 +41,13 @@ metadata, reproducible commands and evidence classifications.
 | Phase | Status | Evidence / limitation |
 | --- | --- | --- |
 | U00 | PASS | Repository and GitHub audit recorded above; architecture artifacts present. |
-| U01 | IN PROGRESS | Windows transport fixture and ACP timing race fixes are committed; Linux/macOS/Windows x86_64 and ARM64 jobs execute compiled targets in workflow configuration. The prior hosted run exposed and was fixed for the blocking Unix management descriptor and Windows busy-pipe assertion; the `e6c45bf` matrix is queued for confirmation. |
-| U02 | IN PROGRESS | Existing checksum-safe POSIX installer is preserved. `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement; `scripts/test-installer.ps1` now covers fresh/repeat/checksum/rollback cases, but PowerShell execution remains pending on a Windows runner. |
+| U01 | PASS | Hosted native run `48151854728` executed compiled code on Linux x86_64/ARM64, macOS x86_64/ARM64 and Windows x86_64/ARM64. All six jobs passed, including deterministic ACP tests and the Windows PowerShell installer fixture. |
+| U02 | PASS | `scripts/install.ps1` performs local ZIP checksum verification and staged rollback-safe replacement. The hosted Windows x86_64 and ARM64 jobs passed fresh, repeat, invalid-checksum and rollback-guard coverage. |
 | U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Setup is interactive or flag-driven; QR uses `qrcode 0.14.1`, an HTTPS fragment, and a restricted Unix management socket. Windows named-pipe ACL management and real provider credentials remain open. |
 | U04 | IN PROGRESS | Exact provider/instance/session identity is represented by `SessionRouter`, `AcpManager`, durable creation reservations and `TurnCoordinator`. Legacy ACP prompt/cancel/close/create mutations return structured HTTP 410; native Codex v2 mutations return 422 `NATIVE_V2_NOT_SUPPORTED` and v1 semantics remain unchanged. |
 | U05 | IN PROGRESS | Bounded ACP JSON-RPC stdio runtime negotiates, creates/loads sessions, prompts, streams notifications and permissions, cancels and fails pending work on disconnect. Durable v2 migration adds atomic active-turn uniqueness, request idempotency, creation operations, monotonic event counters, normalized replay, snapshots and explicit resume/load. Real third-party acceptance remains open. |
 | U06 | IN PROGRESS | OpenCode, GitHub Copilot CLI and Gemini CLI now have fixed documented ACP launch arguments; generic ACP is operator-configurable, Claude remains explicitly non-ACP/unsupported, and unverified providers remain disabled. Real authenticated execution is not tested without disposable accounts. |
-| U07 | IN PROGRESS | Shared Codex/ACP controller types, unified session catalog, primary ACP Conversation, permission cards, common agent/workspace New Session flow and safe fragment pairing UI are committed. Agent Monitor no longer exposes a legacy managed prompt/cancel mini-chat. Local Firefox matrix passes; Chromium sandbox and WebKit `libwoff2dec.so.1.0.2` are environment blockers for local evidence. |
+| U07 | PASS | Shared Codex/ACP controller types, unified session catalog, primary ACP Conversation, permission cards, common agent/workspace New Session flow and safe fragment pairing UI are committed. Agent Monitor now creates through v2 and opens the shared conversation. Hosted Chromium, Firefox and WebKit jobs pass; local Firefox expanded matrix is 160/160 PASS with inspected screenshots. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |
 
@@ -61,7 +61,8 @@ metadata, reproducible commands and evidence classifications.
 - Managed ACP integration: PASS, `cargo test --locked --test acp_runtime -- --nocapture` (2 tests).
 - Current full Rust acceptance after the management-socket and Windows-fixture
   fixes: PASS with elevated disposable-socket permission — 34 library tests,
-  21 server tests, 2 ACP fixture tests and 7 mock-daemon tests;
+  21 server tests, 2 ACP fixture tests, 7 mock-daemon tests and 1 packaged
+  universal HTTP/WebSocket test (65 executed tests total);
   `cargo clippy --locked --all-targets -- -D warnings`: PASS.
 - Packaged no-Codex startup fixture: PASS (`scripts/test-no-codex-startup.sh`).
 - Packaged universal HTTP/WebSocket acceptance: PASS, one disposable test
@@ -69,15 +70,14 @@ metadata, reproducible commands and evidence classifications.
   through the restricted local management socket, creates and prompts a real
   ACP fixture session, resolves its permission, receives normalized streaming
   events, and verifies durable snapshot history.
-- Hosted PR #21 run `48125240217`: Linux x86_64/ARM64, macOS x86_64/ARM64,
-  packaging, security, release and Linux portability checks PASS; the browser
-  jobs PASS on Chromium, Firefox and WebKit. The Windows x86_64/ARM64 jobs
-  failed only in `tests/windows_transport.rs` because the fixture required a
-  timeout even when Windows returned an immediate non-retryable pipe error;
-  the fixture now accepts either documented bounded behavior and rejects a
-  successful second client. The two packaged startup test jobs failed because
-  `UnixListener::from_std` received a blocking descriptor; the management
-  listener now explicitly sets nonblocking before conversion.
+- Hosted PR #21 final implementation run `48151854665`/`48151854728`:
+  release validation, Rust CI, advisories, policy, secret scan, repository
+  hygiene, package/install, Linux compatibility, all seven Linux portability
+  distributions, packaged backend/final acceptance, and Chromium/Firefox/WebKit
+  UI jobs PASS. All six native architecture jobs PASS in `48151854728`.
+  Earlier failures were fixed rather than suppressed: PowerShell checksum scalar
+  handling, Windows fixture Clippy violations, missing generated web-root
+  assumptions, and macOS SUN_LEN socket-path length.
 - Current frontend acceptance after Agent Monitor v2 wiring:
   `corepack npm --prefix web run typecheck`: PASS; Vite production build:
   PASS.
@@ -113,12 +113,12 @@ metadata, reproducible commands and evidence classifications.
 
 ## Current release-gate disposition
 
-The implementation branch is reviewable and test-clean for the Linux baseline,
-but it is not a Universal CodexPilot 2.0 release candidate. The native matrix,
-PowerShell, and browser workflows are currently queued on GitHub and therefore
-are not yet evidence. WSL2 and physical-device evidence, real third-party
-authenticated agent sessions, provider credentials/lifecycle acceptance, and
-explicit owner release authorization remain open.
+The implementation branch is reviewable and all configured hosted CI gates are
+green for the implementation head `5abdace`. It is not being declared a release
+or merged. Windows local-management ACL implementation, WSL2 and physical-device
+evidence, real third-party authenticated agent sessions, external tunnel/provider
+credentials and lifecycle acceptance, and explicit owner release authorization
+remain open.
 
 ## Safety boundaries
 
