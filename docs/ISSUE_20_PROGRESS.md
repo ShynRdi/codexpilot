@@ -18,6 +18,13 @@ metadata, reproducible commands and evidence classifications.
 - Phase 00 artifacts were persisted in the repository: this ledger, the master
   roadmap section, platform/agent/connection/design/acceptance matrices, and
   the architecture extension.
+- The consolidated `scripts/verify-phase01.sh` gate passed after the new code:
+  25 library tests, 21 server tests, 7 disposable mock-daemon socket tests,
+  Clippy, release build and diff checks.
+- Frontend gates passed: TypeScript typecheck, Vite production build, 11/11
+  push regression scenarios, 11/11 Chromium responsive states, and the real
+  service-worker lifecycle fixture. The local browser fixtures ran with the
+  permission required to bind their disposable loopback servers.
 
 ## Evidence ledger
 
@@ -38,13 +45,19 @@ metadata, reproducible commands and evidence classifications.
 
 - `cargo fmt --all -- --check`: PASS before implementation.
 - Library/server unit tests: PASS, 16 + 21 tests.
-- Mock Unix-socket integration tests: NOT PASS in the default sandbox because
-  socket bind returned `Operation not permitted`; rerun with approved elevated
-  test permission is required and must remain disposable.
+- Mock Unix-socket integration tests: PASS with approved elevated permission;
+  the default sandbox alone cannot bind their disposable sockets (`EPERM`).
 - Frontend typecheck/build: PASS after the first implementation milestone.
-- Focused post-change Rust checks: PASS, 22 library and 21 server tests; Clippy
-  PASS. Full mock-socket rerun still requires the approved elevated sandbox
-  permission.
+- Focused post-change Rust checks: PASS, 25 library and 21 server tests; Clippy
+  PASS. Consolidated Phase 0/1 verification is PASS.
+
+## Current release-gate disposition
+
+The implementation branch is reviewable and test-clean for the Linux baseline,
+but it is not a Universal CodexPilot 2.0 release candidate. Native macOS,
+Windows, WSL2 and ARM64 runners; PowerShell execution; real third-party agent
+adapters; provider-specific connection lifecycle tests; WebKit/Firefox and
+physical device evidence; and explicit owner release authorization remain open.
 
 ## Safety boundaries
 
