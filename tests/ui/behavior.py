@@ -571,11 +571,13 @@ def nav(page, f):
 
 def agent_connectivity_surfaces(page, f):
     home(page)
-    page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+    page.locator('[data-testid="more-primary-nav"]:visible, [data-testid="more-primary-mobile"]:visible').first.click()
+    expect(page.get_by_test_id("more-root")).to_be_visible()
     page.get_by_role("button", name=re.compile(r"Agent monitor")).click()
     expect(page.get_by_text("Managed ACP runtime is not configured")).to_be_visible()
     geometry(page)
-    page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+    page.get_by_test_id("more-back").click()
+    expect(page.get_by_test_id("more-root")).to_be_visible()
     page.get_by_role("button", name=re.compile(r"Connectivity")).click()
     expect(page.get_by_text("Private by default.")).to_be_visible()
     expect(page.get_by_text("Loopback")).to_be_visible()

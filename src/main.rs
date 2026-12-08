@@ -124,6 +124,35 @@ async fn main() -> Result<()> {
         Some(path) => path,
         None => platform::default_native_endpoint()?,
     };
+    if matches!(&args.command, Command::Serve { .. }) {
+        if let Command::Serve {
+            bind,
+            web_dir,
+            config,
+            tls_cert,
+            tls_key,
+            secure_cookies,
+        } = args.command
+        {
+            // Codex is an optional runtime provider for the HTTP service. A
+            // disconnected or absent native endpoint must not prevent setup,
+            // pairing, diagnostics or managed ACP sessions from starting.
+            let client = Client::connect(&path).await.ok();
+            server::run(
+                client,
+                server::ServerOptions {
+                    bind,
+                    web_dir,
+                    config,
+                    tls_cert,
+                    tls_key,
+                    secure_cookies,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    }
     let client = Client::connect(&path)
         .await
         .context("connect existing Codex daemon; no daemon was started or restarted")?;
@@ -151,7 +180,7 @@ async fn main() -> Result<()> {
             secure_cookies,
         } => {
             server::run(
-                client,
+                Some(client),
                 server::ServerOptions {
                     bind,
                     web_dir,

@@ -67,7 +67,7 @@ pub struct ServerOptions {
 
 #[derive(Clone)]
 struct AppState {
-    client: Client,
+    client: NativeProvider,
     events: broadcast::Sender<Value>,
     auth: Arc<AuthState>,
     attachments: Arc<AttachmentStore>,
@@ -77,6 +77,31 @@ struct AppState {
     agents: AgentRegistry,
     connections: connection::ConnectionSnapshot,
     acp: Arc<AcpManager>,
+}
+
+#[derive(Clone)]
+struct NativeProvider {
+    connected: Option<Client>,
+}
+
+impl NativeProvider {
+    fn new(client: Option<Client>) -> Self {
+        Self { connected: client }
+    }
+
+    fn require(&self) -> Result<&Client, ApiError> {
+        self.connected
+            .as_ref()
+            .ok_or_else(ApiError::agent_unavailable)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.as_ref().is_some_and(Client::is_connected)
+    }
+
+    fn connected(&self) -> Option<&Client> {
+        self.connected.as_ref()
+    }
 }
 
 #[derive(Clone)]
@@ -341,6 +366,8 @@ struct AuthState {
 struct ApiError {
     status: StatusCode,
     message: &'static str,
+    code: Option<&'static str>,
+    retryable: bool,
 }
 
 impl ApiError {
@@ -348,6 +375,8 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message,
+            code: None,
+            retryable: false,
         }
     }
 
@@ -355,6 +384,8 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: "authentication required",
+            code: None,
+            retryable: false,
         }
     }
 
@@ -362,6 +393,8 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: "request origin is not allowed",
+            code: None,
+            retryable: false,
         }
     }
 
@@ -369,6 +402,8 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message,
+            code: None,
+            retryable: false,
         }
     }
 
@@ -376,13 +411,34 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_GATEWAY,
             message: "Codex daemon request failed",
+            code: None,
+            retryable: true,
+        }
+    }
+
+    fn agent_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "no native Codex agent is connected",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": self.message}))).into_response()
+        if let Some(code) = self.code {
+            (
+                self.status,
+                Json(json!({
+                    "error": {"code": code, "message": self.message, "retryable": self.retryable}
+                })),
+            )
+                .into_response()
+        } else {
+            (self.status, Json(json!({"error": self.message}))).into_response()
+        }
     }
 }
 
@@ -669,7 +725,7 @@ fn valid_image_bytes(media_type: &str, bytes: &[u8]) -> bool {
     }
 }
 
-pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
+pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
     if options.tls_cert.is_some() != options.tls_key.is_some() {
         bail!("--tls-cert and --tls-key must be provided together");
     }
@@ -685,12 +741,6 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let vapid = VapidState::load_or_create(&config_path)?;
     let push = Arc::new(PushSender::new(vapid)?);
     let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
-    if let Some(pairing) = auth_config.pairing.as_ref() {
-        eprintln!(
-            "codexpilot_pairing_code={} (one-time local device pairing; do not share)",
-            pairing.code
-        );
-    }
     let auth = Arc::new(AuthState {
         path: config_path.clone(),
         config: Mutex::new(auth_config),
@@ -705,59 +755,63 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         config_path.with_file_name("productivity.sqlite3"),
     )?);
     let (events, _) = broadcast::channel(2048);
-    let mut daemon_events = client.events();
-    let event_tx = events.clone();
-    let event_attachments = Arc::clone(&attachments);
-    let event_telemetry = Arc::clone(&telemetry);
-    let event_productivity = Arc::clone(&productivity);
-    let event_push = Arc::clone(&push);
-    let event_auth = Arc::clone(&auth);
-    tokio::spawn(async move {
-        loop {
-            match daemon_events.recv().await {
-                Ok(event) => {
-                    event_attachments.cleanup_event(&event);
-                    if let Err(error) = event_telemetry.record_event(&event) {
-                        eprintln!("codexpilot_audit event=telemetry_ingest_error kind={error:#}");
-                    }
-                    if let (Some(thread_id), Some(turn_id)) = (
-                        event["params"]["threadId"]
-                            .as_str()
-                            .or_else(|| event["params"]["turn"]["threadId"].as_str()),
-                        event["params"]["turnId"]
-                            .as_str()
-                            .or_else(|| event["params"]["turn"]["id"].as_str()),
-                    ) {
-                        if let Err(error) = event_productivity.record_native_event(
-                            thread_id,
-                            turn_id,
-                            event["method"].as_str().unwrap_or_default(),
-                        ) {
-                            eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
+    if let Some(client) = client.as_ref() {
+        let mut daemon_events = client.events();
+        let event_tx = events.clone();
+        let event_attachments = Arc::clone(&attachments);
+        let event_telemetry = Arc::clone(&telemetry);
+        let event_productivity = Arc::clone(&productivity);
+        let event_push = Arc::clone(&push);
+        let event_auth = Arc::clone(&auth);
+        tokio::spawn(async move {
+            loop {
+                match daemon_events.recv().await {
+                    Ok(event) => {
+                        event_attachments.cleanup_event(&event);
+                        if let Err(error) = event_telemetry.record_event(&event) {
+                            eprintln!(
+                                "codexpilot_audit event=telemetry_ingest_error kind={error:#}"
+                            );
                         }
+                        if let (Some(thread_id), Some(turn_id)) = (
+                            event["params"]["threadId"]
+                                .as_str()
+                                .or_else(|| event["params"]["turn"]["threadId"].as_str()),
+                            event["params"]["turnId"]
+                                .as_str()
+                                .or_else(|| event["params"]["turn"]["id"].as_str()),
+                        ) {
+                            if let Err(error) = event_productivity.record_native_event(
+                                thread_id,
+                                turn_id,
+                                event["method"].as_str().unwrap_or_default(),
+                            ) {
+                                eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
+                            }
+                        }
+                        if let Some(notification) = push_notification(&event) {
+                            let push = Arc::clone(&event_push);
+                            let auth = Arc::clone(&event_auth);
+                            tokio::spawn(async move {
+                                dispatch_push(push, auth, notification).await;
+                            });
+                        }
+                        let _ = event_tx.send(event);
                     }
-                    if let Some(notification) = push_notification(&event) {
-                        let push = Arc::clone(&event_push);
-                        let auth = Arc::clone(&event_auth);
-                        tokio::spawn(async move {
-                            dispatch_push(push, auth, notification).await;
-                        });
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = event_tx.send(json!({
+                            "method": "pilot/event-gap",
+                            "params": {"message": "event stream lagged; refresh state and history"}
+                        }));
                     }
-                    let _ = event_tx.send(event);
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = event_tx.send(json!({
-                        "method": "pilot/event-gap",
-                        "params": {"message": "event stream lagged; refresh state and history"}
-                    }));
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
-        }
-    });
+        });
+    }
 
     let state = AppState {
-        client,
+        client: NativeProvider::new(client),
         events,
         auth,
         attachments,
@@ -1161,6 +1215,8 @@ async fn pair(
         return Err(ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: "pairing temporarily rate limited",
+            code: None,
+            retryable: true,
         });
     }
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
@@ -1729,7 +1785,8 @@ async fn rename_host(
 }
 
 async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let sessions = state.client.sessions().await.map_err(|error| {
+    let client = state.client.require()?;
+    let sessions = client.sessions().await.map_err(|error| {
         eprintln!("codexpilot_audit event=sessions_error kind={error:#}");
         ApiError::backend()
     })?;
@@ -1741,8 +1798,8 @@ async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 }
 
 async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .model_list()
         .await
         .map(Json)
@@ -1753,14 +1810,13 @@ async fn usage(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query.get("thread").map(String::as_str);
-    let usage = state
-        .client
+    let usage = client
         .account_usage(thread)
         .await
         .map_err(|_| ApiError::backend())?;
-    let rates = state
-        .client
+    let rates = client
         .account_rate_limits()
         .await
         .map_err(|_| ApiError::backend())?;
@@ -1788,6 +1844,7 @@ async fn telemetry(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<TelemetryQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let to = query.to.unwrap_or_else(unix_now);
     let from = query.from.unwrap_or(to.saturating_sub(7 * 24 * 60 * 60));
     if from < 0 || to <= from || to.saturating_sub(from) > 366 * 24 * 60 * 60 {
@@ -1795,13 +1852,11 @@ async fn telemetry(
             "telemetry range must be positive and at most 366 days",
         ));
     }
-    let usage = state
-        .client
+    let usage = client
         .account_usage(None)
         .await
         .map_err(|_| ApiError::backend())?;
-    let rates = state
-        .client
+    let rates = client
         .account_rate_limits()
         .await
         .map_err(|_| ApiError::backend())?;
@@ -1816,11 +1871,7 @@ async fn telemetry(
         .telemetry
         .record_native_usage(account_id, &usage)
         .map_err(|_| ApiError::backend())?;
-    let sessions = state
-        .client
-        .sessions()
-        .await
-        .map_err(|_| ApiError::backend())?;
+    let sessions = client.sessions().await.map_err(|_| ApiError::backend())?;
     state
         .telemetry
         .record_sessions(&sessions)
@@ -1952,13 +2003,13 @@ async fn productivity_execution_start(
     Path(id): Path<String>,
     Json(input): Json<WorkflowExecutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let Some(thread_id) = input.thread_id.as_deref() else {
         return Err(ApiError::bad_request(
             "workflow execution requires an exact loaded thread",
         ));
     };
-    let loaded = state
-        .client
+    let loaded = client
         .loaded()
         .await
         .map_err(|_| ApiError::bad_request("workflow thread could not be verified"))?;
@@ -1968,8 +2019,7 @@ async fn productivity_execution_start(
         ));
     }
     if let Some(workspace) = input.workspace.as_deref() {
-        let thread = state
-            .client
+        let thread = client
             .read(thread_id)
             .await
             .map_err(|_| ApiError::bad_request("workflow thread could not be read"))?;
@@ -2018,6 +2068,7 @@ async fn productivity_execution_step_execute(
     State(state): State<AppState>,
     Path((execution_id, step)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let step = step
         .parse::<i64>()
         .map_err(|_| ApiError::bad_request("workflow step is invalid"))?;
@@ -2029,7 +2080,7 @@ async fn productivity_execution_step_execute(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("workflow execution has no thread"))?;
     let instructions = prepared["instructions"].as_str().unwrap_or_default();
-    let turn = match state.client.start_turn(thread_id, instructions).await {
+    let turn = match client.start_turn(thread_id, instructions).await {
         Ok(turn) => turn,
         Err(_) => {
             let _ = state.productivity.mark_execution_uncertain(
@@ -2129,22 +2180,24 @@ async fn productivity_search(
         .cloned()
         .unwrap_or_default();
     let needle = query.to_lowercase();
-    if let Ok(sessions) = state.client.sessions().await {
-        for (cwd, entries) in sessions["workspaces"].as_object().into_iter().flatten() {
-            for entry in entries.as_array().into_iter().flatten() {
-                let title = entry["thread"]["name"]
-                    .as_str()
-                    .or_else(|| entry["thread"]["title"].as_str())
-                    .unwrap_or("Codex session");
-                if format!("{title} {cwd}").to_lowercase().contains(&needle) {
-                    results.push(json!({"kind":"session","id":entry["thread"]["id"],"label":title,"detail":cwd}));
+    if let Some(client) = state.client.connected() {
+        if let Ok(sessions) = client.sessions().await {
+            for (cwd, entries) in sessions["workspaces"].as_object().into_iter().flatten() {
+                for entry in entries.as_array().into_iter().flatten() {
+                    let title = entry["thread"]["name"]
+                        .as_str()
+                        .or_else(|| entry["thread"]["title"].as_str())
+                        .unwrap_or("Codex session");
+                    if format!("{title} {cwd}").to_lowercase().contains(&needle) {
+                        results.push(json!({"kind":"session","id":entry["thread"]["id"],"label":title,"detail":cwd}));
+                    }
+                    if results.len() >= 40 {
+                        break;
+                    }
                 }
                 if results.len() >= 40 {
                     break;
                 }
-            }
-            if results.len() >= 40 {
-                break;
             }
         }
     }
@@ -2164,6 +2217,7 @@ async fn productivity_agents(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if query
         .thread
         .as_deref()
@@ -2174,8 +2228,7 @@ async fn productivity_agents(
     let Some(thread_id) = query.thread.as_deref() else {
         return Err(ApiError::bad_request("a session is required"));
     };
-    let thread = state
-        .client
+    let thread = client
         .read(thread_id)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
@@ -2193,8 +2246,7 @@ async fn productivity_agents(
             "source": "thread metadata"
         }));
     }
-    let history = state
-        .client
+    let history = client
         .history(thread_id)
         .await
         .map_err(|_| ApiError::backend())?;
@@ -2473,19 +2525,18 @@ async fn skills(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query
         .get("thread")
         .ok_or_else(|| ApiError::bad_request("thread is required"))?;
-    let session = state
-        .client
+    let session = client
         .read(thread)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
     let cwd = session["cwd"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("session has no workspace"))?;
-    state
-        .client
+    client
         .skills_list(FsPath::new(cwd))
         .await
         .map(Json)
@@ -2496,9 +2547,9 @@ async fn mcp(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query.get("thread").map(String::as_str);
-    state
-        .client
+    client
         .mcp_status(thread)
         .await
         .map(Json)
@@ -2509,8 +2560,8 @@ async fn read_session(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .read(&thread)
         .await
         .map(Json)
@@ -2521,8 +2572,8 @@ async fn history(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .history(&thread)
         .await
         .map(|items| Json(Value::Array(items)))
@@ -2533,12 +2584,12 @@ async fn new_session(
     State(state): State<AppState>,
     Json(body): Json<NewSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let cwd = body.cwd.map(PathBuf::from);
     if cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
         return Err(ApiError::bad_request("working directory must be absolute"));
     }
-    state
-        .client
+    client
         .start_thread(cwd.as_deref())
         .await
         .map(Json)
@@ -2549,8 +2600,8 @@ async fn attach(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .attach_loaded(&thread)
         .await
         .map(Json)
@@ -2561,8 +2612,8 @@ async fn resume(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .resume_thread(&thread)
         .await
         .map(Json)
@@ -2573,8 +2624,8 @@ async fn archive(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .archive_thread(&thread)
         .await
         .map(|_| Json(json!({"archived": true})))
@@ -2585,8 +2636,8 @@ async fn compact(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .compact_thread(&thread)
         .await
         .map(Json)
@@ -2598,8 +2649,8 @@ async fn set_name(
     Path(thread): Path<String>,
     Json(body): Json<NameRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .set_thread_name(&thread, &body.name)
         .await
         .map(Json)
@@ -2610,8 +2661,8 @@ async fn fork(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .fork_thread(&thread)
         .await
         .map(Json)
@@ -2623,6 +2674,7 @@ async fn thread_settings(
     Path(thread): Path<String>,
     Json(body): Json<SettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let selected_model = body.model.clone();
     let selected_effort = body.effort.clone();
     let mut patch = serde_json::Map::new();
@@ -2650,8 +2702,7 @@ async fn thread_settings(
     if patch.is_empty() {
         return Err(ApiError::bad_request("no supported settings were provided"));
     }
-    state
-        .client
+    client
         .thread_settings(&thread, Value::Object(patch))
         .await
         .map(Json)
@@ -2663,6 +2714,7 @@ async fn turn_settings(
     Path((thread, turn)): Path<(String, String)>,
     Json(body): Json<SettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let mut patch = serde_json::Map::new();
     if let Some(model) = body.model {
         patch.insert("model".into(), json!(model));
@@ -2675,8 +2727,7 @@ async fn turn_settings(
             "no supported turn settings were provided",
         ));
     }
-    state
-        .client
+    client
         .turn_settings(&thread, &turn, Value::Object(patch))
         .await
         .map(Json)
@@ -2687,8 +2738,8 @@ async fn goal_get(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .goal_get(&thread)
         .await
         .map(Json)
@@ -2700,6 +2751,7 @@ async fn goal_set(
     Path(thread): Path<String>,
     Json(body): Json<GoalRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if body
         .objective
         .as_deref()
@@ -2708,8 +2760,7 @@ async fn goal_set(
         return Err(ApiError::bad_request("goal objective is too long"));
     }
     let params = json!({"objective": body.objective, "status": body.status, "tokenBudget": body.token_budget});
-    state
-        .client
+    client
         .goal_set(&thread, params)
         .await
         .map(Json)
@@ -2720,8 +2771,8 @@ async fn goal_clear(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .goal_clear(&thread)
         .await
         .map(Json)
@@ -2733,6 +2784,7 @@ async fn review(
     Path(thread): Path<String>,
     Json(body): Json<ReviewRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let target = match body.target.as_str() {
         "uncommittedChanges" => json!({"type": "uncommittedChanges"}),
         "baseBranch" => {
@@ -2746,8 +2798,7 @@ async fn review(
         }
         _ => return Err(ApiError::bad_request("unsupported review target")),
     };
-    state
-        .client
+    client
         .review_start(&thread, target)
         .await
         .map(Json)
@@ -2758,16 +2809,18 @@ async fn approvals(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
     Ok(Json(
-        json!({"approvals": state.client.pending_approvals(&thread)}),
+        json!({"approvals": client.pending_approvals(&thread)}),
     ))
 }
 
-async fn all_approvals(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({"approvals": state.client.all_pending_approvals()}))
+async fn all_approvals(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
+    Ok(Json(json!({"approvals": client.all_pending_approvals()})))
 }
 
 async fn respond_approval(
@@ -2775,6 +2828,7 @@ async fn respond_approval(
     Path(thread): Path<String>,
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let decision = match body.decision.as_str() {
         "accept" => ApprovalDecision::Accept,
         "decline" => ApprovalDecision::Decline,
@@ -2785,8 +2839,7 @@ async fn respond_approval(
             ))
         }
     };
-    state
-        .client
+    client
         .respond_approval(body.request_id, &thread, &body.turn_id, decision)
         .await
         .map(|_| Json(json!({"responded": true, "decision": body.decision})))
@@ -2800,10 +2853,10 @@ async fn files(
     Path(thread): Path<String>,
     axum::extract::Query(query): axum::extract::Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let requested = query.path.as_deref().unwrap_or(".");
     let path = workspace_path(&state, &thread, requested).await?;
-    state
-        .client
+    client
         .fs_read_directory(&path)
         .await
         .map(|value| Json(json!({"path": requested, "entries": value["entries"]})))
@@ -2815,6 +2868,7 @@ async fn file(
     Path(thread): Path<String>,
     axum::extract::Query(query): axum::extract::Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let requested = query.path.as_deref().unwrap_or(".");
     let path = workspace_path(&state, &thread, requested).await?;
     let metadata = fs::metadata(&path).map_err(|_| ApiError::bad_request("file is unavailable"))?;
@@ -2826,8 +2880,7 @@ async fn file(
             "file exceeds the 512 KiB preview limit",
         ));
     }
-    state
-        .client
+    client
         .fs_read_file(&path)
         .await
         .map(|value| Json(json!({"path": requested, "sizeBytes": metadata.len(), "dataBase64": value["dataBase64"]})))
@@ -2922,13 +2975,13 @@ async fn workspace_path(
     thread: &str,
     requested: &str,
 ) -> Result<PathBuf, ApiError> {
+    let client = state.client.require()?;
     if requested.is_empty() || FsPath::new(requested).is_absolute() {
         return Err(ApiError::bad_request(
             "file paths must be workspace-relative",
         ));
     }
-    let session = state
-        .client
+    let session = client
         .read(thread)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
@@ -2997,12 +3050,12 @@ async fn start_turn(
     Path(thread): Path<String>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let (inputs, paths) = state
         .attachments
         .prepare(&thread, &body.attachments)
         .map_err(|_| ApiError::bad_request("attachment validation failed"))?;
-    let result = state
-        .client
+    let result = client
         .start_turn_with_inputs(&thread, &body.text, inputs)
         .await;
     let result = match result {
@@ -3026,13 +3079,13 @@ async fn steer(
     Path((thread, turn)): Path<(String, String)>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if !body.attachments.is_empty() {
         return Err(ApiError::bad_request(
             "attachments are supported only when starting a new turn",
         ));
     }
-    state
-        .client
+    client
         .steer(&thread, &turn, &body.text)
         .await
         .map(Json)
@@ -3043,8 +3096,8 @@ async fn interrupt(
     State(state): State<AppState>,
     Path((thread, turn)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .interrupt(&thread, &turn)
         .await
         .map(Json)
