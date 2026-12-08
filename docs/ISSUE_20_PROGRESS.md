@@ -64,6 +64,11 @@ metadata, reproducible commands and evidence classifications.
   21 server tests, 2 ACP fixture tests and 7 mock-daemon tests;
   `cargo clippy --locked --all-targets -- -D warnings`: PASS.
 - Packaged no-Codex startup fixture: PASS (`scripts/test-no-codex-startup.sh`).
+- Packaged universal HTTP/WebSocket acceptance: PASS, one disposable test
+  (`tests/universal_http.rs`) starts the compiled server without Codex, pairs
+  through the restricted local management socket, creates and prompts a real
+  ACP fixture session, resolves its permission, receives normalized streaming
+  events, and verifies durable snapshot history.
 - Hosted PR #21 run `48125240217`: Linux x86_64/ARM64, macOS x86_64/ARM64,
   packaging, security, release and Linux portability checks PASS; the browser
   jobs PASS on Chromium, Firefox and WebKit. The Windows x86_64/ARM64 jobs

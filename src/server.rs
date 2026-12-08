@@ -1691,6 +1691,7 @@ fn spawn_acp_ingestion(
 ) {
     tokio::spawn(async move {
         let mut events = runtime.events();
+        let mut last_turn_id: Option<String> = None;
         while let Ok(event) = events.recv().await {
             if event["method"] == "acp/disconnected" {
                 manager.remove_disconnected(&identity);
@@ -1705,7 +1706,13 @@ fn spawn_acp_ingestion(
                     continue;
                 }
                 let active_turn = store.active_turn(&session_id).ok().flatten();
-                let turn_id = active_turn.as_ref().and_then(|turn| turn["id"].as_str());
+                if let Some(turn_id) = active_turn.as_ref().and_then(|turn| turn["id"].as_str()) {
+                    last_turn_id = Some(turn_id.to_owned());
+                }
+                let turn_id = active_turn
+                    .as_ref()
+                    .and_then(|turn| turn["id"].as_str())
+                    .or(last_turn_id.as_deref());
                 if normalized.kind == "permission.requested" {
                     let request_id = normalized.payload["requestId"].clone();
                     let options = normalized.payload["options"].clone();
