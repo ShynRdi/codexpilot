@@ -29,7 +29,7 @@ metadata, reproducible commands and evidence classifications.
 | U03 | IN PROGRESS | Existing loopback, trusted HTTPS, pairing, revocation and WebSocket origin gates are preserved. Authenticated `/api/connections` exposes a read-only provider registry; no public provider login/exposure is automated. |
 | U04 | IN PROGRESS | Existing exact Codex thread identity/routing is preserved. Authenticated `/api/agents` now exposes provider, instance and capability metadata with explicit unsupported controls; additional adapters are not claimed. |
 | U05 | IN PROGRESS | Existing JSON-RPC transport now uses a 4 MiB bounded frame encoder/parser, method-size validation and exact protocol negotiation helpers with unit tests. No additional-agent ACP support is claimed until a compatible native agent is tested. |
-| U06 | BLOCKED/PENDING | Additional agent accounts, binaries, protocol terms and native runners are prerequisites. |
+| U06 | IN PROGRESS / BLOCKED | `/api/agents` now catalogs Codex as VERIFIED, custom ACP as EXPERIMENTAL, additional named integrations as UNSUPPORTED, and Aider as BLOCKED. Additional agent binaries, accounts, protocol terms and native runners remain prerequisites for real adapters. |
 | U07 | IN PROGRESS | PR #19 Chromium fixture is preserved. WebKit/Firefox/physical device screenshot evidence remains separate. |
 | U08 | IN PROGRESS | Existing v1 security gates are preserved; 2.0 provider/process failure injection remains. |
 | U09 | NOT STARTED | Release requires all prior gates and explicit owner authorization. |

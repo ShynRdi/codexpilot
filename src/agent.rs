@@ -126,6 +126,91 @@ impl AgentRegistry {
             "unsupportedControls": ["crossProviderTransfer", "unverifiedAgentHierarchy"],
         })
     }
+
+    pub fn universal_catalog(protocol_version: &str) -> Self {
+        let mut registry = Self::codex(protocol_version);
+        for (provider_id, display_name, status, limitation) in [
+            (
+                "custom-acp",
+                "Custom ACP agent",
+                CapabilityStatus::Experimental,
+                "Protocol negotiation is available; no process adapter is enabled yet.",
+            ),
+            (
+                "claude-code",
+                "Claude Code",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "opencode",
+                "OpenCode",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "github-copilot-cli",
+                "GitHub Copilot CLI",
+                CapabilityStatus::Unsupported,
+                "The existing GitHub Center is read-only repository metadata, not an agent adapter.",
+            ),
+            (
+                "gemini-cli",
+                "Gemini CLI",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "cursor-cli",
+                "Cursor CLI",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "hermes-agent",
+                "Hermes Agent",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "qwen-code",
+                "Qwen Code",
+                CapabilityStatus::Unsupported,
+                "No verified structured adapter or native runner evidence is present.",
+            ),
+            (
+                "aider",
+                "Aider",
+                CapabilityStatus::Blocked,
+                "Separate protocol, authentication and terms investigation is required.",
+            ),
+        ] {
+            registry.descriptors.push(AgentDescriptor {
+                provider_id: provider_id.to_owned(),
+                display_name: display_name.to_owned(),
+                protocol: "unverified".to_owned(),
+                version: "unknown".to_owned(),
+                status,
+                capabilities: AgentCapabilities {
+                    discovery: status,
+                    history: CapabilityStatus::Unsupported,
+                    resume: CapabilityStatus::Unsupported,
+                    live_attach: CapabilityStatus::Unsupported,
+                    streaming: CapabilityStatus::Unsupported,
+                    tools: CapabilityStatus::Unsupported,
+                    permissions: CapabilityStatus::Unsupported,
+                    cancellation: CapabilityStatus::Unsupported,
+                    steering: CapabilityStatus::Unsupported,
+                    models: CapabilityStatus::Unsupported,
+                    attachments: CapabilityStatus::Unsupported,
+                    usage: CapabilityStatus::Unsupported,
+                    commands: CapabilityStatus::Unsupported,
+                },
+                limitation: Some(limitation.to_owned()),
+            });
+        }
+        registry
+    }
 }
 
 #[cfg(test)]
@@ -153,5 +238,20 @@ mod tests {
             ..left.clone()
         };
         assert_ne!(left, right);
+    }
+
+    #[test]
+    fn unverified_integrations_are_catalogued_without_capabilities() {
+        let registry = AgentRegistry::universal_catalog("0.173.0");
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot["providers"].as_array().unwrap().len(), 10);
+        let aider = snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["providerId"] == "aider")
+            .unwrap();
+        assert_eq!(aider["status"], "BLOCKED");
+        assert_eq!(aider["capabilities"]["streaming"], "UNSUPPORTED");
     }
 }

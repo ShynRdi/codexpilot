@@ -646,7 +646,7 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
         telemetry,
         productivity,
         push,
-        agents: AgentRegistry::codex(CODEX_PROTOCOL_VERSION),
+        agents: AgentRegistry::universal_catalog(CODEX_PROTOCOL_VERSION),
         connections: connection::snapshot(
             options.bind,
             options.tls_cert.is_some(),
