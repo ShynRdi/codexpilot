@@ -35,7 +35,7 @@ try {
     }
 
     $badChecksums = Join-Path $testRoot "bad-SHA256SUMS"
-    Set-Content -LiteralPath $badChecksums -Value ("0" * 64 + "  " + (Split-Path -Leaf $archive))
+    Set-Content -LiteralPath $badChecksums -Value ((("0" * 64) -join "") + "  " + (Split-Path -Leaf $archive))
     $rejected = $false
     try {
         & $installer -Artifact $archive -Checksums $badChecksums -Prefix (Join-Path $testRoot "bad") -NoService
