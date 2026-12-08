@@ -78,7 +78,7 @@ fn fixture_config(path: &Path, executable: &Path, workspace: &Path) -> Result<()
     Ok(())
 }
 
-fn spawn_server(config: &Path, bind: &str) -> Result<Child> {
+fn spawn_server(config: &Path, bind: &str, web_dir: &Path) -> Result<Child> {
     let native_socket = config.with_file_name("no-codex.sock");
     Ok(Command::new(env!("CARGO_BIN_EXE_codexpilot"))
         .args([
@@ -88,7 +88,7 @@ fn spawn_server(config: &Path, bind: &str) -> Result<Child> {
             "--bind",
             bind,
             "--web-dir",
-            "web/dist",
+            web_dir.to_str().context("web directory path")?,
             "--config",
             config.to_str().context("config path")?,
         ])
@@ -117,7 +117,13 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
     let directory = temporary_directory()?;
     let config = directory.join("config.json");
     let workspace = directory.join("workspace");
+    let web_dir = directory.join("web");
     fs::create_dir(&workspace)?;
+    fs::create_dir(&web_dir)?;
+    fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><title>fixture</title>",
+    )?;
     let fixture = PathBuf::from(env!("CARGO_BIN_EXE_acp_fixture_agent"));
     fixture_config(&config, &fixture, &workspace)?;
 
@@ -126,7 +132,7 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
         .port();
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
-    let mut server = spawn_server(&config, &format!("127.0.0.1:{port}"))?;
+    let mut server = spawn_server(&config, &format!("127.0.0.1:{port}"), &web_dir)?;
     let result = async {
         wait_for_health(&client, &base).await?;
         let code = local_pairing_code(&config).await?;
