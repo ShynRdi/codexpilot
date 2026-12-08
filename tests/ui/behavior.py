@@ -655,7 +655,8 @@ def run(args, dist, digest):
                             if context:
                                 context.close()
                             results.append(row)
-                            print(f"{row['status']:7} {ident}", flush=True)
+                            detail = f" — {row['error']}" if row.get("error") else ""
+                            print(f"{row['status']:7} {ident}{detail}", flush=True)
             finally:
                 browser.close()
     counts = {s: sum(r["status"] == s for r in results) for s in ("PASS", "FAIL", "BLOCKED")}
