@@ -310,6 +310,9 @@ def layout(page, f):
 def chronology(page, f):
     home(page)
     open_session(page)
+    # WebKit can paint the session shell before the asynchronous history list
+    # has committed.  Wait for the complete fixture, then assert its order.
+    expect(page.locator(".message-row.user .message-bubble")).to_have_count(12)
     actual = page.locator(".message-row.user .message-bubble").all_inner_texts()
     require(actual == [f"TURN_{i:02d}_USER" for i in range(1, 13)],
             f"History is not oldest-to-newest: {actual}")
