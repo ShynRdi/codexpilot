@@ -19,7 +19,9 @@ use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
 fn temporary_directory() -> Result<PathBuf> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = std::env::temp_dir().join(format!("codexpilot-universal-http-{nonce}"));
+    // macOS limits Unix-domain socket paths to SUN_LEN. Keep this disposable
+    // fixture root short because the management socket is created beneath it.
+    let path = PathBuf::from("/tmp").join(format!("cp-{}-{nonce}", std::process::id()));
     fs::create_dir(&path)?;
     Ok(path)
 }
