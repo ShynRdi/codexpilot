@@ -16,7 +16,7 @@ fn pipe_name(label: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn named_pipe_success_disconnect_and_concurrent_clients() -> io::Result<()> {
+async fn named_pipe_success_disconnect_and_concurrent_clients() -> anyhow::Result<()> {
     let name = pipe_name("success");
     let mut server = ServerOptions::new().max_instances(8).create(&name)?;
     let accept = tokio::spawn({
@@ -61,7 +61,7 @@ async fn missing_pipe_returns_immediately_without_explicit_wait() {
 }
 
 #[tokio::test]
-async fn busy_pipe_and_wait_timeout_do_not_block_tokio() -> io::Result<()> {
+async fn busy_pipe_and_wait_timeout_do_not_block_tokio() -> anyhow::Result<()> {
     let name = pipe_name("busy");
     let server = ServerOptions::new().max_instances(1).create(&name)?;
     let accept = tokio::spawn(async move { server.connect().await });

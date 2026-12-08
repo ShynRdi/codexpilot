@@ -2,9 +2,11 @@
 use anyhow::bail;
 use anyhow::Result;
 use std::path::Path;
+#[cfg(unix)]
+use tokio::time::timeout;
+use tokio::time::Duration;
 #[cfg(windows)]
 use tokio::time::{sleep, Instant};
-use tokio::time::{timeout, Duration};
 
 #[cfg(unix)]
 pub type NativeStream = tokio::net::UnixStream;

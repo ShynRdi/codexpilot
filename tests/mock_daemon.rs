@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use codexpilot::Client;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};

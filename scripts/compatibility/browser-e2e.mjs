@@ -124,7 +124,9 @@ async function main() {
   const stop = async (process) => { if (!process || process.exitCode !== null) return; process.kill("SIGTERM"); await wait(200); if (process.exitCode === null) process.kill("SIGKILL"); };
   try {
     await start();
-    const code = await waitFor(() => { const match = log.app.match(/codexpilot_pairing_code=([0-9a-f]+)/); return match?.[1]; }, "pairing code");
+    const code = await waitFor(async () => {
+      try { return JSON.parse(await readFile(config, "utf8")).pairing?.code || false; } catch { return false; }
+    }, "pairing code");
     const jar = join(tmp, "cookies.txt");
     exec("curl", ["--fail", "--silent", "--show-error", "-c", jar, "-H", `Origin: ${base}`, "-H", "Content-Type: application/json", "-d", JSON.stringify({ code, deviceName: "packaged-browser" }), `${base}/api/auth/pair`]);
     const cookie = (await readFile(jar, "utf8")).split("\n").find((line) => line.includes("\tcp_auth\t"))?.split("\t").at(-1);
