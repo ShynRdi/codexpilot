@@ -5,6 +5,7 @@
 pub mod acp;
 pub mod capabilities;
 pub mod codex;
+pub mod manifests;
 pub mod registry;
 pub mod supervisor;
 

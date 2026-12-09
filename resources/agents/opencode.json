@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "opencode",
+  "displayName": "OpenCode",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["opencode"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["acp"],
+  "authenticationInstructions": "Authenticate OpenCode using its own local auth commands or provider configuration. CodexPilot does not read or copy OpenCode credentials.",
+  "officialDocumentation": "https://opencode.ai/docs/cli/acp/",
+  "supportedAdapterVersions": ["acp-v1"],
+  "knownLimitations": ["Authentication-required responses remain owned by OpenCode and must be completed locally."]
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "github-copilot-cli",
+  "displayName": "GitHub Copilot CLI",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["copilot"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["--acp"],
+  "authenticationInstructions": "Use GitHub Copilot CLI's supported login or BYOK configuration. CodexPilot never requests or stores GitHub credentials.",
+  "officialDocumentation": "https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server",
+  "supportedAdapterVersions": ["public-preview-acp"],
+  "knownLimitations": ["ACP is a public-preview surface and provider configuration remains owned by Copilot CLI."]
+}

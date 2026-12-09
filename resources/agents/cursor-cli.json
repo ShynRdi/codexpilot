@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "cursor-cli",
+  "displayName": "Cursor Agent",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows"],
+  "executableCandidates": ["agent", "cursor-agent"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["acp"],
+  "authenticationInstructions": "Authenticate through the installed Cursor Agent's supported local flow. CodexPilot does not access Cursor credentials.",
+  "officialDocumentation": "https://cursor.com/docs/cli",
+  "supportedAdapterVersions": ["version-gated-acp"],
+  "knownLimitations": ["ACP availability is version- and platform-dependent; executable presence alone is not verification."]
+}

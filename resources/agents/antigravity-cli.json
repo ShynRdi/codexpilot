@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "antigravity-cli",
+  "displayName": "Antigravity CLI",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["agy"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["acp"],
+  "authenticationInstructions": "Authenticate Antigravity locally with its documented interactive or enterprise flow. CodexPilot never handles account tokens.",
+  "officialDocumentation": "https://antigravity.google/docs/ide/extensions/acp/",
+  "supportedAdapterVersions": ["acp-v1"],
+  "knownLimitations": ["Authentication and provider selection remain controlled by the local Antigravity installation."]
+}
