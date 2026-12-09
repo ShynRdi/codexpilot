@@ -21,6 +21,21 @@ pub const PROVIDERS: &[&str] = &[
 pub struct ManagedResource {
     pub resource_id: String,
     pub kind: String,
+    #[serde(default)]
+    pub owner: Option<ProcessOwnership>,
+}
+
+/// Identity needed to safely manage a process from a later CodexPilot CLI
+/// invocation. A PID is only a locator; start identity and executable are the
+/// ownership proof.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessOwnership {
+    pub owner_token: String,
+    pub pid: u32,
+    pub start_identity: String,
+    pub executable: String,
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 use super::{
-    config::{load, save, ConnectionConfig, VerificationState},
+    config::{load, save, ConnectionConfig, ManagedResource, ProcessOwnership, VerificationState},
     providers::{all, ConnectivityProvider, ProviderPlan},
     supervisor::ProcessSupervisor,
 };
@@ -116,7 +116,23 @@ impl ConnectionManager {
                 .resource_id
                 .clone()
                 .unwrap_or_else(|| config.provider_id.clone());
-            self.supervisor.insert(resource, child);
+            let ownership =
+                match self
+                    .supervisor
+                    .insert(resource.clone(), child, &plan.program, &plan.args)
+                {
+                    Ok(ownership) => ownership,
+                    Err(error) => {
+                        config.verification_state = VerificationState::Degraded;
+                        let _ = self.save(&config);
+                        return Err(error);
+                    }
+                };
+            upsert_managed_process(&mut config, &resource, ownership);
+            if let Err(error) = self.save(&config) {
+                let _ = self.supervisor.stop(&resource).await;
+                return Err(error);
+            }
         }
         config.verification_state = VerificationState::Running;
         config.last_verified_at = Some(unix_now());
@@ -129,13 +145,29 @@ impl ConnectionManager {
             .resource_id
             .clone()
             .unwrap_or_else(|| config.provider_id.clone());
-        if !self.supervisor.stop(&resource).await? {
+        let persisted_owner = config
+            .managed_resources
+            .iter()
+            .find(|managed| managed.resource_id == resource)
+            .and_then(|managed| managed.owner.clone());
+        let stopped_in_process = self.supervisor.stop(&resource).await?;
+        let stopped = if stopped_in_process {
+            true
+        } else if let Some(owner) = persisted_owner.as_ref() {
+            self.supervisor.stop_owned(owner).await?
+        } else {
+            false
+        };
+        if !stopped {
             if let Some(plan) = provider_for(&config)?.stop(&config)? {
                 run_plan(&plan).await?;
             } else {
                 bail!("owned provider runtime is not active in this process; refusing to target an unrelated connector")
             }
         }
+        config
+            .managed_resources
+            .retain(|managed| managed.resource_id != resource);
         config.verification_state = VerificationState::Stopped;
         self.save(&config)?;
         self.status()
@@ -180,6 +212,21 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
         .unwrap_or_default()
+}
+
+fn upsert_managed_process(
+    config: &mut ConnectionConfig,
+    resource_id: &str,
+    owner: ProcessOwnership,
+) {
+    config
+        .managed_resources
+        .retain(|resource| resource.resource_id != resource_id);
+    config.managed_resources.push(ManagedResource {
+        resource_id: resource_id.to_owned(),
+        kind: "owned-process".to_owned(),
+        owner: Some(owner),
+    });
 }
 
 #[cfg(test)]

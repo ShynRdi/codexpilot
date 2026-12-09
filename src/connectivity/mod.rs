@@ -7,5 +7,7 @@ pub mod manager;
 pub mod providers;
 pub mod supervisor;
 
-pub use config::{ConnectionConfig, ManagedResource, VerificationState, PROVIDERS};
+pub use config::{
+    ConnectionConfig, ManagedResource, ProcessOwnership, VerificationState, PROVIDERS,
+};
 pub use manager::{CommandPlan, ConnectionManager, ProviderStatus};
