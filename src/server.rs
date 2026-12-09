@@ -755,6 +755,7 @@ struct V2PageQuery {
     limit: Option<usize>,
     cursor: Option<String>,
     after: Option<i64>,
+    before: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1553,9 +1554,21 @@ async fn v2_messages(
             retryable: false,
         });
     }
-    Ok(Json(
-        json!({"items": state.universal.messages(&id, query.after.unwrap_or(0), query.limit.unwrap_or(100)).map_err(|_| ApiError::backend())?}),
-    ))
+    let page = state
+        .universal
+        .message_page(
+            &id,
+            query.after,
+            query.before.as_deref(),
+            query.limit.unwrap_or(100),
+        )
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({
+        "items": page.items,
+        "nextCursor": page.next_cursor,
+        "olderCursor": page.older_cursor,
+        "hasOlder": page.has_older
+    })))
 }
 
 async fn v2_create_turn(
@@ -1965,9 +1978,9 @@ async fn v2_snapshot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = state
+    let snapshot = state
         .universal
-        .session(&id)
+        .conversation_snapshot(&id, 100)
         .map_err(|_| ApiError::backend())?
         .ok_or_else(session_not_found)?;
     let runtime = state
@@ -1984,14 +1997,9 @@ async fn v2_snapshot(
                 .cloned()
         })
         .unwrap_or(Value::Null);
-    Ok(Json(json!({
-        "session": session,
-        "activeTurn": state.universal.active_turn(&id).map_err(|_| ApiError::backend())?,
-        "messages": state.universal.messages(&id, 0, 500).map_err(|_| ApiError::backend())?,
-        "pendingPermissions": state.universal.permissions(&id).map_err(|_| ApiError::backend())?,
-        "lastEventSequence": state.universal.last_event_sequence(&id).map_err(|_| ApiError::backend())?,
-        "capabilities": capabilities,
-    })))
+    let mut snapshot = snapshot;
+    snapshot["capabilities"] = capabilities;
+    Ok(Json(snapshot))
 }
 
 async fn v2_close_session(
@@ -2301,7 +2309,14 @@ async fn connections(State(state): State<AppState>) -> Json<Value> {
             snapshot["configured"] = Value::Bool(config.is_some());
             snapshot["configuredProvider"] = config
                 .as_ref()
-                .and_then(|value| serde_json::to_value(value).ok())
+                .and_then(|value| {
+                    let mut configured = serde_json::to_value(value).ok()?;
+                    configured["provider"] = json!(value.provider);
+                    configured["bind"] = json!(value.bind);
+                    configured["endpoint"] = json!(value.endpoint);
+                    configured["tunnelName"] = json!(value.tunnel_name);
+                    Some(configured)
+                })
                 .unwrap_or(Value::Null);
         }
     }

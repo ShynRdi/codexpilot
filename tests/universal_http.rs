@@ -263,6 +263,11 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
             .send()
             .await?;
         let snapshot: Value = serde_json::from_slice(&snapshot.bytes().await?)?;
+        assert!(snapshot["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.len() <= 100));
+        assert!(snapshot.get("hasOlder").is_some());
+        assert!(snapshot.get("olderCursor").is_some());
         assert!(snapshot["messages"].as_array().is_some_and(|messages| {
             messages
                 .iter()

@@ -30,6 +30,14 @@ pub enum SessionCreationReservation {
     Conflict,
 }
 
+#[derive(Debug, Clone)]
+pub struct MessagePage {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<i64>,
+    pub older_cursor: Option<String>,
+    pub has_older: bool,
+}
+
 impl UniversalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let connection = Connection::open(path).context("open universal session database")?;
@@ -278,6 +286,43 @@ impl UniversalStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
         json_session(&connection, id)
+    }
+
+    /// Reads the session shell, active turn, permissions, newest message page
+    /// and event high-water mark under one SQLite read transaction. This keeps
+    /// the browser's initial snapshot internally consistent while writers use
+    /// the same WAL database.
+    pub fn conversation_snapshot(&self, session_id: &str, limit: usize) -> Result<Option<Value>> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        let Some(session) = json_session(&transaction, session_id)? else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        let active_turn = active_turn_query(&transaction, session_id)?;
+        let permissions = permissions_query(&transaction, session_id)?;
+        let messages = message_page_query(&transaction, session_id, None, Some(i64::MAX), limit)?;
+        let last_event_sequence: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(next_sequence, 1) - 1 FROM session_counters WHERE session_id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        transaction.commit()?;
+        Ok(Some(serde_json::json!({
+            "session": session,
+            "activeTurn": active_turn,
+            "messages": messages.items,
+            "olderCursor": messages.older_cursor,
+            "hasOlder": messages.has_older,
+            "pendingPermissions": permissions,
+            "lastEventSequence": last_event_sequence
+        })))
     }
 
     pub fn update_session_state(&self, id: &str, state: &str) -> Result<bool> {
@@ -557,12 +602,22 @@ impl UniversalStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
-        let mut statement = connection.prepare("SELECT id,turn_id,native_item_id,role,content_json,sequence,created_at FROM messages WHERE session_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
-        let rows = statement.query_map(params![session_id, after, limit.clamp(1, 500) as i64], |row| {
-            let content: String = row.get(4)?;
-            Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"turnId":row.get::<_,Option<String>>(1)?,"nativeItemId":row.get::<_,Option<String>>(2)?,"role":row.get::<_,String>(3)?,"content":serde_json::from_str::<Value>(&content).unwrap_or(Value::Null),"sequence":row.get::<_,i64>(5)?,"createdAt":row.get::<_,i64>(6)?}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(message_page_query(&connection, session_id, Some(after), None, limit)?.items)
+    }
+
+    pub fn message_page(
+        &self,
+        session_id: &str,
+        after: Option<i64>,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<MessagePage> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let before = before.map(decode_message_cursor).transpose()?;
+        message_page_query(&connection, session_id, after, before, limit)
     }
 
     pub fn update_turn(
@@ -743,6 +798,118 @@ impl UniversalStore {
     }
 }
 
+fn message_page_query(
+    connection: &Connection,
+    session_id: &str,
+    after: Option<i64>,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<MessagePage> {
+    let limit = limit.clamp(1, 100) as i64;
+    let mut statement;
+    let mut rows;
+    let mut descending = false;
+    if let Some(before) = before {
+        descending = true;
+        statement = connection.prepare("SELECT id,turn_id,native_item_id,role,content_json,sequence,created_at FROM messages WHERE session_id=?1 AND sequence<?2 ORDER BY sequence DESC LIMIT ?3")?;
+        rows = statement
+            .query_map(params![session_id, before, limit + 1], message_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    } else {
+        let after = after.unwrap_or(0);
+        statement = connection.prepare("SELECT id,turn_id,native_item_id,role,content_json,sequence,created_at FROM messages WHERE session_id=?1 AND sequence>?2 ORDER BY sequence ASC LIMIT ?3")?;
+        rows = statement
+            .query_map(params![session_id, after, limit + 1], message_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    }
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    if descending {
+        rows.reverse();
+    }
+    let older_cursor = if descending && has_more {
+        rows.first()
+            .and_then(|row| row["sequence"].as_i64())
+            .map(encode_message_cursor)
+    } else if before.is_none() {
+        let first_sequence = rows.first().and_then(|row| row["sequence"].as_i64());
+        if has_more {
+            first_sequence.map(encode_message_cursor)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let next_cursor = if !descending && has_more {
+        rows.last().and_then(|row| row["sequence"].as_i64())
+    } else {
+        None
+    };
+    let has_older = has_more || (before.is_some() && older_cursor.is_some());
+    Ok(MessagePage {
+        items: rows,
+        next_cursor,
+        older_cursor,
+        has_older,
+    })
+}
+
+fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let content: String = row.get(4)?;
+    Ok(serde_json::json!({
+        "id": row.get::<_, String>(0)?,
+        "turnId": row.get::<_, Option<String>>(1)?,
+        "nativeItemId": row.get::<_, Option<String>>(2)?,
+        "role": row.get::<_, String>(3)?,
+        "content": serde_json::from_str::<Value>(&content).unwrap_or(Value::Null),
+        "sequence": row.get::<_, i64>(5)?,
+        "createdAt": row.get::<_, i64>(6)?
+    }))
+}
+
+fn active_turn_query(connection: &Connection, session_id: &str) -> Result<Option<Value>> {
+    connection
+        .query_row(
+            "SELECT id,session_id,client_request_id,state,started_at,finished_at,native_turn_id FROM turns WHERE session_id=?1 AND state IN ('queued','running','awaiting_permission','cancelling')",
+            params![session_id],
+            turn_value,
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn permissions_query(connection: &Connection, session_id: &str) -> Result<Vec<Value>> {
+    let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
+    let rows = statement
+        .query_map(params![session_id], |row| {
+            let request: String = row.get(3)?;
+            let options: String = row.get(4)?;
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "sessionId": session_id,
+                "turnId": row.get::<_, String>(1)?,
+                "runtimeGeneration": row.get::<_, String>(2)?,
+                "nativeRequestId": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),
+                "options": serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),
+                "state": row.get::<_, String>(5)?,
+                "createdAt": row.get::<_, i64>(6)?,
+                "expiresAt": row.get::<_, i64>(7)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn encode_message_cursor(sequence: i64) -> String {
+    format!("m{:x}", sequence)
+}
+
+fn decode_message_cursor(cursor: &str) -> Result<i64> {
+    let value = cursor.strip_prefix('m').context("invalid message cursor")?;
+    i64::from_str_radix(value, 16).context("invalid message cursor")
+}
+
 fn turn_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(serde_json::json!({
         "id": row.get::<_, String>(0)?,
@@ -862,5 +1029,38 @@ mod tests {
                 .0,
             TurnReservation::ActiveConflict
         );
+    }
+
+    #[test]
+    fn snapshot_returns_newest_messages_and_opaque_backward_pages() {
+        let store = UniversalStore::open(":memory:").unwrap();
+        store
+            .register_instance("fixture", "custom-acp", "Fixture", "acp")
+            .unwrap();
+        let session = store
+            .create_session("fixture", "native", "/tmp/workspace")
+            .unwrap();
+        let id = session["id"].as_str().unwrap();
+        for index in 0..550 {
+            store
+                .append_message(
+                    id,
+                    None,
+                    "assistant",
+                    &serde_json::json!({"type":"text","text":format!("message-{index}")}),
+                )
+                .unwrap();
+        }
+        let snapshot = store.conversation_snapshot(id, 100).unwrap().unwrap();
+        assert_eq!(snapshot["messages"].as_array().unwrap().len(), 100);
+        assert_eq!(snapshot["messages"][0]["content"]["text"], "message-450");
+        assert_eq!(snapshot["messages"][99]["content"]["text"], "message-549");
+        assert_eq!(snapshot["hasOlder"], true);
+        let cursor = snapshot["olderCursor"].as_str().unwrap();
+        assert!(cursor.starts_with('m'));
+        let older = store.message_page(id, None, Some(cursor), 100).unwrap();
+        assert_eq!(older.items.len(), 100);
+        assert_eq!(older.items[0]["content"]["text"], "message-350");
+        assert!(older.has_older);
     }
 }

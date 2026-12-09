@@ -252,10 +252,10 @@ async fn management_command(command: &Command) -> Result<()> {
     match command {
         Command::Start | Command::Stop | Command::Restart => {
             let action = match command { Command::Start => "start", Command::Stop => "stop", _ => "restart" };
-            run_fixed("systemctl", &["--user", action, "codexpilot.service"]).await
+            service_action(action).await
         }
         Command::Status { thread: None } => {
-            run_fixed("systemctl", &["--user", "--no-pager", "--plain", "status", "codexpilot.service"]).await
+            service_action("status").await
         }
         Command::Doctor => doctor().await,
         Command::Pair { new, qr, svg } => print_pairing_code(*new, *qr, svg.as_deref()).await,
@@ -268,11 +268,84 @@ async fn management_command(command: &Command) -> Result<()> {
         Command::Connect { command } => manage_connection(command).await,
         Command::Update => bail!("automatic update is disabled; download a verified release artifact and run scripts/install.sh --artifact PATH --checksums PATH"),
         Command::Uninstall => {
-            run_fixed("systemctl", &["--user", "disable", "--now", "codexpilot.service"]).await?;
+            service_action("uninstall").await?;
             println!("CodexPilot service stopped and disabled; configuration, credentials, databases and native Codex data were preserved.");
             Ok(())
         }
         _ => unreachable!("management command dispatch"),
+    }
+}
+
+async fn service_action(action: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = match action {
+            "start" => "Start-ScheduledTask -TaskName 'CodexPilot'",
+            "stop" => "Stop-ScheduledTask -TaskName 'CodexPilot'",
+            "restart" => "Stop-ScheduledTask -TaskName 'CodexPilot' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'CodexPilot'",
+            "status" => "Get-ScheduledTask -TaskName 'CodexPilot' | Get-ScheduledTaskInfo | Select-Object TaskName,State,LastRunTime",
+            "uninstall" => "Unregister-ScheduledTask -TaskName 'CodexPilot' -Confirm:$false -ErrorAction SilentlyContinue",
+            _ => bail!("unsupported service action: {action}"),
+        };
+        return run_fixed(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+        )
+        .await;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid = String::from_utf8_lossy(
+            &tokio::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .await?
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+        let label = "com.shynrdi.codexpilot";
+        let home =
+            std::env::var_os("HOME").context("HOME is required for the LaunchAgent service")?;
+        let plist = PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"));
+        let plist = plist.to_string_lossy().to_string();
+        let domain = format!("gui/{uid}");
+        let args: Vec<String> = match action {
+            "start" => vec!["bootstrap".into(), domain.clone(), plist.clone()],
+            "stop" => vec!["bootout".into(), domain.clone(), label.into()],
+            "restart" => vec!["kickstart".into(), "-k".into(), format!("{domain}/{label}")],
+            "status" => vec!["print".into(), format!("{domain}/{label}")],
+            "uninstall" => vec!["bootout".into(), domain, label.into()],
+            _ => bail!("unsupported service action: {action}"),
+        };
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        return run_fixed("launchctl", &refs).await;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let args: Vec<&str> = match action {
+            "start" | "stop" | "restart" => vec!["--user", action, "codexpilot.service"],
+            "status" => vec![
+                "--user",
+                "--no-pager",
+                "--plain",
+                "status",
+                "codexpilot.service",
+            ],
+            "uninstall" => vec!["--user", "disable", "--now", "codexpilot.service"],
+            _ => bail!("unsupported service action: {action}"),
+        };
+        return run_fixed("systemctl", &args).await;
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"))
+    )))]
+    {
+        bail!("no supported per-user service manager on this platform")
     }
 }
 
@@ -423,13 +496,7 @@ fn setup_connection(
         Some(provider) => provider.to_owned(),
         None => interactive_provider()?,
     };
-    let config = ConnectionConfig {
-        provider,
-        bind: bind.to_string(),
-        endpoint,
-        tunnel_name,
-        pid: None,
-    };
+    let config = ConnectionConfig::new(provider, bind.to_string(), endpoint, tunnel_name);
     let path = connection_config_path()?;
     println!(
         "Planned local changes: write {} and keep the backend on {}",
@@ -446,7 +513,7 @@ fn setup_connection(
             bail!("setup cancelled; no connection changes were applied")
         }
     }
-    connection_setup::save(&path, &config)?;
+    codexpilot::connectivity::ConnectionManager::new(path.clone()).apply(&config)?;
     println!(
         "{}",
         serde_json::json!({"configured": true, "path": path, "connection": config})
@@ -482,7 +549,8 @@ fn interactive_provider() -> Result<String> {
 
 async fn manage_connection(command: &ConnectCommand) -> Result<()> {
     let path = connection_config_path()?;
-    let config = connection_setup::load(&path)?;
+    let manager = codexpilot::connectivity::ConnectionManager::new(path.clone());
+    let config = manager.load()?;
     match command {
         ConnectCommand::Status => {
             let Some(config) = config else {
@@ -490,7 +558,7 @@ async fn manage_connection(command: &ConnectCommand) -> Result<()> {
                 return Ok(());
             };
             let available = match config.start_plan()? {
-                Some(plan) => command_version(plan.program).await.is_some(),
+                Some(plan) => command_version(&plan.program).await.is_some(),
                 None => true,
             };
             println!(
@@ -507,7 +575,7 @@ async fn manage_connection(command: &ConnectCommand) -> Result<()> {
             config.validate()?;
             println!("provider: {}", config.provider);
             if let Some(plan) = config.start_plan()? {
-                let version = command_version(plan.program)
+                let version = command_version(&plan.program)
                     .await
                     .unwrap_or_else(|| "unavailable".to_owned());
                 println!("command: {} {}", plan.program, plan.args.join(" "));
@@ -518,8 +586,7 @@ async fn manage_connection(command: &ConnectCommand) -> Result<()> {
             Ok(())
         }
         ConnectCommand::Start { experimental } => {
-            let mut config =
-                config.context("no connection setup found; run codexpilot setup first")?;
+            let config = config.context("no connection setup found; run codexpilot setup first")?;
             if config.provider == "quick-tunnel" {
                 if !experimental {
                     bail!("Quick Tunnel is experimental; repeat with connect start --experimental");
@@ -529,30 +596,23 @@ async fn manage_connection(command: &ConnectCommand) -> Result<()> {
                     "quick-start".to_owned(),
                     format!("http://{}", config.bind),
                 ];
-                return spawn_connection("cloudflared", &args, &mut config, &path).await;
+                return run_fixed_owned("cloudflared", &args).await;
             }
-            let plan = config
-                .start_plan()?
-                .context("this provider has no CodexPilot-managed start action")?;
-            if plan.program == "cloudflared" {
-                spawn_connection(plan.program, &plan.args, &mut config, &path).await
-            } else {
-                run_fixed_owned(plan.program, &plan.args).await
-            }
+            manager.start().await.map(|status| {
+                println!(
+                    "{}",
+                    serde_json::json!({"state": status.state, "endpoint": status.endpoint})
+                )
+            })
         }
         ConnectCommand::Stop => {
-            let mut config = config.context("no connection setup found")?;
-            if let Some(pid) = config.pid {
-                stop_pid(pid).await?;
-                config.pid = None;
-                connection_setup::save(&path, &config)?;
-                println!("connection stopped");
-                return Ok(());
-            }
-            let plan = config
-                .stop_plan()?
-                .context("this provider has no CodexPilot-managed stop action")?;
-            run_fixed_owned(plan.program, &plan.args).await
+            config.context("no connection setup found")?;
+            manager.stop().await.map(|status| {
+                println!(
+                    "{}",
+                    serde_json::json!({"state": status.state, "endpoint": status.endpoint})
+                )
+            })
         }
     }
 }
@@ -566,43 +626,6 @@ async fn run_fixed_owned(program: &str, args: &[String]) -> Result<()> {
         .with_context(|| format!("run {program}"))?;
     if !status.success() {
         bail!("{program} exited with {status}");
-    }
-    Ok(())
-}
-
-async fn spawn_connection(
-    program: &str,
-    args: &[String],
-    config: &mut ConnectionConfig,
-    path: &Path,
-) -> Result<()> {
-    let child = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("start {program}"))?;
-    let pid = child.id().context("provider process has no process id")?;
-    config.pid = Some(pid);
-    connection_setup::save(path, config)?;
-    println!("connection started (pid {pid})");
-    Ok(())
-}
-
-async fn stop_pid(pid: u32) -> Result<()> {
-    #[cfg(windows)]
-    let status = tokio::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .status()
-        .await?;
-    #[cfg(not(windows))]
-    let status = tokio::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .await?;
-    if !status.success() {
-        bail!("provider process stop failed with {status}");
     }
     Ok(())
 }

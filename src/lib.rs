@@ -20,6 +20,7 @@ pub mod agents;
 pub mod commands;
 pub mod connection;
 pub mod connection_setup;
+pub mod connectivity;
 pub mod platform;
 pub mod session_events;
 pub mod telemetry;

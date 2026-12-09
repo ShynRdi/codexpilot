@@ -66,7 +66,8 @@ export type ConversationSnapshot = {
   pendingPermissions: PendingPermission[];
   capabilities: SessionCapabilities;
   lastEventSequence: number;
-  nextCursor?: string | null;
+  olderCursor?: string | null;
+  hasOlder: boolean;
 };
 
 export type ConversationState = {
