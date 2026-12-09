@@ -162,3 +162,27 @@ Remaining Sprint 03 blockers are real-agent handshake/session evidence, native
 Windows/macOS execution evidence, and cross-process Cloudflare lifecycle
 ownership. These are recorded as NOT_TESTED/BLOCKED rather than inferred from
 manifests or command plans.
+
+## Sprint 04A — release-candidate acceptance
+
+- The Cloudflare lifecycle ownership defect was fixed in commit `c99648a`.
+  Managed resources now persist a random owner token, process creation
+  identity, executable fingerprint and exact structured arguments. A later
+  CodexPilot invocation stops a process only after all ownership checks pass;
+  PID alone is never sufficient.
+- The isolated harness is `scripts/release-candidate-acceptance.sh`. Its
+  committed-source run is recorded in `RELEASE_ACCEPTANCE.md` and
+  `/tmp/codexpilot-release-acceptance-c99648a/summary.md`.
+- The committed-source harness passed Rust formatting/check/Clippy, 41 library
+  tests, 21 binary tests, ACP fixtures, packaged backend acceptance, frontend
+  typecheck/build, responsive/push/Service Worker fixtures, agent manifest
+  mapping, five connectivity tests, cargo-audit and cargo-deny.
+- Final focused UI evidence passed 80/80 dark Chromium/Firefox scenarios and
+  30/30 light Chromium/Firefox scenarios. Representative screenshots were
+  visually inspected. WebKit startup is BLOCKED by the host dependency
+  `libwoff2dec.so.1.0.2`, with evidence in
+  `/tmp/codexpilot-ui-rc-webkit/report.json`.
+- Real-agent and real-connectivity operator runbooks are now persisted as
+  `REAL_AGENT_ACCEPTANCE.md` and `REAL_CONNECTIVITY_ACCEPTANCE.md`. No real
+  account, paid request, public tunnel, production domain, physical device, or
+  native daemon was touched.
