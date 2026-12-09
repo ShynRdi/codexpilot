@@ -675,6 +675,7 @@ async fn command_version(program: &str) -> Option<String> {
     (!value.is_empty() && value.len() < 120 && !value.contains('/')).then_some(value)
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn command_status(program: &str, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new(program)
         .args(args)
@@ -722,7 +723,7 @@ async fn service_status() -> Option<String> {
             .status()
             .await
             .ok()?;
-        return status.success().then(|| "active".to_owned());
+        status.success().then(|| "active".to_owned())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

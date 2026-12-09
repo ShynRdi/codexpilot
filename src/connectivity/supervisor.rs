@@ -198,12 +198,12 @@ async fn terminate_process(ownership: &ProcessOwnership) -> anyhow::Result<bool>
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::Threading::{
             OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_TERMINATE, SYNCHRONIZE,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     };
     let handle = unsafe {
         OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
             0,
             ownership.pid,
         )

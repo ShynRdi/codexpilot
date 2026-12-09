@@ -12,7 +12,7 @@ Begin with a private loopback configuration in a disposable file:
 accept_root=$(mktemp -d)
 CODEXPILOT_CONNECTION_CONFIG="$accept_root/connections.json" \
   CODEXPILOT_NONINTERACTIVE=1 \
-  cargo run --locked -- setup --provider loopback --bind 127.0.0.1:8787
+  cargo run --locked -- setup --provider loopback --bind 127.0.0.1:18787
 CODEXPILOT_CONNECTION_CONFIG="$accept_root/connections.json" \
   scripts/real-connectivity-acceptance.sh loopback
 ```
@@ -23,8 +23,15 @@ The exact command that begins provider lifecycle acceptance is:
 CODEXPILOT_CONNECTION_CONFIG="$accept_root/connections.json" scripts/real-connectivity-acceptance.sh loopback
 ```
 
-It checks status, runs diagnostics, starts the selected configured provider,
-checks status again, and stops only the owned resource.
+The acceptance script requires the explicit isolated file, verifies its
+provider identity before any mutation, rejects production paths, and cleans up
+only resources started by this invocation. Loopback acceptance starts an
+isolated CodexPilot backend with a disposable ACP executable fixture and
+checks HTTP health, unauthenticated rejection, pairing, authenticated API
+access, WebSocket upgrade and shutdown. It does not merely run status commands.
+External providers require `CODEXPILOT_REAL_CONNECTIVITY_ALLOW_MUTATION=yes`;
+local status is reported separately from trusted HTTPS and external-network
+verification, which are never inferred from local process status.
 
 ## Provider commands
 

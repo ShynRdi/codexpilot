@@ -190,7 +190,7 @@ pub fn find_executable(candidates: &[String]) -> Option<std::path::PathBuf> {
         for directory in &locations {
             let path = directory.join(candidate);
             if path.is_file() {
-                if let Ok(path) = std::fs::canonicalize(path) {
+                if let Ok(path) = std::fs::canonicalize(&path) {
                     return Some(path);
                 }
             }

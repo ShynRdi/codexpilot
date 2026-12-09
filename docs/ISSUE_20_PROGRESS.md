@@ -186,3 +186,29 @@ manifests or command plans.
   `REAL_AGENT_ACCEPTANCE.md` and `REAL_CONNECTIVITY_ACCEPTANCE.md`. No real
   account, paid request, public tunnel, production domain, physical device, or
   native daemon was touched.
+
+## Targeted release-candidate corrections
+
+- Corrected the Windows ownership implementation to use the pinned
+  `PROCESS_SYNCHRONIZE` access-right constant, fixed the Windows executable
+  discovery borrow, and restricted the Unix service-status helper to the
+  platforms that compile it. The macOS service-status block now returns its
+  final expression without an unnecessary `return`.
+- Hardened `scripts/real-connectivity-acceptance.sh`: it requires an explicit
+  existing isolated configuration, validates the requested provider before
+  lifecycle mutation, rejects known production paths, records invocation-owned
+  resources, and cleans up only those resources. Loopback now exercises an
+  isolated backend, pairing, authenticated API access and WebSocket upgrade.
+- Hardened `scripts/release-candidate-acceptance.sh` so failures and
+  NOT_TESTED mandatory gates are retained in `summary.md` and produce a
+  nonzero exit status. Packaged gates require explicit artifact/checksum paths;
+  source-level tests are not represented as a fresh installation.
+- Added `tests/acceptance/test_release_acceptance_scripts.sh`, covering missing
+  configuration, provider mismatch, failed startup cleanup ownership and
+  failed-gate reporting.
+- Focused correction evidence: the script regression suite, Rust format/check/
+  Clippy, 41 library and 21 binary tests, packaged HTTP/WebSocket acceptance,
+  11 responsive viewports, 11 push scenarios, Service Worker acceptance,
+  `cargo audit`, `cargo deny`, and the isolated loopback acceptance all pass.
+  A host-built release archive was not accepted as portable because its glibc
+  requirement is 2.39 versus the enforced 2.31 ceiling.
