@@ -28,6 +28,7 @@ A, B, STORED = "fixture-thread-a", "fixture-thread-b", "fixture-stored"
 WORKSPACE = "/tmp/codexpilot-ui-test-only"
 VIEWPORTS = [
     ("iphone-small", 320, 568, True),
+    ("iphone-small-tall", 320, 844, True),
     ("iphone-375", 375, 667, True),
     ("iphone-390", 390, 844, True),
     ("iphone-430", 430, 932, True),
@@ -35,6 +36,8 @@ VIEWPORTS = [
     ("landscape", 844, 390, True),
     ("tablet", 768, 1024, True),
     ("desktop", 1280, 900, False),
+    ("desktop-wide", 1440, 900, False),
+    ("desktop-ultrawide", 2560, 1200, False),
 ]
 
 
@@ -637,9 +640,22 @@ def approval_readonly(page, f):
 
 def nav(page, f):
     home(page)
-    for name in ("Projects", "Activity", "Usage", "More", "Home"):
+    mobile = page.viewport_size["width"] < 768
+    names = ("Projects", "Agents", "Activity", "More", "Home") if mobile else ("Projects", "Agents", "Activity", "Usage", "More", "Home")
+    for name in names:
         page.get_by_role("button", name=re.compile(r"^" + name + r"\b")).filter(visible=True).first.click()
         expect(page.locator(".screen")).to_be_visible()
+        if name == "Agents":
+            expect(page.locator(".topbar-title")).to_contain_text("Agents")
+        if name == "Usage":
+            expect(page.locator(".topbar-title")).to_contain_text("Usage")
+            expect(page.get_by_text("Know the shape of the work.")).to_be_visible()
+        geometry(page)
+    if mobile:
+        page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+        expect(page.get_by_test_id("more-root")).to_be_visible()
+        page.get_by_role("button", name=re.compile(r"^Usage\b")).click()
+        expect(page.get_by_text("Know the shape of the work.")).to_be_visible()
         geometry(page)
     require(not f.posts(), "Read-only navigation emitted mutations")
 

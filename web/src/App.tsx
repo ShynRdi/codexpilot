@@ -69,7 +69,7 @@ type SessionRow = { loadedOnDaemon: boolean; thread: Json };
 type SessionView = SessionRow & { cwd: string };
 type MessageData = { id: string; role: "user" | "assistant" | "tool"; text: string; label?: string };
 type Tab = "home" | "workspaces" | "activity" | "usage" | "agents" | "more" | "settings" | "conversation";
-type MoreView = "home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings" | "devices" | "hosts" | "notifications" | "connectivity" | "security";
+type MoreView = "home" | "prompts" | "workflows" | "github" | "agents" | "favorites" | "settings" | "devices" | "hosts" | "notifications" | "connectivity" | "security" | "usage";
 type CapabilityResponse = { commands?: NativeCommand[] };
 type ApprovalRequest = { requestId: string | number; nativeMethod: string; threadId: string; turnId: string; itemId?: string; command?: string; cwd?: string; reason?: string; kind?: string; grantRoot?: string; availableDecisions?: string[]; respondable?: boolean };
 type DraftAttachment = { file: File; url: string };
@@ -337,6 +337,7 @@ function MoreScreen({ view, focusId, onView, rows, onOpen, onOpenUnified, theme,
   if (view === "notifications") return <NotificationsScreen onBack={() => onView("home")} />;
   if (view === "connectivity") return <ConnectivityScreen onBack={() => onView("home")} />;
   if (view === "security") return <SecurityActivityScreen onBack={() => onView("home")} />;
+  if (view === "usage") return <UsageScreen />;
   if (view === "settings") return <SettingsScreen theme={theme} onTheme={onTheme} paired={paired} onRevoke={onRevoke} />;
   const items = [
     ["prompts", <BookOpen size={20} />, "Prompt library", "Reusable prompts with explicit variables."],
@@ -349,6 +350,7 @@ function MoreScreen({ view, focusId, onView, rows, onOpen, onOpenUnified, theme,
     ["notifications", <BellRing size={20} />, "Notifications", "Foreground inbox and push readiness."],
     ["connectivity", <Wifi size={20} />, "Connectivity", "Private HTTPS and VPN guidance."],
     ["security", <Shield size={20} />, "Security activity", "Bounded local trust events."],
+    ["usage", <BarChart3 size={20} />, "Usage", "Native limits and observed engineering activity."],
     ["settings", <Settings size={20} />, "Settings", "Appearance, connection and device access."],
   ] as const;
   return <section className="screen more-screen" data-testid="more-root"><div className="screen-intro"><div className="intro-kicker"><Sparkles size={13} /> YOUR TOOLKIT</div><h1>More, when you need it.</h1><p>Small tools that help your engineering practice stay thoughtful and focused.</p></div><div className="more-grid">{items.map(([id, icon, title, detail]) => <button className="more-card" key={id} onClick={() => onView(id)}><span className="more-card-icon">{icon}</span><span><strong>{title}</strong><small>{detail}</small></span><ChevronRight size={17} /></button>)}</div><div className="more-note"><ShieldCheck size={15} /><span>Productivity data stays in a local 0600 SQLite store. Native Codex sessions remain untouched.</span></div></section>;

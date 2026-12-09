@@ -41,7 +41,8 @@ Playwright tooling in a disposable environment, not production):
 Use --case chronology --case latest --viewport iphone-390 for a focused run,
 or --screenshots to save all screenshots instead of only failed ones. Without
 --all-viewports, all 18 cases execute at the 390px mobile and desktop sizes;
-layout and focus cases additionally execute at the other six sizes. All tests
+layout and focus cases additionally execute at the other responsive sizes,
+including the 320x844, 1440px and 2560px release-gate states. All tests
 receive fresh browser contexts. Failures are nonzero and do not stop the rest
 of the matrix. Missing browser installations are BLOCKED, never PASS.
 
