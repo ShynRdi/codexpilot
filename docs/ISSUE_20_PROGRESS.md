@@ -125,3 +125,40 @@ remain open.
 No auth file, credential, raw transcript, private path, production service,
 native daemon, public tunnel, release, issue state or pull request merge has
 been modified. Native mutations remain opt-in and test-only.
+
+## Sprint 03 — agent integrations and connectivity closure
+
+Implementation head for this sprint is intentionally uncommitted until the
+three reviewable commit groups are assembled. The working changes add:
+
+- versioned built-in manifests under `resources/agents/` for Codex, Claude
+  Code, OpenCode, GitHub Copilot CLI, Antigravity CLI, Gemini CLI, Cursor
+  Agent, Qwen Code, Hermes Agent and Custom ACP;
+- fixed, non-shell launch contracts and host-local `agents` management
+  commands, including no-prompt version/ACP-handshake probing;
+- negotiated capability reporting that does not infer controls from provider
+  names or executable presence;
+- explicit Gemini legacy ACP configuration, scoped Tailscale route removal,
+  owned Cloudflare child supervision, transactional connection switching and a
+  current-user ACL-protected Windows pairing pipe;
+- provider-neutral Agents UI cards showing availability, authentication,
+  evidence, limitations and negotiated capability state.
+
+Evidence for this sprint:
+
+- 40 Rust library tests and 21 Rust binary tests pass locally.
+- Every non-native manifest launch mapping is covered by a deterministic unit
+  contract test; the existing executable ACP fixture remains the runtime
+  integration evidence for managed ACP.
+- Frontend TypeScript and Vite production build pass using the checked-in
+  `web/node_modules` toolchain.
+- Windows target checking is blocked locally after dependency build scripts
+  require the unavailable `x86_64-w64-mingw32-gcc`; native Windows execution
+  remains a hosted-runner gate.
+- No real third-party agent account, paid model request, Tailscale account,
+  Cloudflare credential, public tunnel, macOS host or physical device was used.
+
+Remaining Sprint 03 blockers are real-agent handshake/session evidence, native
+Windows/macOS execution evidence, and cross-process Cloudflare lifecycle
+ownership. These are recorded as NOT_TESTED/BLOCKED rather than inferred from
+manifests or command plans.

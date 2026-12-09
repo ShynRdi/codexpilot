@@ -375,6 +375,14 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 .managed-agent-card input:focus { border-color: rgba(197,181,244,.55); }
 .managed-agent-card .activity-list { margin-top: 14px; }
 .managed-agent-card .error-copy { margin: 10px 0 0; color: var(--error); font-size: 11px; }
+.agent-card-detail { display: grid; gap: 4px; justify-items: end; min-width: 180px; text-align: right; }
+.agent-card-detail small { color: var(--muted); font-size: 11px; max-width: 360px; }
+.agent-picker-field { display: grid; gap: 5px; }
+.field-error, .field-help { display: block; color: var(--muted); font-size: 11px; }
+.field-error { color: var(--error); }
+@media (max-width: 720px) {
+  .agent-card-detail { justify-items: start; min-width: 0; text-align: left; }
+}
 .push-status-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 .push-control { justify-content: space-between; flex-wrap: wrap; }
 .button-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
