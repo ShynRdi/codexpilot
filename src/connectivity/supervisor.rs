@@ -73,7 +73,7 @@ fn random_token() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn process_start_identity(pid: u32) -> anyhow::Result<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let fields = stat
@@ -84,6 +84,21 @@ fn process_start_identity(pid: u32) -> anyhow::Result<String> {
         .get(19)
         .map(|value| (*value).to_owned())
         .ok_or_else(|| anyhow::anyhow!("process start identity unavailable for {pid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn process_start_identity(pid: u32) -> anyhow::Result<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("could not inspect process {pid}");
+    }
+    let identity = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if identity.is_empty() {
+        anyhow::bail!("process start identity unavailable for {pid}");
+    }
+    Ok(identity)
 }
 
 #[cfg(windows)]
@@ -124,7 +139,7 @@ fn process_start_identity(_pid: u32) -> anyhow::Result<String> {
     anyhow::bail!("process creation identity is unsupported on this platform")
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn matches_process(ownership: &ProcessOwnership) -> anyhow::Result<bool> {
     if process_start_identity(ownership.pid)? != ownership.start_identity {
         return Ok(false);
@@ -140,6 +155,26 @@ fn matches_process(ownership: &ProcessOwnership) -> anyhow::Result<bool> {
             == std::path::Path::new(&ownership.executable).file_name()
     });
     Ok(executable_matches && command.get(1..) == Some(ownership.args.as_slice()))
+}
+
+#[cfg(target_os = "macos")]
+fn matches_process(ownership: &ProcessOwnership) -> anyhow::Result<bool> {
+    if process_start_identity(ownership.pid)? != ownership.start_identity {
+        return Ok(false);
+    }
+    let output = std::process::Command::new("ps")
+        .args(["-p", &ownership.pid.to_string(), "-o", "command="])
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut parts = command.split_whitespace();
+    let executable = parts.next().unwrap_or_default();
+    let executable_matches = std::path::Path::new(executable).file_name()
+        == std::path::Path::new(&ownership.executable).file_name();
+    let args = parts.map(str::to_owned).collect::<Vec<_>>();
+    Ok(executable_matches && args == ownership.args)
 }
 
 #[cfg(windows)]

@@ -42,7 +42,7 @@ use codexpilot::{
     commands, connection, connection_setup, platform, relevant_event, session_events,
     telemetry::{RateLimitResponse, TelemetryStore},
     turn_coordinator::TurnCoordinator,
-    universal::{TurnReservation, UniversalStore},
+    universal::{PermissionInput, TurnReservation, UniversalStore},
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
 
@@ -271,7 +271,7 @@ fn current_user_management_pipe(
     };
     unsafe { LocalFree(descriptor) };
     if handle == INVALID_HANDLE_VALUE {
-        let error = GetLastError();
+        let error = unsafe { GetLastError() };
         return Err(if error == ERROR_INVALID_PARAMETER {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid management pipe")
         } else {
@@ -413,6 +413,12 @@ impl AcpManager {
 
     fn has_provider(&self, instance_id: &str) -> bool {
         self.providers.contains_key(instance_id)
+    }
+
+    fn display_name(&self, instance_id: &str) -> Option<String> {
+        self.providers
+            .get(instance_id)
+            .map(|provider| provider.descriptor.display_name.clone())
     }
 
     async fn create_session(
@@ -1556,7 +1562,10 @@ async fn v2_create_session(
             (
                 identity.provider_id,
                 identity.native_session_id,
-                "Managed ACP agent".to_owned(),
+                state
+                    .acp
+                    .display_name(&body.instance_id)
+                    .unwrap_or_else(|| "Managed ACP agent".to_owned()),
                 "agent-client-protocol-stdio".to_owned(),
                 operation_id,
             )
@@ -1565,7 +1574,7 @@ async fn v2_create_session(
         .universal
         .register_instance(&body.instance_id, &provider_id, &display_name, &protocol)
         .map_err(|_| ApiError::backend())?;
-    let mut session =
+    let session =
         match state
             .universal
             .create_session(&body.instance_id, &native_session_id, &workspace)
@@ -1584,8 +1593,6 @@ async fn v2_create_session(
                 return Err(ApiError::conflict("session identity already exists"));
             }
         };
-    session["providerId"] = json!(provider_id);
-    session["protocol"] = json!(protocol);
     let session_id = session["id"].as_str().ok_or_else(ApiError::backend)?;
     let event_sequence = state
         .universal
@@ -1828,14 +1835,15 @@ fn spawn_acp_ingestion(
                     let request_id = normalized.payload["requestId"].clone();
                     let options = normalized.payload["options"].clone();
                     let Some(turn_id) = turn_id else { continue };
-                    let Ok(permission) = store.add_permission(
-                        &session_id,
+                    let Ok(permission) = store.add_permission(PermissionInput {
+                        session_id: &session_id,
                         turn_id,
-                        &runtime_generation,
-                        &request_id,
-                        &options,
-                        unix_now().saturating_add(600),
-                    ) else {
+                        runtime_generation: &runtime_generation,
+                        native_request_id: &request_id,
+                        options: &options,
+                        tool_call: &normalized.payload["toolCall"],
+                        expires_at: unix_now().saturating_add(600),
+                    }) else {
                         continue;
                     };
                     if let Ok(sequence) =

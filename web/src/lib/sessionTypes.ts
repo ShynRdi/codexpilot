@@ -9,6 +9,7 @@ export type SessionRef = {
   instanceId: string;
   nativeSessionId: string;
   internalSessionId?: string;
+  displayName?: string;
   workspace: string;
   title?: string;
   state?: string;

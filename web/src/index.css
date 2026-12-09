@@ -423,6 +423,16 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 @media (max-width: 420px) { .notifications-screen .section-heading { align-items: flex-start; }.preference-device-label { width: 100%; margin-left: 0; }.diagnostic-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Keep the conversation controls reachable in short landscape viewports. */
+.message-row { margin-top: 0; margin-bottom: 16px; }
+.modal-card { box-sizing: border-box; width: min(520px, calc(100% - 32px)); max-width: 520px; min-width: 0; border-radius: 16px; }
+.modal-card > *, .modal-card form, .modal-card #agent-instance { min-width: 0; }
+.modal-card input, .modal-card select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 45px; }
+.modal-card select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-actions { flex-wrap: wrap; min-width: 0; }
+.modal-actions > button { min-width: 0; max-width: 100%; }
+.field-help { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.availability-card { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; color: var(--subtle); background: var(--accent-soft); border: 1px solid rgba(197,181,244,.18); border-radius: 12px; }
+.availability-card > svg { flex: 0 0 auto; color: var(--accent); }
 @media (max-height: 520px) {
   .conversation-body { padding-top: 10px; padding-bottom: 6px; }
   .conversation-context { margin-bottom: 6px; }

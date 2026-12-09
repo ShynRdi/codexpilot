@@ -162,6 +162,18 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
             "fixture-acp"
         );
 
+        let native_sessions = client
+            .get(format!("{base}/api/sessions"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        assert_eq!(
+            native_sessions.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let native_error: Value = serde_json::from_slice(&native_sessions.bytes().await?)?;
+        assert_eq!(native_error["error"]["code"], "AGENT_UNAVAILABLE");
+
         let created = client
             .post(format!("{base}/api/v2/sessions"))
             .header(COOKIE, &cookie)
@@ -177,6 +189,55 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
         assert_eq!(created.status(), reqwest::StatusCode::CREATED);
         let session: Value = serde_json::from_slice(&created.bytes().await?)?;
         let session_id = session["id"].as_str().context("session id")?.to_owned();
+        assert_eq!(session["providerId"], "custom-acp");
+        assert_eq!(session["instanceId"], "fixture-acp");
+        assert_eq!(session["displayName"], "Deterministic ACP fixture");
+        assert_eq!(session["protocol"], "agent-client-protocol-stdio");
+        assert_eq!(
+            session["nativeSessionId"].as_str().map(str::is_empty),
+            Some(false)
+        );
+
+        let created_second = client
+            .post(format!("{base}/api/v2/sessions"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({
+                "instanceId": "fixture-acp",
+                "workspace": workspace,
+                "clientRequestId": "create-http-fixture-second"
+            }))?)
+            .send()
+            .await?;
+        assert_eq!(created_second.status(), reqwest::StatusCode::CREATED);
+        let second_session: Value = serde_json::from_slice(&created_second.bytes().await?)?;
+        assert_ne!(
+            session_id,
+            second_session["id"].as_str().unwrap_or_default()
+        );
+        assert_ne!(
+            session["nativeSessionId"], second_session["nativeSessionId"],
+            "independent fixture processes must not reuse native session IDs"
+        );
+
+        let listed = client
+            .get(format!("{base}/api/v2/sessions?limit=100"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        assert_eq!(listed.status(), reqwest::StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&listed.bytes().await?)?;
+        let items = listed["items"]
+            .as_array()
+            .context("universal session list")?;
+        assert!(items.iter().any(|item| item["id"] == session_id));
+        assert!(items.iter().all(|item| {
+            item["providerId"] == "custom-acp"
+                && item["instanceId"] == "fixture-acp"
+                && item["displayName"] == "Deterministic ACP fixture"
+                && item["protocol"] == "agent-client-protocol-stdio"
+        }));
 
         let ws_url = format!("ws://127.0.0.1:{port}/api/v2/sessions/{session_id}/events");
         let mut request = ws_url.into_client_request()?;

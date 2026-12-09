@@ -14,6 +14,16 @@ pub struct UniversalStore {
 
 type PermissionRecord = (String, String, Value, Value, i64);
 
+pub struct PermissionInput<'a> {
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub runtime_generation: &'a str,
+    pub native_request_id: &'a Value,
+    pub options: &'a Value,
+    pub tool_call: &'a Value,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TurnReservation {
     Created,
@@ -149,6 +159,19 @@ impl UniversalStore {
                      ON turns(session_id)
                      WHERE state IN ('queued','running','awaiting_permission','cancelling');
                  INSERT OR IGNORE INTO schema_migrations(version) VALUES(2);
+                 COMMIT;",
+            )?;
+        }
+        let version: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+        if version < 3 {
+            connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE pending_permissions ADD COLUMN tool_call_json TEXT NOT NULL DEFAULT '{}';
+                 INSERT OR IGNORE INTO schema_migrations(version) VALUES(3);
                  COMMIT;",
             )?;
         }
@@ -348,13 +371,13 @@ impl UniversalStore {
                 .split_once(':')
                 .and_then(|(a, b)| Some((a.parse().ok()?, b.to_owned())))
                 .context("invalid session cursor")?;
-            let mut statement = connection.prepare("SELECT id,instance_id,native_session_id,workspace,title,state,created_at,updated_at,archived_at FROM sessions WHERE (updated_at < ?1 OR (updated_at = ?1 AND id < ?2)) ORDER BY updated_at DESC,id DESC LIMIT ?3")?;
+            let mut statement = connection.prepare("SELECT s.id,s.instance_id,i.provider_id,i.display_name,i.protocol,s.native_session_id,s.workspace,s.title,s.state,s.created_at,s.updated_at,s.archived_at FROM sessions s JOIN agent_instances i ON i.instance_id=s.instance_id WHERE (s.updated_at < ?1 OR (s.updated_at = ?1 AND s.id < ?2)) ORDER BY s.updated_at DESC,s.id DESC LIMIT ?3")?;
             let rows = statement
                 .query_map(params![updated, id, limit], session_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         } else {
-            let mut statement = connection.prepare("SELECT id,instance_id,native_session_id,workspace,title,state,created_at,updated_at,archived_at FROM sessions ORDER BY updated_at DESC,id DESC LIMIT ?1")?;
+            let mut statement = connection.prepare("SELECT s.id,s.instance_id,i.provider_id,i.display_name,i.protocol,s.native_session_id,s.workspace,s.title,s.state,s.created_at,s.updated_at,s.archived_at FROM sessions s JOIN agent_instances i ON i.instance_id=s.instance_id ORDER BY s.updated_at DESC,s.id DESC LIMIT ?1")?;
             let rows = statement
                 .query_map(params![limit], session_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -652,30 +675,22 @@ impl UniversalStore {
         Ok(changed == 1)
     }
 
-    pub fn add_permission(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-        runtime_generation: &str,
-        native_request_id: &Value,
-        options: &Value,
-        expires_at: i64,
-    ) -> Result<Value> {
+    pub fn add_permission(&self, input: PermissionInput<'_>) -> Result<Value> {
         let id = opaque_id()?;
         let connection = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
         connection.execute(
-            "INSERT INTO pending_permissions(id,session_id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
-            params![id, session_id, turn_id, runtime_generation, serde_json::to_string(native_request_id)?, serde_json::to_string(options)?, now(), expires_at],
+            "INSERT INTO pending_permissions(id,session_id,turn_id,runtime_generation,native_request_id_json,options_json,tool_call_json,state,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)",
+            params![id, input.session_id, input.turn_id, input.runtime_generation, serde_json::to_string(input.native_request_id)?, serde_json::to_string(input.options)?, serde_json::to_string(input.tool_call)?, now(), input.expires_at],
         )?;
         connection.execute(
             "UPDATE turns SET state='awaiting_permission' WHERE id=?1 AND state='running'",
-            params![turn_id],
+            params![input.turn_id],
         )?;
         Ok(
-            serde_json::json!({"id":id,"sessionId":session_id,"turnId":turn_id,"runtimeGeneration":runtime_generation,"nativeRequestId":native_request_id,"options":options,"state":"pending","expiresAt":expires_at}),
+            serde_json::json!({"id":id,"sessionId":input.session_id,"turnId":input.turn_id,"runtimeGeneration":input.runtime_generation,"nativeRequestId":input.native_request_id,"options":input.options,"toolCall":input.tool_call,"state":"pending","expiresAt":input.expires_at}),
         )
     }
 
@@ -684,11 +699,12 @@ impl UniversalStore {
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
-        let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
+        let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,tool_call_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
         let rows = statement.query_map(params![session_id], |row| {
             let request: String = row.get(3)?;
             let options: String = row.get(4)?;
-            Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"sessionId":session_id,"turnId":row.get::<_,String>(1)?,"runtimeGeneration":row.get::<_,String>(2)?,"nativeRequestId":serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),"options":serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),"state":row.get::<_,String>(5)?,"createdAt":row.get::<_,i64>(6)?,"expiresAt":row.get::<_,i64>(7)?}))
+            let tool_call: String = row.get(5)?;
+            Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"sessionId":session_id,"turnId":row.get::<_,String>(1)?,"runtimeGeneration":row.get::<_,String>(2)?,"nativeRequestId":serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),"options":serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),"toolCall":serde_json::from_str::<Value>(&tool_call).unwrap_or(Value::Null),"state":row.get::<_,String>(6)?,"createdAt":row.get::<_,i64>(7)?,"expiresAt":row.get::<_,i64>(8)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -880,11 +896,12 @@ fn active_turn_query(connection: &Connection, session_id: &str) -> Result<Option
 }
 
 fn permissions_query(connection: &Connection, session_id: &str) -> Result<Vec<Value>> {
-    let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
+    let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,tool_call_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
     let rows = statement
         .query_map(params![session_id], |row| {
             let request: String = row.get(3)?;
             let options: String = row.get(4)?;
+            let tool_call: String = row.get(5)?;
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
                 "sessionId": session_id,
@@ -892,9 +909,10 @@ fn permissions_query(connection: &Connection, session_id: &str) -> Result<Vec<Va
                 "runtimeGeneration": row.get::<_, String>(2)?,
                 "nativeRequestId": serde_json::from_str::<Value>(&request).unwrap_or(Value::Null),
                 "options": serde_json::from_str::<Value>(&options).unwrap_or(Value::Null),
-                "state": row.get::<_, String>(5)?,
-                "createdAt": row.get::<_, i64>(6)?,
-                "expiresAt": row.get::<_, i64>(7)?
+                "toolCall": serde_json::from_str::<Value>(&tool_call).unwrap_or(Value::Null),
+                "state": row.get::<_, String>(6)?,
+                "createdAt": row.get::<_, i64>(7)?,
+                "expiresAt": row.get::<_, i64>(8)?
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -941,14 +959,18 @@ fn next_event_sequence(transaction: &rusqlite::Transaction<'_>, session_id: &str
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(serde_json::json!({
-        "id": row.get::<_, String>(0)?, "instanceId": row.get::<_, String>(1)?, "nativeSessionId": row.get::<_, String>(2)?,
-        "workspace": row.get::<_, String>(3)?, "title": row.get::<_, Option<String>>(4)?, "state": row.get::<_, String>(5)?,
-        "createdAt": row.get::<_, i64>(6)?, "updatedAt": row.get::<_, i64>(7)?, "archivedAt": row.get::<_, Option<i64>>(8)?
+        "id": row.get::<_, String>(0)?, "internalSessionId": row.get::<_, String>(0)?,
+        "instanceId": row.get::<_, String>(1)?, "providerId": row.get::<_, String>(2)?,
+        "displayName": row.get::<_, String>(3)?, "protocol": row.get::<_, String>(4)?,
+        "nativeSessionId": row.get::<_, String>(5)?, "workspace": row.get::<_, String>(6)?,
+        "title": row.get::<_, Option<String>>(7)?, "state": row.get::<_, String>(8)?,
+        "createdAt": row.get::<_, i64>(9)?, "updatedAt": row.get::<_, i64>(10)?,
+        "archivedAt": row.get::<_, Option<i64>>(11)?
     }))
 }
 
 fn json_session(connection: &Connection, id: &str) -> Result<Option<Value>> {
-    connection.query_row("SELECT id,instance_id,native_session_id,workspace,title,state,created_at,updated_at,archived_at FROM sessions WHERE id=?1", params![id], session_row).optional().map_err(Into::into)
+    connection.query_row("SELECT s.id,s.instance_id,i.provider_id,i.display_name,i.protocol,s.native_session_id,s.workspace,s.title,s.state,s.created_at,s.updated_at,s.archived_at FROM sessions s JOIN agent_instances i ON i.instance_id=s.instance_id WHERE s.id=?1", params![id], session_row).optional().map_err(Into::into)
 }
 
 fn opaque_id() -> Result<String> {

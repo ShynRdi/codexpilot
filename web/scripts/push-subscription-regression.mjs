@@ -105,7 +105,8 @@ function json(response, body, status = 200) { response.writeHead(status, { "cont
 
 function chromium(url) {
   return new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/chromium", ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=390,844", "--virtual-time-budget=30000", "--dump-dom", url], { stdio: ["ignore", "pipe", "pipe"] });
+    const chromium = process.env.CODEXPILOT_CHROMIUM || ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"].find((candidate) => existsSync(candidate)) || "chromium";
+    const child = spawn(chromium, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--hide-scrollbars", "--window-size=390,844", "--virtual-time-budget=30000", "--dump-dom", url], { stdio: ["ignore", "pipe", "pipe"] });
     let output = ""; let error = "";
     const timer = setTimeout(() => { child.kill("SIGTERM"); reject(new Error(`Chromium timed out: ${error}`)); }, 36000);
     child.stdout.on("data", (chunk) => { output += chunk; }); child.stderr.on("data", (chunk) => { error += chunk; });

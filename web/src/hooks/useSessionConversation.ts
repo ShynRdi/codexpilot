@@ -38,10 +38,11 @@ function messageFromEvent(event: ConversationEvent): ConversationMessage | null 
 }
 function toolFromEvent(event: ConversationEvent): ToolActivity | null {
   const body = payload(event);
+  const toolCall = body.toolCall && typeof body.toolCall === "object" ? body.toolCall as Json : {};
   const id = stringValue(body.toolCallId ?? body.id ?? body.tool_call_id);
   if (!id) return null;
   const state = event.kind === "tool.completed" ? "completed" : event.kind === "tool.started" ? "started" : event.kind === "tool.updated" ? "updated" : "unknown";
-  return { id, title: stringValue(body.title ?? body.name ?? body.kind) || "Tool activity", state, detail: stringValue(body.detail ?? body.status ?? body.output), payload: body };
+  return { id, title: stringValue(body.title ?? body.name ?? toolCall.title ?? toolCall.name ?? body.kind) || "Tool activity", state, detail: stringValue(body.detail ?? body.status ?? body.output ?? body.result), payload: body };
 }
 function permissionFromEvent(event: ConversationEvent): PendingPermission | null {
   const body = payload(event);
@@ -73,8 +74,8 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
     return { ...next, messageById: { ...next.messageById, [message.id]: { ...existing, text: existing.text + delta, state: "streaming" } } };
   }
   if (event.kind === "message.completed") { const message = messageFromEvent(event); if (!message) return next; const existing = next.messageById[message.id]; return existing ? { ...next, messageById: { ...next.messageById, [message.id]: { ...existing, state: "complete", text: message.text || existing.text } } } : putMessage(next, { ...message, state: "complete" }); }
-  if (event.kind.startsWith("tool.")) { const tool = toolFromEvent(event); if (!tool) return next; return { ...next, toolActivity: { ...next.toolActivity, [tool.id]: { ...next.toolActivity[tool.id], ...tool } }, toolOrder: next.toolActivity[tool.id] ? next.toolOrder : [...next.toolOrder, tool.id] }; }
-  if (event.kind === "permission.requested") { const permission = permissionFromEvent(event); if (!permission) return next; return { ...next, pendingPermissions: { ...next.pendingPermissions, [permission.id]: permission }, activeTurnId: stringValue(permission.turnId ?? event.turnId) || next.activeTurnId }; }
+  if (event.kind.startsWith("tool.")) { const tool = toolFromEvent(event); if (!tool) return next; const previous = next.toolActivity[tool.id]; const merged: ToolActivity = previous ? { ...previous, ...tool, title: tool.title === "Tool activity" ? previous.title : tool.title, detail: tool.detail || previous.detail, payload: { ...previous.payload, ...tool.payload } } : tool; return { ...next, toolActivity: { ...next.toolActivity, [tool.id]: merged }, toolOrder: previous ? next.toolOrder : [...next.toolOrder, tool.id] }; }
+  if (event.kind === "permission.requested") { const permission = permissionFromEvent(event); if (!permission) return next; const toolCall = permission.toolCall && typeof permission.toolCall === "object" ? permission.toolCall as Json : {}; const toolId = stringValue(toolCall.toolCallId ?? toolCall.id); const existingTool = toolId ? next.toolActivity[toolId] : undefined; const tool = toolId ? { id: toolId, title: stringValue(toolCall.title ?? toolCall.name) || existingTool?.title || "Tool activity", state: "started" as const, detail: stringValue(toolCall.description) || existingTool?.detail, payload: toolCall } : undefined; return { ...next, pendingPermissions: { ...next.pendingPermissions, [permission.id]: permission }, activeTurnId: stringValue(permission.turnId ?? event.turnId) || next.activeTurnId, toolActivity: tool ? { ...next.toolActivity, [tool.id]: existingTool ? { ...existingTool, ...tool } : tool } : next.toolActivity, toolOrder: tool && !existingTool ? [...next.toolOrder, tool.id] : next.toolOrder }; }
   if (event.kind === "permission.resolved") { const id = stringValue(payload(event).permissionId ?? payload(event).id); const current = next.pendingPermissions[id]; return current ? { ...next, pendingPermissions: { ...next.pendingPermissions, [id]: { ...current, state: "resolved" } } } : next; }
   if (event.kind === "turn.started" || event.kind === "turn.cancelling") return { ...next, activeTurnId: stringValue(event.turnId) || next.activeTurnId, activeTurn: payload(event) };
   if (terminalTurns.has(event.kind)) return { ...next, activeTurnId: "", activeTurn: undefined, submission: "idle" };

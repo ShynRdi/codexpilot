@@ -10,7 +10,6 @@ fn send(value: Value) {
 fn main() {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let mut session_number = 0u32;
     while let Some(Ok(line)) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -26,10 +25,15 @@ fn main() {
                 }
             }
             "session/new" => {
-                session_number += 1;
                 if let Some(id) = id {
+                    let mut entropy = [0_u8; 12];
+                    getrandom::fill(&mut entropy).expect("fixture session randomness");
+                    let suffix = entropy
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
                     send(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("fixture-session-{session_number}")}}),
+                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("fixture-session-{suffix}")}}),
                     );
                 }
             }
