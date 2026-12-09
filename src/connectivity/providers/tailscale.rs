@@ -26,10 +26,23 @@ impl ConnectivityProvider for Tailscale {
             .to_owned();
         let public = config.provider_id == "tailscale-funnel";
         let command = if public { "funnel" } else { "serve" };
+        let target = format!("http://127.0.0.1:{port}");
         let args = if start {
-            vec![command.to_owned(), "--bg".to_owned(), port]
+            vec![
+                command.to_owned(),
+                "--bg".to_owned(),
+                "--https=443".to_owned(),
+                target,
+            ]
         } else {
-            vec![command.to_owned(), "off".to_owned()]
+            // Repeating the exact endpoint and target with `off` removes only
+            // CodexPilot's route. Never use the provider-wide reset command.
+            vec![
+                command.to_owned(),
+                "--https=443".to_owned(),
+                target,
+                "off".to_owned(),
+            ]
         };
         Ok(Some(ProviderPlan {
             program: "tailscale".to_owned(),

@@ -147,6 +147,18 @@ impl ConnectionConfig {
         {
             bail!("Cloudflare named tunnel requires a safe tunnel name");
         }
+        if self.exposure_mode == "public" {
+            if !address.ip().is_loopback() {
+                bail!("public providers require the backend to remain loopback-bound");
+            }
+            if !self
+                .external_endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.starts_with("https://"))
+            {
+                bail!("public providers require a verified HTTPS external endpoint");
+            }
+        }
         Ok(())
     }
 

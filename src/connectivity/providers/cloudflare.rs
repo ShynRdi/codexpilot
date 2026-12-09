@@ -20,14 +20,18 @@ impl ConnectivityProvider for Cloudflare {
         })
     }
     fn plan(&self, config: &ConnectionConfig, start: bool) -> Result<Option<ProviderPlan>> {
+        if !start {
+            return Ok(None);
+        }
         let resource = config.resource_id.clone().unwrap_or_default();
         Ok(Some(ProviderPlan {
             program: "cloudflared".to_owned(),
-            args: if start {
-                vec!["tunnel".to_owned(), "run".to_owned(), resource]
-            } else {
-                vec!["tunnel".to_owned(), "stop".to_owned(), resource]
-            },
+            args: vec![
+                "tunnel".to_owned(),
+                "--no-autoupdate".to_owned(),
+                "run".to_owned(),
+                resource,
+            ],
         }))
     }
 }

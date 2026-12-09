@@ -72,3 +72,44 @@ pub fn all() -> Vec<Box<dyn ConnectivityProvider>> {
         Box::new(reverse_proxy::ReverseProxy),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_stop_is_scoped_to_the_owned_endpoint() {
+        let config = ConnectionConfig::new(
+            "tailscale-serve".to_owned(),
+            "127.0.0.1:8787".to_owned(),
+            None,
+            None,
+        );
+        let provider = tailscale::Tailscale;
+        let plan = provider.plan(&config, false).unwrap().unwrap();
+        assert_eq!(plan.program, "tailscale");
+        assert_eq!(
+            plan.args,
+            ["serve", "--https=443", "http://127.0.0.1:8787", "off"]
+        );
+        assert!(!plan.args.iter().any(|arg| arg == "reset"));
+    }
+
+    #[test]
+    fn cloudflare_stop_has_no_unowned_cli_fallback() {
+        let mut config = ConnectionConfig::new(
+            "cloudflare-named-tunnel".to_owned(),
+            "127.0.0.1:8787".to_owned(),
+            Some("https://example.invalid".to_owned()),
+            Some("codexpilot-fixture".to_owned()),
+        );
+        config.resource_id = Some("codexpilot-fixture".to_owned());
+        let provider = cloudflare::Cloudflare;
+        assert!(provider.plan(&config, false).unwrap().is_none());
+        let start = provider.plan(&config, true).unwrap().unwrap();
+        assert_eq!(
+            start.args,
+            ["tunnel", "--no-autoupdate", "run", "codexpilot-fixture"]
+        );
+    }
+}

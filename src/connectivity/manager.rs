@@ -34,8 +34,26 @@ impl ConnectionManager {
     }
     pub fn apply(&self, config: &ConnectionConfig) -> Result<()> {
         config.validate()?;
-        provider_for(config)?.apply(config)?;
-        self.save(config)
+        let previous = self.load()?;
+        let provider = provider_for(config)?;
+        if let Err(error) = provider.apply(config) {
+            let _ = provider.rollback(config);
+            return Err(error);
+        }
+        if let Err(error) = self.save(config) {
+            let _ = provider.rollback(config);
+            if let Some(previous) = previous.as_ref() {
+                let _ = self.save(previous);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn switch(&self, config: &ConnectionConfig) -> Result<()> {
+        // Apply validates and persists the new provider atomically. The old
+        // provider is intentionally left untouched until its scoped resource
+        // can be stopped explicitly by the operator.
+        self.apply(config)
     }
     pub fn status(&self) -> Result<ProviderStatus> {
         let Some(config) = self.load()? else {
@@ -114,6 +132,8 @@ impl ConnectionManager {
         if !self.supervisor.stop(&resource).await? {
             if let Some(plan) = provider_for(&config)?.stop(&config)? {
                 run_plan(&plan).await?;
+            } else {
+                bail!("owned provider runtime is not active in this process; refusing to target an unrelated connector")
             }
         }
         config.verification_state = VerificationState::Stopped;
@@ -160,4 +180,39 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_switch_persists_only_after_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "codexpilot-connectivity-manager-{}",
+            std::process::id()
+        ));
+        let path = root.join("connections.json");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = ConnectionManager::new(&path);
+        let loopback = ConnectionConfig::new(
+            "loopback".to_owned(),
+            "127.0.0.1:8787".to_owned(),
+            None,
+            None,
+        );
+        manager.apply(&loopback).unwrap();
+        let reverse_proxy = ConnectionConfig::new(
+            "reverse-proxy".to_owned(),
+            "127.0.0.1:8787".to_owned(),
+            Some("https://example.invalid".to_owned()),
+            None,
+        );
+        manager.switch(&reverse_proxy).unwrap();
+        assert_eq!(
+            manager.load().unwrap().unwrap().provider_id,
+            "reverse-proxy"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

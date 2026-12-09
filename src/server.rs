@@ -27,8 +27,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(any(unix, windows))]
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
@@ -135,52 +135,150 @@ fn spawn_local_management(auth: Arc<AuthState>) {
     let Some(listener) = listener else { return };
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let auth = Arc::clone(&auth);
-            tokio::spawn(async move {
-                let (read, mut write) = stream.into_split();
-                let mut lines = BufReader::new(read).lines();
-                let Some(Ok(line)) = lines.next_line().await.transpose() else {
-                    return;
-                };
-                let request = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-                let response = match request["method"].as_str() {
-                    Some("pairing.get") => auth
-                        .config
-                        .lock()
-                        .ok()
-                        .and_then(|config| config.pairing.clone())
-                        .map_or_else(
-                            || json!({"error":"no active pairing challenge"}),
-                            |pairing| json!({"code":pairing.code,"expiresAt":pairing.expires_at}),
-                        ),
-                    Some("pairing.rotate") => match auth.config.lock() {
-                        Ok(mut config) => match new_pairing_challenge() {
-                            Ok(pairing) => {
-                                let response =
-                                    json!({"code":pairing.code,"expiresAt":pairing.expires_at});
-                                config.pairing = Some(pairing);
-                                match save_config(&auth.path, &config) {
-                                    Ok(()) => response,
-                                    Err(error) => json!({"error":error.to_string()}),
-                                }
-                            }
-                            Err(error) => json!({"error":error.to_string()}),
-                        },
-                        Err(_) => json!({"error":"authentication state is unavailable"}),
-                    },
-                    _ => json!({"error":"unsupported local management method"}),
-                };
-                let _ = write.write_all(format!("{}\n", response).as_bytes()).await;
-                let _ = write.shutdown().await;
-            });
+            tokio::spawn(serve_local_management_stream(stream, Arc::clone(&auth)));
         }
     });
 }
 
-#[cfg(not(unix))]
-fn spawn_local_management(_auth: Arc<AuthState>) {
-    // Windows named-pipe ACL management is implemented by the native service
-    // packaging target; no unauthenticated TCP fallback is permitted here.
+#[cfg(windows)]
+fn spawn_local_management(auth: Arc<AuthState>) {
+    let pipe = management_pipe_name(&auth.path);
+    tokio::spawn(async move {
+        loop {
+            let server = match current_user_management_pipe(&pipe) {
+                Ok(server) => server,
+                Err(_) => return,
+            };
+            if server.connect().await.is_err() {
+                continue;
+            }
+            tokio::spawn(serve_local_management_stream(server, Arc::clone(&auth)));
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_local_management(_auth: Arc<AuthState>) {}
+
+#[cfg(any(unix, windows))]
+async fn serve_local_management_stream<S>(stream: S, auth: Arc<AuthState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    let Some(Ok(line)) = lines.next_line().await.transpose() else {
+        return;
+    };
+    let request = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+    let response = match request["method"].as_str() {
+        Some("pairing.get") => auth
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| config.pairing.clone())
+            .map_or_else(
+                || json!({"error":"no active pairing challenge"}),
+                |pairing| json!({"code":pairing.code,"expiresAt":pairing.expires_at}),
+            ),
+        Some("pairing.rotate") => match auth.config.lock() {
+            Ok(mut config) => match new_pairing_challenge() {
+                Ok(pairing) => {
+                    let response = json!({"code":pairing.code,"expiresAt":pairing.expires_at});
+                    config.pairing = Some(pairing);
+                    match save_config(&auth.path, &config) {
+                        Ok(()) => response,
+                        Err(error) => json!({"error":error.to_string()}),
+                    }
+                }
+                Err(error) => json!({"error":error.to_string()}),
+            },
+            Err(_) => json!({"error":"authentication state is unavailable"}),
+        },
+        _ => json!({"error":"unsupported local management method"}),
+    };
+    let _ = write.write_all(format!("{}\n", response).as_bytes()).await;
+    let _ = write.shutdown().await;
+}
+
+#[cfg(windows)]
+pub(crate) fn management_pipe_name(path: &FsPath) -> String {
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let suffix = digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(r"\\.\pipe\codexpilot-management-{suffix}")
+}
+
+#[cfg(windows)]
+fn current_user_management_pipe(
+    name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, LocalFree, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        },
+        System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES,
+        },
+    };
+
+    let security = OsStr::new("D:P(A;;GA;;;CO)")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    let mut descriptor_size = 0;
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            security.as_ptr(),
+            1,
+            &mut descriptor,
+            &mut descriptor_size,
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65_536,
+            65_536,
+            0,
+            &attrs,
+        )
+    };
+    unsafe { LocalFree(descriptor) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = GetLastError();
+        return Err(if error == ERROR_INVALID_PARAMETER {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid management pipe")
+        } else {
+            std::io::Error::from_raw_os_error(error as i32)
+        });
+    }
+    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(handle as _) }
 }
 
 #[derive(Clone)]

@@ -77,6 +77,11 @@ enum Command {
         #[command(subcommand)]
         command: ConnectCommand,
     },
+    /// Inspect and manage host-local agent adapter configuration.
+    Agents {
+        #[command(subcommand)]
+        command: AgentsCommand,
+    },
     /// Update is intentionally explicit and artifact-driven; no remote script is executed.
     Update,
     /// Stop CodexPilot and preserve user data. Purging requires a separately reviewed procedure.
@@ -113,6 +118,41 @@ enum ConnectCommand {
         experimental: bool,
     },
     Stop,
+    Switch {
+        provider: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        tunnel_name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentsCommand {
+    /// Show manifests, local configuration and evidence without launching agents.
+    List,
+    /// Locate documented executables without scanning arbitrary disk paths.
+    Detect,
+    /// Configure one local agent instance.
+    Configure {
+        provider: String,
+        #[arg(long)]
+        executable: Option<PathBuf>,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long = "workspace", value_name = "PATH")]
+        workspace_roots: Vec<PathBuf>,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+    },
+    /// Enable one configured local instance.
+    Enable { instance: String },
+    /// Disable one configured local instance.
+    Disable { instance: String },
+    /// Validate one configured instance without starting it.
+    Doctor { instance: String },
+    /// Perform version detection and ACP initialization, then shut down the owned process.
+    Probe { instance: String },
 }
 fn output(v: &Value) {
     println!("{}", v);
@@ -242,6 +282,7 @@ fn is_management(command: &Command) -> bool {
             | Command::Pair { .. }
             | Command::Setup { .. }
             | Command::Connect { .. }
+            | Command::Agents { .. }
             | Command::Update
             | Command::Uninstall
             | Command::Status { thread: None }
@@ -264,8 +305,9 @@ async fn management_command(command: &Command) -> Result<()> {
             bind,
             endpoint,
             tunnel_name,
-        } => setup_connection(provider.as_deref(), *bind, endpoint.clone(), tunnel_name.clone()),
+        } => setup_connection(provider.as_deref(), *bind, endpoint.clone(), tunnel_name.clone()).await,
         Command::Connect { command } => manage_connection(command).await,
+        Command::Agents { command } => manage_agents(command).await,
         Command::Update => bail!("automatic update is disabled; download a verified release artifact and run scripts/install.sh --artifact PATH --checksums PATH"),
         Command::Uninstall => {
             service_action("uninstall").await?;
@@ -274,6 +316,196 @@ async fn management_command(command: &Command) -> Result<()> {
         }
         _ => unreachable!("management command dispatch"),
     }
+}
+
+fn agents_config_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("CODEXPILOT_AGENTS_CONFIG") {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(platform::application_paths()?
+        .config_dir
+        .join("agents.json"))
+}
+
+async fn manage_agents(command: &AgentsCommand) -> Result<()> {
+    use codexpilot::agent::{
+        find_executable, load_config, probe_configured_agent, save_config, ConfiguredAgent,
+    };
+    use codexpilot::agents::manifests;
+
+    let path = agents_config_path()?;
+    match command {
+        AgentsCommand::List => {
+            let config = load_config(&path)?;
+            let configured = config
+                .providers
+                .iter()
+                .map(|value| {
+                    serde_json::json!({
+                        "providerId": value.provider_id,
+                        "instanceId": value.instance_id,
+                        "displayName": value.display_name,
+                        "enabled": value.enabled,
+                        "executable": value.executable,
+                        "probe": value.probe
+                    })
+                })
+                .collect::<Vec<_>>();
+            let manifests = manifests::all()?
+                .into_iter()
+                .map(|manifest| {
+                    let executable = find_executable(&manifest.executable_candidates);
+                    serde_json::json!({
+                        "providerId": manifest.provider_id,
+                        "displayName": manifest.display_name,
+                        "protocol": manifest.protocol,
+                        "status": if executable.is_some() { "installed" } else { "not_installed" },
+                        "evidence": "MANIFEST_VALIDATED",
+                        "executable": executable,
+                        "authenticationInstructions": manifest.authentication_instructions,
+                        "knownLimitations": manifest.known_limitations
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::json!({"path":path,"manifests":manifests,"configured":configured})
+            );
+        }
+        AgentsCommand::Detect => {
+            let detected = manifests::all()?
+                .into_iter()
+                .map(|manifest| {
+                    let executable = find_executable(&manifest.executable_candidates);
+                    serde_json::json!({
+                        "providerId": manifest.provider_id,
+                        "displayName": manifest.display_name,
+                        "status": if executable.is_some() { "installed" } else { "not_installed" },
+                        "evidence": "MANIFEST_VALIDATED",
+                        "executable": executable
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string_pretty(&detected)?);
+        }
+        AgentsCommand::Configure {
+            provider,
+            executable,
+            instance,
+            workspace_roots,
+            args,
+        } => {
+            let manifest = manifests::get(provider)?;
+            let executable = executable
+                .clone()
+                .or_else(|| find_executable(&manifest.executable_candidates))
+                .context(
+                    "no documented executable found; pass --executable with an absolute path",
+                )?;
+            let executable = std::fs::canonicalize(&executable)
+                .with_context(|| format!("resolve executable {}", executable.display()))?;
+            let roots = if workspace_roots.is_empty() {
+                bail!("at least one --workspace approved root is required");
+            } else {
+                workspace_roots
+                    .iter()
+                    .map(|root| {
+                        std::fs::canonicalize(root)
+                            .with_context(|| format!("resolve workspace root {}", root.display()))
+                            .map(|path| path.to_string_lossy().into_owned())
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            if provider != "custom-acp" && !args.is_empty() && *args != manifest.launch_arguments {
+                bail!("launch arguments for {provider} are fixed by its manifest");
+            }
+            let instance_id = instance
+                .clone()
+                .unwrap_or_else(|| format!("{provider}-local"));
+            let mut config = load_config(&path)?;
+            config
+                .providers
+                .retain(|value| value.instance_id != instance_id);
+            config.providers.push(ConfiguredAgent {
+                provider_id: provider.clone(),
+                instance_id: instance_id.clone(),
+                display_name: manifest.display_name,
+                executable: executable.to_string_lossy().into_owned(),
+                args: if provider == "custom-acp" {
+                    args.clone()
+                } else {
+                    manifest.launch_arguments
+                },
+                enabled: true,
+                protocol: "acp".to_owned(),
+                workspace_roots: roots,
+                probe: None,
+            });
+            save_config(&path, &config)?;
+            println!(
+                "{}",
+                serde_json::json!({"configured":true,"instanceId":instance_id,"path":path})
+            );
+        }
+        AgentsCommand::Enable { instance } | AgentsCommand::Disable { instance } => {
+            let mut config = load_config(&path)?;
+            let enabled = matches!(command, AgentsCommand::Enable { .. });
+            let value = config
+                .providers
+                .iter_mut()
+                .find(|value| value.instance_id == *instance)
+                .with_context(|| format!("unknown agent instance {instance}"))?;
+            value.enabled = enabled;
+            save_config(&path, &config)?;
+            println!(
+                "{}",
+                serde_json::json!({"instanceId":instance,"enabled":enabled})
+            );
+        }
+        AgentsCommand::Doctor { instance } => {
+            let config = load_config(&path)?;
+            let value = config
+                .providers
+                .iter()
+                .find(|value| value.instance_id == *instance)
+                .with_context(|| format!("unknown agent instance {instance}"))?;
+            let manifest = manifests::get(&value.provider_id)?;
+            let executable = std::fs::canonicalize(&value.executable).ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "instanceId": value.instance_id,
+                    "providerId": value.provider_id,
+                    "enabled": value.enabled,
+                    "executable": executable,
+                    "workspaceRoots": value.workspace_roots,
+                    "protocol": manifest.protocol,
+                    "evidence": value.probe.as_ref().map(|probe| probe.evidence.as_str()).unwrap_or("MANIFEST_VALIDATED"),
+                    "authenticationInstructions": manifest.authentication_instructions,
+                    "knownLimitations": manifest.known_limitations
+                })
+            );
+        }
+        AgentsCommand::Probe { instance } => {
+            let mut config = load_config(&path)?;
+            let value = config
+                .providers
+                .iter_mut()
+                .find(|value| value.instance_id == *instance)
+                .with_context(|| format!("unknown agent instance {instance}"))?;
+            let probe = match probe_configured_agent(value).await {
+                Ok(probe) => probe,
+                Err(error) if error.to_string().to_ascii_lowercase().contains("auth") => {
+                    bail!("authentication_required: {error}");
+                }
+                Err(error) => return Err(error),
+            };
+            value.probe = Some(probe.clone());
+            save_config(&path, &config)?;
+            println!("{}", serde_json::to_string_pretty(&probe)?);
+        }
+    }
+    Ok(())
 }
 
 async fn service_action(action: &str) -> Result<()> {
@@ -400,7 +632,7 @@ async fn doctor() -> Result<()> {
     );
     println!(
         "service status: {}",
-        command_status("systemctl", &["--user", "is-active", "codexpilot.service"])
+        service_status()
             .await
             .unwrap_or_else(|| "unavailable".to_owned())
     );
@@ -458,6 +690,52 @@ async fn command_status(program: &str, args: &[&str]) -> Option<String> {
     .then_some(value)
 }
 
+async fn service_status() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let output = tokio::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-ScheduledTask -TaskName 'CodexPilot' -ErrorAction SilentlyContinue).State",
+            ])
+            .output()
+            .await
+            .ok()?;
+        return output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid = tokio::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .await
+            .ok()?;
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
+        let domain = format!("gui/{uid}/com.shynrdi.codexpilot");
+        let status = tokio::process::Command::new("launchctl")
+            .args(["print", domain.as_str()])
+            .status()
+            .await
+            .ok()?;
+        return status.success().then(|| "active".to_owned());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return command_status("systemctl", &["--user", "is-active", "codexpilot.service"]).await;
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(unix, not(target_os = "macos"))
+    )))]
+    None
+}
+
 fn default_config_path() -> Option<PathBuf> {
     platform::default_config_path().ok()
 }
@@ -486,18 +764,50 @@ fn connection_config_path() -> Result<PathBuf> {
         .join("connections.json"))
 }
 
-fn setup_connection(
+async fn setup_connection(
     provider: Option<&str>,
     bind: SocketAddr,
     endpoint: Option<String>,
     tunnel_name: Option<String>,
 ) -> Result<()> {
+    let interactive =
+        std::env::var_os("CODEXPILOT_NONINTERACTIVE").is_none() && std::env::var_os("CI").is_none();
+    if interactive {
+        configure_agent_from_setup()?;
+    }
     let provider = match provider {
         Some(provider) => provider.to_owned(),
         None => interactive_provider()?,
     };
     let config = ConnectionConfig::new(provider, bind.to_string(), endpoint, tunnel_name);
     let path = connection_config_path()?;
+    if config.exposure_mode == "public" {
+        println!("Public exposure security preflight:");
+        println!("  backend bind: {} (must be loopback)", config.backend_bind);
+        println!(
+            "  endpoint: {} (must be HTTPS)",
+            config
+                .external_endpoint
+                .as_deref()
+                .unwrap_or("not configured")
+        );
+        println!("  CodexPilot will not enable a public provider without explicit consent.");
+        if std::env::var("CODEXPILOT_PUBLIC_EXPOSURE_CONSENT").as_deref() != Ok("yes") {
+            if std::env::var_os("CODEXPILOT_NONINTERACTIVE").is_some()
+                || std::env::var_os("CI").is_some()
+            {
+                bail!("public exposure requires CODEXPILOT_PUBLIC_EXPOSURE_CONSENT=yes");
+            }
+            print!("Type PUBLIC to continue: ");
+            use std::io::Write;
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "PUBLIC" {
+                bail!("public exposure cancelled; no connection changes were applied");
+            }
+        }
+    }
     println!(
         "Planned local changes: write {} and keep the backend on {}",
         path.display(),
@@ -518,6 +828,96 @@ fn setup_connection(
         "{}",
         serde_json::json!({"configured": true, "path": path, "connection": config})
     );
+    if interactive {
+        match local_pairing_request("pairing.get").await {
+            Ok(response) => {
+                if let Some(code) = response["code"].as_str() {
+                    if let Ok(endpoint) = verified_pairing_endpoint() {
+                        println!(
+                            "Pairing is ready at {}/#pair={code}",
+                            endpoint.trim_end_matches('/')
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                println!("Pairing will be available after the CodexPilot service is started.")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn configure_agent_from_setup() -> Result<()> {
+    use codexpilot::agent::{find_executable, load_config, save_config, ConfiguredAgent};
+    use codexpilot::agents::manifests;
+
+    let path = agents_config_path()?;
+    let current = load_config(&path)?;
+    if !current.providers.is_empty() {
+        println!(
+            "Using {} existing locally configured agent instance(s).",
+            current.providers.len()
+        );
+        return Ok(());
+    }
+    let available = manifests::all()?
+        .into_iter()
+        .filter_map(|manifest| {
+            find_executable(&manifest.executable_candidates)
+                .map(|executable| (manifest, executable))
+        })
+        .collect::<Vec<_>>();
+    if available.is_empty() {
+        println!(
+            "No ACP executable was detected; configure one later with codexpilot agents configure."
+        );
+        return Ok(());
+    }
+    println!("Select a local agent for the first managed instance:");
+    for (index, (manifest, executable)) in available.iter().enumerate() {
+        println!(
+            "  {}. {} ({})",
+            index + 1,
+            manifest.display_name,
+            executable.display()
+        );
+    }
+    print!("Agent [1]: ");
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    let mut choice = String::new();
+    std::io::stdin().read_line(&mut choice)?;
+    let index = choice
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let (manifest, executable) = available.get(index).context("invalid agent selection")?;
+    print!("Approved workspace root: ");
+    std::io::stdout().flush()?;
+    let mut workspace = String::new();
+    std::io::stdin().read_line(&mut workspace)?;
+    let workspace = std::fs::canonicalize(workspace.trim())
+        .context("approved workspace root is unavailable")?;
+    if !workspace.is_dir() {
+        bail!("approved workspace root is not a directory");
+    }
+    let instance_id = format!("{}-local", manifest.provider_id);
+    let mut config = current;
+    config.providers.push(ConfiguredAgent {
+        provider_id: manifest.provider_id.clone(),
+        instance_id: instance_id.clone(),
+        display_name: manifest.display_name.clone(),
+        executable: executable.to_string_lossy().into_owned(),
+        args: manifest.launch_arguments.clone(),
+        enabled: true,
+        protocol: "acp".to_owned(),
+        workspace_roots: vec![workspace.to_string_lossy().into_owned()],
+        probe: None,
+    });
+    save_config(&path, &config)?;
+    println!("Configured {} as {}", manifest.display_name, instance_id);
     Ok(())
 }
 
@@ -614,6 +1014,27 @@ async fn manage_connection(command: &ConnectCommand) -> Result<()> {
                 )
             })
         }
+        ConnectCommand::Switch {
+            provider,
+            endpoint,
+            tunnel_name,
+        } => {
+            let current = config.context("no connection setup found")?;
+            let next = ConnectionConfig::new(
+                provider.clone(),
+                current.backend_bind.clone(),
+                endpoint
+                    .clone()
+                    .or_else(|| current.external_endpoint.clone()),
+                tunnel_name.clone().or_else(|| current.resource_id.clone()),
+            );
+            manager.switch(&next)?;
+            println!(
+                "{}",
+                serde_json::json!({"switched":true,"providerId":provider,"path":path})
+            );
+            Ok(())
+        }
     }
 }
 
@@ -689,8 +1110,34 @@ async fn local_pairing_request(method: &str) -> Result<Value> {
     }
     #[cfg(not(unix))]
     {
-        let _ = method;
-        bail!("local pairing management is unavailable on this build")
+        #[cfg(windows)]
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let config = std::env::var_os("CODEXPILOT_CONFIG")
+                .map(PathBuf::from)
+                .or_else(default_config_path)
+                .context("configuration path unavailable")?;
+            let pipe = server::management_pipe_name(&config);
+            let mut stream = ClientOptions::new()
+                .open(&pipe)
+                .with_context(|| format!("connect local management pipe {pipe}"))?;
+            stream
+                .write_all(format!("{{\"method\":\"{method}\"}}\n").as_bytes())
+                .await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            let value: Value = serde_json::from_str(&response)?;
+            if let Some(error) = value["error"].as_str() {
+                bail!("{error}");
+            }
+            return Ok(value);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = method;
+            bail!("local pairing management is unavailable on this build")
+        }
     }
 }
 
