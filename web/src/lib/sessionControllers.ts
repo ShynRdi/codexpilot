@@ -2,7 +2,7 @@ import {
   ConversationEvent, ConversationMessage, ConversationSnapshot, Json, PendingPermission,
   PermissionOption, SessionCapabilities, SessionRef,
 } from "./sessionTypes";
-import { decodeApiError } from "./apiError";
+import { decodeApiError, notifyAuthenticationLoss } from "./apiError";
 
 export type StreamHandlers = {
   onEvent: (event: ConversationEvent) => void;
@@ -40,7 +40,7 @@ function socketUrl(path: string) { const protocol = location.protocol === "https
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, { credentials: "include", ...init, headers: { "Content-Type": "application/json", ...(init?.headers || {}) } });
   const payload: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) throw decodeApiError(response.status, payload);
+  if (!response.ok) { notifyAuthenticationLoss(response.status); throw decodeApiError(response.status, payload); }
   return payload as T;
 }
 

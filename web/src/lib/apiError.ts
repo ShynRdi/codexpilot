@@ -41,6 +41,12 @@ export function decodeApiError(status: number, payload: unknown): ApiError {
   });
 }
 
+export function notifyAuthenticationLoss(status: number): void {
+  if (status === 401 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("codexpilot:authentication-lost"));
+  }
+}
+
 export function errorMessage(error: unknown, fallback: string): string {
   return error instanceof ApiError || error instanceof Error ? error.message : fallback;
 }

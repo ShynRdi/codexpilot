@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sessionKey, Json, SessionRef } from "../lib/sessionTypes";
-import { decodeApiError, errorMessage } from "../lib/apiError";
+import { decodeApiError, errorMessage, notifyAuthenticationLoss } from "../lib/apiError";
 
 type ProviderState = { loading: boolean; error: string; loaded: boolean };
 const emptyProviderState: ProviderState = { loading: false, error: "", loaded: false };
@@ -10,7 +10,7 @@ function asRecord(value: unknown): Json { return value && typeof value === "obje
 async function getJson(path: string, signal: AbortSignal): Promise<Json> {
   const response = await fetch(path, { credentials: "include", signal });
   const payload: unknown = await response.json().catch(() => ({}));
-  if (!response.ok) throw decodeApiError(response.status, payload);
+  if (!response.ok) { notifyAuthenticationLoss(response.status); throw decodeApiError(response.status, payload); }
   return asRecord(payload);
 }
 
@@ -47,6 +47,7 @@ export function useUnifiedSessions(authorized: boolean) {
   const [errors, setErrors] = useState<string[]>([]);
   const [providerStates, setProviderStates] = useState<{ codex: ProviderState; acp: ProviderState }>({ codex: emptyProviderState, acp: emptyProviderState });
   const requestRef = useRef<AbortController | null>(null);
+  useEffect(() => { if (!authorized) { requestRef.current?.abort(); setSessions([]); setErrors([]); setProviderStates({ codex: emptyProviderState, acp: emptyProviderState }); setLoading(false); } }, [authorized]);
   const refresh = useCallback(async () => {
     if (!authorized) return;
     requestRef.current?.abort();

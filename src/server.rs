@@ -53,10 +53,10 @@ use productivity::{ProductivityStore, PromptInput, WorkflowInput};
 mod push;
 use push::{PushKeys, PushSender, PushSubscriptionData, VapidState};
 
-const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_LIMIT: usize = 5;
-const AUTH_SCHEMA_VERSION: u32 = 2;
+const LEGACY_AUTH_SCHEMA_VERSION: u32 = 2;
+const AUTH_SCHEMA_VERSION: u32 = 3;
 const DEVICE_LIMIT: usize = 8;
 const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 const PAIRING_ATTEMPT_LIMIT: u32 = 8;
@@ -571,6 +571,8 @@ struct AuthConfig {
     #[serde(default)]
     host_id: Option<String>,
     #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
     host_name: Option<String>,
     #[serde(default)]
     security_events: Vec<SecurityEvent>,
@@ -699,6 +701,7 @@ struct AuthState {
     config: Mutex<AuthConfig>,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     secure_cookie: bool,
+    cookie_name: String,
 }
 
 #[derive(Debug)]
@@ -1136,6 +1139,12 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
 
     let config_path = options.config.unwrap_or(default_config_path()?);
     let auth_config = load_or_create_config(&config_path)?;
+    let cookie_name = installation_cookie_name(
+        auth_config
+            .installation_id
+            .as_deref()
+            .context("installation identity missing")?,
+    );
     let vapid = VapidState::load_or_create(&config_path)?;
     let push = Arc::new(PushSender::new(vapid)?);
     let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
@@ -1144,6 +1153,7 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
         config: Mutex::new(auth_config),
         attempts: Mutex::new(HashMap::new()),
         secure_cookie,
+        cookie_name,
     });
     spawn_local_management(Arc::clone(&auth));
     let attachments = Arc::new(AttachmentStore::new()?);
@@ -2467,14 +2477,24 @@ async fn auth_middleware(
     next.run(request).await
 }
 
-async fn auth_state(State(state): State<AppState>) -> Json<Value> {
-    let paired = state
+async fn auth_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let paired = authenticated_device(&headers, &state.auth).is_some();
+    let host_has_devices = state
         .auth
         .config
         .lock()
         .map(|config| !config.devices.is_empty())
         .unwrap_or(false);
-    Json(json!({"paired": paired}))
+    let mut response = Json(json!({
+        "paired": paired,
+        "hostHasDevices": host_has_devices,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    response
 }
 
 async fn pair(
@@ -2535,7 +2555,12 @@ async fn pair(
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_paired");
     let mut response = Json(json!({"paired": true})).into_response();
-    set_auth_cookie(response.headers_mut(), &token, state.auth.secure_cookie);
+    set_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        &token,
+        state.auth.secure_cookie,
+    );
     Ok(response)
 }
 
@@ -2556,9 +2581,10 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_revoked");
     let mut response = Json(json!({"paired": false})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    clear_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        state.auth.secure_cookie,
     );
     Ok(response)
 }
@@ -2625,9 +2651,10 @@ async fn revoke_device(
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     let mut response = Json(json!({"revoked": true, "current": current == id})).into_response();
     if current == id {
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+        clear_auth_cookie(
+            response.headers_mut(),
+            &state.auth.cookie_name,
+            state.auth.secure_cookie,
         );
     }
     Ok(response)
@@ -2661,9 +2688,10 @@ async fn revoke_all_devices(
     record_security_event(&mut config, "devices_revoked_all", Some(&current));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     let mut response = Json(json!({"paired": false})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    clear_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        state.auth.secure_cookie,
     );
     Ok(response)
 }
@@ -4387,7 +4415,7 @@ async fn events_ws(
         return Err(ApiError::bad_request("invalid session id"));
     }
     let token = bearer(&headers)
-        .or_else(|| cookie(&headers))
+        .or_else(|| cookie(&headers, &state.auth))
         .ok_or_else(ApiError::unauthorized)?;
     let events = state.events.subscribe();
     Ok(ws.on_upgrade(move |socket| stream_events(socket, thread, events, state.auth, token)))
@@ -4460,7 +4488,7 @@ fn auth_token_valid(token: &str, auth: &AuthState) -> bool {
 }
 
 fn authenticated_device(headers: &HeaderMap, auth: &AuthState) -> Option<String> {
-    let token = bearer(headers).or_else(|| cookie(headers))?;
+    let token = bearer(headers).or_else(|| cookie(headers, auth))?;
     let token_hash = hash_secret(&token);
     let mut config = auth.config.lock().ok()?;
     let device = config
@@ -4486,15 +4514,16 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn cookie(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("cp_auth="))
-        })
+fn cookie(headers: &HeaderMap, auth: &AuthState) -> Option<String> {
+    let value = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie_value(value, &auth.cookie_name).or_else(|| cookie_value(value, "cp_auth"))
+}
+
+fn cookie_value(header_value: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    header_value
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix(&prefix))
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
@@ -4535,14 +4564,26 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     same_origin || configured
 }
 
-fn set_auth_cookie(headers: &mut HeaderMap, token: &str, secure: bool) {
+fn set_auth_cookie(headers: &mut HeaderMap, cookie_name: &str, token: &str, secure: bool) {
     let suffix = if secure { "; Secure" } else { "" };
     let value = format!(
-        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{suffix}"
+        "{cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{suffix}"
     );
     if let Ok(value) = HeaderValue::from_str(&value) {
         headers.insert(header::SET_COOKIE, value);
     }
+}
+
+fn clear_auth_cookie(headers: &mut HeaderMap, cookie_name: &str, secure: bool) {
+    let suffix = if secure { "; Secure" } else { "" };
+    let value = format!("{cookie_name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{suffix}");
+    if let Ok(value) = HeaderValue::from_str(&value) {
+        headers.insert(header::SET_COOKIE, value);
+    }
+}
+
+fn installation_cookie_name(installation_id: &str) -> String {
+    format!("cp_auth_{}", &hash_secret(installation_id)[..24])
 }
 
 fn hash_secret(value: &str) -> String {
@@ -4624,38 +4665,48 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         let mut config: AuthConfig =
             serde_json::from_slice(&bytes).context("invalid CodexPilot auth configuration")?;
         let needs_migration = config.version < AUTH_SCHEMA_VERSION;
+        let mut changed = false;
         if needs_migration {
             backup_config(path, &bytes)?;
-            if let Some(token) = config.legacy_auth_token.take() {
-                let device_id = config.legacy_device_id.take().unwrap_or(random_hex(12)?);
-                config.devices.push(DeviceRecord {
-                    id: device_id,
-                    name: "Existing device".to_owned(),
-                    created_at: now(),
-                    last_seen: now(),
-                    token_hash: hash_secret(&token),
-                });
-                config.pairing = None;
-            } else if config.devices.is_empty() && !config.pairing_code.is_empty() {
-                config.pairing = Some(PairingChallenge {
-                    code: config.pairing_code.clone(),
-                    expires_at: now() + PAIRING_TTL.as_secs() as i64,
-                    attempts: 0,
-                });
+            if config.version < LEGACY_AUTH_SCHEMA_VERSION {
+                if let Some(token) = config.legacy_auth_token.take() {
+                    let device_id = config.legacy_device_id.take().unwrap_or(random_hex(12)?);
+                    config.devices.push(DeviceRecord {
+                        id: device_id,
+                        name: "Existing device".to_owned(),
+                        created_at: now(),
+                        last_seen: now(),
+                        token_hash: hash_secret(&token),
+                    });
+                    config.pairing = None;
+                } else if config.devices.is_empty() && !config.pairing_code.is_empty() {
+                    config.pairing = Some(PairingChallenge {
+                        code: config.pairing_code.clone(),
+                        expires_at: now() + PAIRING_TTL.as_secs() as i64,
+                        attempts: 0,
+                    });
+                }
+                config.pairing_code.clear();
+                config.security_events = Vec::new();
+                config.push_subscriptions = Vec::new();
+                config.push_preferences = HashMap::new();
             }
             config.version = AUTH_SCHEMA_VERSION;
-            config.pairing_code.clear();
-            config.host_id = Some(config.host_id.unwrap_or(random_hex(16)?));
-            config.security_events = Vec::new();
-            config.push_subscriptions = Vec::new();
-            config.push_preferences = HashMap::new();
-            save_config(path, &config)?;
+            changed = true;
         }
         if config.version == 0 {
             config.version = AUTH_SCHEMA_VERSION;
+            changed = true;
         }
         if config.host_id.is_none() {
             config.host_id = Some(random_hex(16)?);
+            changed = true;
+        }
+        if config.installation_id.is_none() {
+            config.installation_id = Some(random_hex(16)?);
+            changed = true;
+        }
+        if changed {
             save_config(path, &config)?;
         }
         if config.devices.is_empty() && config.pairing.is_none() {
@@ -4675,6 +4726,7 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         devices: Vec::new(),
         pairing: None,
         host_id: Some(random_hex(16)?),
+        installation_id: Some(random_hex(16)?),
         host_name: None,
         security_events: Vec::new(),
         push_subscriptions: Vec::new(),
@@ -4753,6 +4805,7 @@ mod tests {
                     .unwrap_or_default(),
                 pairing: None,
                 host_id: Some("host".to_owned()),
+                installation_id: Some("installation".to_owned()),
                 host_name: None,
                 security_events: Vec::new(),
                 push_subscriptions: Vec::new(),
@@ -4760,6 +4813,7 @@ mod tests {
             }),
             attempts: Mutex::new(HashMap::new()),
             secure_cookie: false,
+            cookie_name: installation_cookie_name("installation"),
         }
     }
 
@@ -4897,6 +4951,58 @@ mod tests {
     }
 
     #[test]
+    fn installation_identity_migration_preserves_devices_and_push_state() {
+        let path = std::env::temp_dir().join(format!(
+            "codexpilot-auth-installation-migration-{}.json",
+            random_hex(6).unwrap()
+        ));
+        let original = json!({
+            "version": LEGACY_AUTH_SCHEMA_VERSION,
+            "devices": [{
+                "id": "existing-device",
+                "name": "Existing device",
+                "created_at": 1,
+                "last_seen": 2,
+                "token_hash": hash_secret("existing-token")
+            }],
+            "push_subscriptions": [{
+                "device_id": "existing-device",
+                "endpoint": "https://updates.push.apple.com/synthetic",
+                "keys": null,
+                "created_at": 1,
+                "last_seen": 2,
+                "delivered_events": []
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let migrated = load_or_create_config(&path).unwrap();
+        let installation_id = migrated.installation_id.clone().unwrap();
+        assert_eq!(migrated.version, AUTH_SCHEMA_VERSION);
+        assert_eq!(migrated.devices.len(), 1);
+        assert_eq!(migrated.devices[0].id, "existing-device");
+        assert_eq!(migrated.push_subscriptions.len(), 1);
+        assert_eq!(
+            load_or_create_config(&path).unwrap().installation_id,
+            Some(installation_id)
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.phase4h-legacy.bak"));
+    }
+
+    #[test]
+    fn installation_cookie_names_are_stable_and_distinct() {
+        assert_eq!(
+            installation_cookie_name("installation-a"),
+            installation_cookie_name("installation-a")
+        );
+        assert_ne!(
+            installation_cookie_name("installation-a"),
+            installation_cookie_name("installation-b")
+        );
+        assert!(installation_cookie_name("installation-a").starts_with("cp_auth_"));
+    }
+
+    #[test]
     fn random_pairing_material_has_expected_hex_length() {
         let value = random_hex(5).expect("OS randomness");
         assert_eq!(value.len(), 10);
@@ -4906,7 +5012,7 @@ mod tests {
     #[test]
     fn reverse_proxy_cookie_can_be_marked_secure() {
         let mut headers = HeaderMap::new();
-        set_auth_cookie(&mut headers, "token", true);
+        set_auth_cookie(&mut headers, "cp_auth_installation", "token", true);
         let cookie = headers
             .get(header::SET_COOKIE)
             .and_then(|value| value.to_str().ok())

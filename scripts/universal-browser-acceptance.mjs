@@ -53,8 +53,8 @@ const reportDir = resolve(process.env.CODEXPILOT_BROWSER_REPORT || "/tmp/codexpi
 await mkdir(reportDir, { recursive: true });
 const workspace = join(directory, "workspace"); const config = join(directory, "config.json"); const socket = join(directory, "codexpilot-management.sock"); const webDir = resolve("web/dist");
 await mkdir(workspace); await writeFile(join(directory, "agents.json"), JSON.stringify({ schemaVersion: 1, providers: [{ providerId: "custom-acp", instanceId: "fixture-acp", displayName: "Deterministic ACP fixture", executable: fixture, args: [], enabled: true, protocol: "acp", workspaceRoots: [workspace] }] }, null, 2));
-const port = 19000 + (process.pid % 500); const debugPort = port + 1; const base = `http://127.0.0.1:${port}`;
-let server; let chrome; let cdp; let serverLog = "";
+const port = 19000 + (process.pid % 500); const debugPort = port + 1; const secondDebugPort = port + 2; const base = `http://127.0.0.1:${port}`;
+let server; let chrome; let chromeSecond; let cdp; let cdpSecond; let serverLog = "";
 const start = async () => { server = spawn(binary, ["--socket", join(directory, "no-codex.sock"), "serve", "--bind", `127.0.0.1:${port}`, "--web-dir", webDir, "--config", config], { stdio: ["ignore", "pipe", "pipe"] }); server.stderr?.on("data", (chunk) => { serverLog += chunk.toString(); }); await waitFor(async () => { try { return (await fetch(`${base}/healthz`)).ok; } catch { return false; } }, "backend health", 15_000).catch((error) => { throw new Error(`${error.message}: ${serverLog}`); }); };
 const pairCode = async () => await new Promise((resolve, reject) => { const client = net.createConnection(socket); let data = ""; client.on("connect", () => client.write('{"method":"pairing.get"}\n')); client.on("data", (chunk) => { data += chunk; }); client.on("end", () => { try { resolve(JSON.parse(data).code); } catch (error) { reject(error); } }); client.on("error", reject); });
 try {
@@ -62,10 +62,10 @@ try {
   const code = await waitFor(async () => { try { return await pairCode(); } catch { return false; } }, "pairing code");
   const paired = await fetch(`${base}/api/auth/pair`, { method: "POST", headers: { Origin: base, "Content-Type": "application/json" }, body: JSON.stringify({ code, deviceName: "real-browser-fixture" }) });
   if (!paired.ok) throw new Error(`pairing failed: ${paired.status}`);
-  const cookie = paired.headers.get("set-cookie")?.split(";")[0].split("=").slice(1).join("="); if (!cookie) throw new Error("pairing cookie missing");
+  const cookiePair = paired.headers.get("set-cookie")?.split(";")[0]; const cookieParts = cookiePair?.split("="); const cookieName = cookieParts?.shift(); const cookie = cookieParts?.join("="); if (!cookieName || !cookie) throw new Error("pairing cookie missing");
   chrome = spawn(chromium, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${join(directory, "profile")}`, "about:blank"], { stdio: "ignore" });
   const target = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "Chromium target");
-  cdp = new Cdp(target.webSocketDebuggerUrl); await cdp.connect(); await cdp.command("Network.enable"); await cdp.command("Page.enable"); await cdp.command("Runtime.enable"); await cdp.command("Network.setCookie", { name: "cp_auth", value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" }); await cdp.command("Page.navigate", { url: base });
+  cdp = new Cdp(target.webSocketDebuggerUrl); await cdp.connect(); await cdp.command("Network.enable"); await cdp.command("Page.enable"); await cdp.command("Runtime.enable"); await cdp.command("Network.setCookie", { name: cookieName, value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" }); await cdp.command("Page.navigate", { url: base });
   await waitFor(() => evaluate(cdp, "Boolean(document.querySelector('.app-shell'))"), "authenticated frontend");
   const capture = async (name) => { const shot = await cdp.command("Page.captureScreenshot", { format: "png" }); await writeFile(join(reportDir, `${name}.png`), Buffer.from(shot.data, "base64")); };
   await capture("home-dark");
@@ -86,5 +86,25 @@ try {
   await waitFor(() => evaluate(cdp, "document.body.innerText.includes('fixture-stream')"), "fixture stream"); await capture("conversation-stream-dark"); await evaluate(cdp, "document.documentElement.dataset.theme='light'; true"); await capture("conversation-light"); await evaluate(cdp, "document.documentElement.dataset.theme='dark'; true");
   await evaluate(cdp, "document.querySelector('.back-button')?.click(); true"); await waitFor(() => evaluate(cdp, "document.body.innerText.includes('Deterministic ACP fixture')"), "return Home");
   await evaluate(cdp, "document.documentElement.dataset.theme='light'; true"); await capture("home-light"); await cdp.command("Page.reload", { ignoreCache: true }); await waitFor(() => evaluate(cdp, "document.body.innerText.includes('Deterministic ACP fixture')"), "reload rediscovery");
-  console.log(JSON.stringify({ status: "PASS", screenshots: ["home-dark.png", "new-session-dark.png", "new-session-light.png", "conversation-dark.png", "approval-dark.png", "approval-light.png", "conversation-light.png", "home-light.png"].map((name) => join(reportDir, name)), workspace, sessionId: session.id }));
-} finally { cdp?.close(); await terminate(chrome); await terminate(server); await rm(directory, { recursive: true, force: true }); }
+  const pairing = await evaluate(cdp, "fetch('/api/auth/pairing', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(async response => ({status:response.status, body:await response.json()}))");
+  if (pairing.status !== 200 || !pairing.body?.pairingCode) throw new Error(`additional pairing failed: ${JSON.stringify(pairing)}`);
+  chromeSecond = spawn(chromium, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${secondDebugPort}`, `--user-data-dir=${join(directory, "profile-second")}`, "about:blank"], { stdio: "ignore" });
+  const secondTarget = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${secondDebugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "second Chromium target");
+  cdpSecond = new Cdp(secondTarget.webSocketDebuggerUrl); await cdpSecond.connect(); await cdpSecond.command("Network.enable"); await cdpSecond.command("Page.enable"); await cdpSecond.command("Runtime.enable"); await cdpSecond.command("Page.navigate", { url: base });
+  await waitFor(() => evaluate(cdpSecond, "Boolean(document.querySelector('.pair-screen'))"), "second device pairing screen");
+  const secondCode = JSON.stringify(String(pairing.body.pairingCode));
+  await evaluate(cdpSecond, `(async () => { const input=document.querySelector('#pair-code'); if(!input)return false; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set; setter.call(input,${secondCode}); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); await new Promise(resolve=>setTimeout(resolve,50)); input.form?.requestSubmit(); return true; })()`);
+  await waitFor(() => evaluate(cdpSecond, "Boolean(document.querySelector('.app-shell'))"), "second authenticated frontend");
+  const secondAgents = await evaluate(cdpSecond, "fetch('/api/v2/agents').then(async response => ({status:response.status, body:await response.json()}))");
+  if (secondAgents.status !== 200) throw new Error(`second device agent access failed: ${JSON.stringify(secondAgents)}`);
+  await cdpSecond.command("Page.reload", { ignoreCache: true }); await waitFor(() => evaluate(cdpSecond, "Boolean(document.querySelector('.app-shell'))"), "second device refresh authentication");
+  const otherDevice = await evaluate(cdp, "fetch('/api/auth/devices').then(response=>response.json()).then(data=>data.devices.find(device=>!device.current))");
+  if (!otherDevice?.id) throw new Error("second device was not listed");
+  const revoked = await evaluate(cdp, `fetch('/api/auth/devices/${otherDevice.id}', {method:'DELETE'}).then(async response => ({status:response.status, body:await response.json()}))`);
+  if (revoked.status !== 200) throw new Error(`second device revoke failed: ${JSON.stringify(revoked)}`);
+  await evaluate(cdpSecond, "document.querySelector('.new-session-button')?.click(); true");
+  await waitFor(() => evaluate(cdpSecond, "Boolean(document.querySelector('.pair-screen'))"), "revoked second device returns to pairing");
+  const firstAfterRevoke = await evaluate(cdp, "fetch('/api/v2/agents').then(response=>response.status)");
+  if (firstAfterRevoke !== 200) throw new Error(`first device lost access after second revoke: ${firstAfterRevoke}`);
+  console.log(JSON.stringify({ status: "PASS", multiDevice: "first and second device pair/refresh/revoke isolation verified", screenshots: ["home-dark.png", "new-session-dark.png", "new-session-light.png", "conversation-dark.png", "approval-dark.png", "approval-light.png", "conversation-light.png", "home-light.png"].map((name) => join(reportDir, name)), workspace, sessionId: session.id }));
+} finally { cdpSecond?.close(); cdp?.close(); await terminate(chromeSecond); await terminate(chrome); await terminate(server); await rm(directory, { recursive: true, force: true }); }

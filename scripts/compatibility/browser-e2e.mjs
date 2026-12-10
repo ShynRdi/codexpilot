@@ -129,13 +129,14 @@ async function main() {
     }, "pairing code");
     const jar = join(tmp, "cookies.txt");
     exec("curl", ["--fail", "--silent", "--show-error", "-c", jar, "-H", `Origin: ${base}`, "-H", "Content-Type: application/json", "-d", JSON.stringify({ code, deviceName: "packaged-browser" }), `${base}/api/auth/pair`]);
-    const cookie = (await readFile(jar, "utf8")).split("\n").find((line) => line.includes("\tcp_auth\t"))?.split("\t").at(-1);
-    if (!cookie) fail("disposable browser cookie was not created");
+    const cookieFields = (await readFile(jar, "utf8")).split("\n").find((line) => !line.startsWith("#") && line.trim())?.split("\t");
+    const cookieName = cookieFields?.[5]; const cookie = cookieFields?.[6];
+    if (!cookieName || !cookie) fail("disposable browser cookie was not created");
     chrome = spawn("/usr/bin/chromium", ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore"] });
     const target = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "Chromium CDP target", 45_000);
     cdp = new Cdp(target.webSocketDebuggerUrl); await cdp.connect();
     await cdp.command("Network.enable"); await cdp.command("Page.enable"); await cdp.command("Runtime.enable");
-    await cdp.command("Network.setCookie", { name: "cp_auth", value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" });
+    await cdp.command("Network.setCookie", { name: cookieName, value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" });
     await cdp.command("Page.navigate", { url: base });
     const evaluate = async (expression) => { const result = await cdp.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "browser evaluation failed"); return result.result?.value; };
     const click = async (text) => evaluate(`(() => { const node = [...document.querySelectorAll('button,a')].find((item) => item.textContent?.trim().includes(${JSON.stringify(text)})); if (!node) return false; node.click(); return true; })()`);

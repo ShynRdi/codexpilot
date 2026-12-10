@@ -61,7 +61,7 @@ import { UnifiedConversation } from "./components/UnifiedConversation";
 import { AgentPicker } from "./components/AgentPicker";
 import { useUnifiedSessions } from "./hooks/useUnifiedSessions";
 import { sessionKey, SessionRef } from "./lib/sessionTypes";
-import { decodeApiError, errorMessage, isOptionalProviderUnavailable } from "./lib/apiError";
+import { decodeApiError, errorMessage, isOptionalProviderUnavailable, notifyAuthenticationLoss } from "./lib/apiError";
 
 type Json = Record<string, any>;
 type StatusKind = "idle" | "running" | "approval" | "error" | "disconnected" | "unknown";
@@ -82,7 +82,7 @@ const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw decodeApiError(response.status, payload);
+  if (!response.ok) { notifyAuthenticationLoss(response.status); throw decodeApiError(response.status, payload); }
   return payload as T;
 };
 
@@ -145,6 +145,7 @@ function useSessions(authorized: boolean) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [optionalUnavailable, setOptionalUnavailable] = useState(false);
+  useEffect(() => { if (!authorized) { setGroups({}); setError(""); setOptionalUnavailable(false); setLoading(false); } }, [authorized]);
   const refresh = useCallback(async () => {
     if (!authorized) return;
     setLoading(true);
@@ -174,7 +175,20 @@ function App() {
   const [unifiedSelected, setUnifiedSelected] = useState<SessionRef | null>(null);
   const selected = sessionData.rows.find((row) => String(row.thread.id) === selectedId);
 
-  useEffect(() => { api<{ paired: boolean }>("/auth/state").then((data) => setPaired(data.paired)).catch(() => setPaired(false)); }, []);
+  useEffect(() => {
+    const handleAuthenticationLoss = () => {
+      setPaired(false);
+      setPairError("This device is no longer authenticated. Pair it again to continue.");
+      setSelectedId("");
+      setUnifiedSelected(null);
+      setTab("home");
+    };
+    window.addEventListener("codexpilot:authentication-lost", handleAuthenticationLoss);
+    void api<{ paired: boolean }>("/auth/state")
+      .then((data) => { setPaired(data.paired); if (data.paired) setPairError(""); })
+      .catch(() => { setPairError("Could not verify this device’s authentication."); setPaired(false); });
+    return () => window.removeEventListener("codexpilot:authentication-lost", handleAuthenticationLoss);
+  }, []);
   useEffect(() => { if (!authorized) return; api<CapabilityResponse>("/capabilities").then((data) => { if (data.commands?.length) setCommands(data.commands); }).catch(() => undefined); }, [authorized]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("codexpilot-theme", theme); }, [theme]);
   useEffect(() => { const handler = (event: Event) => { const id = (event as CustomEvent<string>).detail; if (id) { setSelectedId(id); setTab("conversation"); } }; window.addEventListener("codexpilot:open-session", handler); return () => window.removeEventListener("codexpilot:open-session", handler); }, []);
@@ -186,7 +200,17 @@ function App() {
 
   const openSession = (id: string) => { setUnifiedSelected(null); setSelectedId(id); setTab("conversation"); };
   const openUnifiedSession = (session: SessionRef) => { setUnifiedSelected(session); setTab("conversation"); };
-  const pair = async (code: string) => { try { await api("/auth/pair", { method: "POST", body: JSON.stringify({ code }) }); setPaired(true); setPairError(""); } catch (caught) { setPairError(caught instanceof Error ? caught.message : "Pairing failed"); } };
+  const pair = async (code: string) => {
+    try {
+      await api("/auth/pair", { method: "POST", body: JSON.stringify({ code }) });
+      const state = await api<{ paired: boolean }>("/auth/state");
+      if (!state.paired) throw new Error("Pairing was not confirmed by the service.");
+      setPaired(true);
+      setPairError("");
+    } catch (caught) {
+      setPairError(caught instanceof Error ? caught.message : "Pairing failed");
+    }
+  };
   const revoke = async () => { if (!window.confirm("Revoke this device pairing? You will need a new local pairing code to connect again.")) return; try { await api("/auth/revoke", { method: "POST" }); setPaired(false); setToast("Device revoked. Pair again from the service code."); } catch (caught) { setToast(caught instanceof Error ? caught.message : "Could not revoke device"); } };
 
   if (paired === null) return <Splash />;

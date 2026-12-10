@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { notifyAuthenticationLoss } from "../lib/apiError";
 
 type Provider = {
   provider?: {
@@ -25,7 +26,7 @@ export function AgentPicker({ value, onChange }: { value: string; onChange: (ins
     void fetch("/api/v2/agents", { credentials: "include", signal: controller.signal })
       .then(async (response) => {
         const data = await response.json().catch(() => ({})) as AgentResponse;
-        if (!response.ok) throw new Error("Agent catalog is unavailable");
+        if (!response.ok) { notifyAuthenticationLoss(response.status); throw new Error(response.status === 401 ? "Authentication required" : "Agent catalog is unavailable"); }
         setAgents(Array.isArray(data.runtime?.providers) ? data.runtime.providers : []);
         setError("");
       })

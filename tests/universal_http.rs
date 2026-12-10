@@ -342,3 +342,177 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
     let _ = fs::remove_dir_all(&directory);
     result
 }
+
+#[tokio::test]
+async fn multi_device_auth_and_installation_cookies_are_isolated() -> Result<()> {
+    let directory = temporary_directory()?;
+    let config_a = directory.join("config-a.json");
+    let workspace_a = directory.join("workspace-a");
+    let web_a = directory.join("web-a");
+    fs::create_dir(&workspace_a)?;
+    fs::create_dir(&web_a)?;
+    fs::write(
+        web_a.join("index.html"),
+        "<!doctype html><title>fixture</title>",
+    )?;
+    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_acp_fixture_agent"));
+    fixture_config(&config_a, &fixture, &workspace_a)?;
+    let port_a = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let base_a = format!("http://127.0.0.1:{port_a}");
+    let client_a = reqwest::Client::new();
+    let mut server_a = spawn_server(&config_a, &format!("127.0.0.1:{port_a}"), &web_a)?;
+    let result = async {
+        wait_for_health(&client_a, &base_a).await?;
+        let unauthenticated = client_a
+            .get(format!("{base_a}/api/auth/state"))
+            .send()
+            .await?;
+        let state: Value = serde_json::from_slice(&unauthenticated.bytes().await?)?;
+        assert_eq!(state["paired"], false);
+        assert_eq!(state["hostHasDevices"], false);
+
+        let first_code = local_pairing_code(&config_a).await?;
+        let first = client_a
+            .post(format!("{base_a}/api/auth/pair"))
+            .header(ORIGIN, &base_a)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(
+                &json!({"code": first_code, "deviceName": "first"}),
+            )?)
+            .send()
+            .await?;
+        let first_cookie = cookie_from(&first)?;
+        assert!(first.status().is_success());
+        assert!(first_cookie.starts_with("cp_auth_"));
+
+        let second_state = client_a
+            .get(format!("{base_a}/api/auth/state"))
+            .send()
+            .await?;
+        let second_state: Value = serde_json::from_slice(&second_state.bytes().await?)?;
+        assert_eq!(second_state["paired"], false);
+        assert_eq!(second_state["hostHasDevices"], true);
+
+        let pairing = client_a
+            .post(format!("{base_a}/api/auth/pairing"))
+            .header(COOKIE, &first_cookie)
+            .header(ORIGIN, &base_a)
+            .header(CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await?;
+        assert_eq!(pairing.status(), reqwest::StatusCode::OK);
+        let pairing: Value = serde_json::from_slice(&pairing.bytes().await?)?;
+        let second = client_a
+            .post(format!("{base_a}/api/auth/pair"))
+            .header(ORIGIN, &base_a)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({
+                "code": pairing["pairingCode"],
+                "deviceName": "second"
+            }))?)
+            .send()
+            .await?;
+        let second_cookie = cookie_from(&second)?;
+        assert!(second.status().is_success());
+        assert_eq!(
+            first_cookie.split('=').next(),
+            second_cookie.split('=').next()
+        );
+        assert_ne!(first_cookie, second_cookie);
+
+        for cookie in [&first_cookie, &second_cookie] {
+            let agents = client_a
+                .get(format!("{base_a}/api/v2/agents"))
+                .header(COOKIE, cookie.as_str())
+                .send()
+                .await?;
+            assert_eq!(agents.status(), reqwest::StatusCode::OK);
+        }
+
+        let devices = client_a
+            .get(format!("{base_a}/api/auth/devices"))
+            .header(COOKIE, &first_cookie)
+            .send()
+            .await?;
+        let devices: Value = serde_json::from_slice(&devices.bytes().await?)?;
+        let second_id = devices["devices"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == "second"))
+            .and_then(|item| item["id"].as_str())
+            .context("second device id")?;
+        let revoked = client_a
+            .delete(format!("{base_a}/api/auth/devices/{second_id}"))
+            .header(COOKIE, &first_cookie)
+            .header(ORIGIN, &base_a)
+            .send()
+            .await?;
+        assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+        let second_after_revoke = client_a
+            .get(format!("{base_a}/api/v2/agents"))
+            .header(COOKIE, &second_cookie)
+            .send()
+            .await?;
+        assert_eq!(
+            second_after_revoke.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let first_after_revoke = client_a
+            .get(format!("{base_a}/api/v2/agents"))
+            .header(COOKIE, &first_cookie)
+            .send()
+            .await?;
+        assert_eq!(first_after_revoke.status(), reqwest::StatusCode::OK);
+
+        let directory_b = directory.join("installation-b");
+        fs::create_dir(&directory_b)?;
+        let config_b = directory_b.join("config.json");
+        let workspace_b = directory_b.join("workspace");
+        let web_b = directory_b.join("web");
+        fs::create_dir(&workspace_b)?;
+        fs::create_dir(&web_b)?;
+        fs::write(
+            web_b.join("index.html"),
+            "<!doctype html><title>fixture</title>",
+        )?;
+        fixture_config(&config_b, &fixture, &workspace_b)?;
+        let port_b = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let base_b = format!("http://127.0.0.1:{port_b}");
+        let mut server_b = spawn_server(&config_b, &format!("127.0.0.1:{port_b}"), &web_b)?;
+        wait_for_health(&client_a, &base_b).await?;
+        let code_b = local_pairing_code(&config_b).await?;
+        let paired_b = client_a
+            .post(format!("{base_b}/api/auth/pair"))
+            .header(ORIGIN, &base_b)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(
+                &json!({"code": code_b, "deviceName": "installation-b"}),
+            )?)
+            .send()
+            .await?;
+        let cookie_b = cookie_from(&paired_b)?;
+        assert!(paired_b.status().is_success());
+        assert_ne!(first_cookie.split('=').next(), cookie_b.split('=').next());
+        let cross_installation = client_a
+            .get(format!("{base_b}/api/v2/agents"))
+            .header(COOKIE, &first_cookie)
+            .send()
+            .await?;
+        assert_eq!(
+            cross_installation.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let _ = server_b.kill();
+        let _ = server_b.wait();
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let _ = server_a.kill();
+    let _ = server_a.wait();
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
