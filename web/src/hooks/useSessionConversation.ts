@@ -28,6 +28,15 @@ type Action =
 
 function payload(event: ConversationEvent): Json { return event.payload || {}; }
 function stringValue(value: unknown): string { return typeof value === "string" || typeof value === "number" ? String(value) : ""; }
+function eventError(event: ConversationEvent): string {
+  const body = payload(event);
+  const code = stringValue(body.code);
+  const message = stringValue(body.message) || "The provider could not complete this turn.";
+  const retryAfter = typeof body.retryAfterSeconds === "number" ? ` Retry after ${body.retryAfterSeconds} seconds.` : "";
+  if (code === "AUTHENTICATION_REQUIRED") return `${message} Authenticate with the provider, then resume this session.`;
+  if (code === "RATE_LIMITED") return `${message}${retryAfter} CodexPilot will not retry automatically.`;
+  return `${message}${retryAfter}`;
+}
 function messageFromEvent(event: ConversationEvent): ConversationMessage | null {
   const body = payload(event);
   const raw = body.message && typeof body.message === "object" ? body.message as Json : body;
@@ -78,7 +87,18 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
   if (event.kind === "permission.requested") { const permission = permissionFromEvent(event); if (!permission) return next; const toolCall = permission.toolCall && typeof permission.toolCall === "object" ? permission.toolCall as Json : {}; const toolId = stringValue(toolCall.toolCallId ?? toolCall.id); const existingTool = toolId ? next.toolActivity[toolId] : undefined; const tool = toolId ? { id: toolId, title: stringValue(toolCall.title ?? toolCall.name) || existingTool?.title || "Tool activity", state: "started" as const, detail: stringValue(toolCall.description) || existingTool?.detail, payload: toolCall } : undefined; return { ...next, pendingPermissions: { ...next.pendingPermissions, [permission.id]: permission }, activeTurnId: stringValue(permission.turnId ?? event.turnId) || next.activeTurnId, toolActivity: tool ? { ...next.toolActivity, [tool.id]: existingTool ? { ...existingTool, ...tool } : tool } : next.toolActivity, toolOrder: tool && !existingTool ? [...next.toolOrder, tool.id] : next.toolOrder }; }
   if (event.kind === "permission.resolved") { const id = stringValue(payload(event).permissionId ?? payload(event).id); const current = next.pendingPermissions[id]; return current ? { ...next, pendingPermissions: { ...next.pendingPermissions, [id]: { ...current, state: "resolved" } } } : next; }
   if (event.kind === "turn.started" || event.kind === "turn.cancelling") return { ...next, activeTurnId: stringValue(event.turnId) || next.activeTurnId, activeTurn: payload(event) };
-  if (terminalTurns.has(event.kind)) return { ...next, activeTurnId: "", activeTurn: undefined, submission: "idle" };
+  if (terminalTurns.has(event.kind)) {
+    const finished = { ...(next.activeTurn || {}), ...(payload(event)), state: event.kind.slice("turn.".length) };
+    return {
+      ...next,
+      activeTurnId: "",
+      activeTurn: undefined,
+      latestTurn: finished,
+      submission: "idle",
+      error: event.kind === "turn.failed" || event.kind === "turn.unknown" ? eventError(event) : next.error,
+      notice: event.kind === "turn.cancelled" ? "Turn cancelled by the operator." : next.notice,
+    };
+  }
   if (event.kind === "session.updated") return { ...next, sessionState: stringValue(payload(event).state) || next.sessionState, resumeAvailable: stringValue(payload(event).state) === "disconnected" };
   if (event.kind === "connection.changed") { const stateValue = stringValue(payload(event).state); return { ...next, connection: stateValue === "connected" ? "connected" : stateValue === "reconnecting" ? "reconnecting" : "disconnected" }; }
   return next;
@@ -92,7 +112,9 @@ function reducer(state: ConversationState, action: Action): ConversationState {
       action.snapshot.messages.forEach((message) => { if (!byId[message.id]) order.push(message.id); byId[message.id] = message; });
       const permissions: Record<string, PendingPermission> = {}; action.snapshot.pendingPermissions.forEach((permission) => { permissions[permission.id] = permission; });
       const activeTurn = action.snapshot.activeTurn || undefined;
-      return { ...state, messageById: byId, messageOrder: order, activeTurn, activeTurnId: stringValue(activeTurn?.id ?? activeTurn?.turnId), pendingPermissions: permissions, capabilities: action.snapshot.capabilities, lastSequence: action.snapshot.lastEventSequence, connection: "connecting", loading: false, error: "", notice: "", resumeAvailable: action.snapshot.session?.state === "disconnected" || action.snapshot.session?.state === "stored", sessionState: stringValue(action.snapshot.session?.state), pagination: { ...state.pagination, hasOlder: action.snapshot.hasOlder, cursor: action.snapshot.olderCursor || undefined } };
+      const sessionState = stringValue(action.snapshot.session?.state);
+      const runtimeAvailable = action.snapshot.runtimeAvailable !== false;
+      return { ...state, messageById: byId, messageOrder: order, activeTurn, activeTurnId: stringValue(activeTurn?.id ?? activeTurn?.turnId), latestTurn: action.snapshot.latestTurn || undefined, pendingPermissions: permissions, capabilities: action.snapshot.capabilities, lastSequence: action.snapshot.lastEventSequence, connection: runtimeAvailable ? "connecting" : "unavailable", loading: false, error: "", notice: "", runtimeAvailable, resumeAvailable: !runtimeAvailable || sessionState === "disconnected" || sessionState === "stored", sessionState, pagination: { ...state.pagination, hasOlder: action.snapshot.hasOlder, cursor: action.snapshot.olderCursor || undefined } };
     }
     case "older-start": return { ...state, pagination: { ...state.pagination, loadingOlder: true } };
     case "older": { const byId = { ...state.messageById }; const ids = action.messages.filter((message) => !byId[message.id]).map((message) => { byId[message.id] = message; return message.id; }); return { ...state, messageById: byId, messageOrder: [...ids, ...state.messageOrder], pagination: { cursor: action.cursor, hasOlder: action.hasOlder, loadingOlder: false } }; }
@@ -143,8 +165,7 @@ export function useSessionConversation(ref: SessionRef | null) {
       const promise = controller.load(abort.signal).then((snapshot) => { if (!disposed) { latestSequence = snapshot.lastEventSequence; dispatch({ type: "snapshot", snapshot }); ready = true; buffered.sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)).forEach(accept); buffered = []; } }).catch((error: unknown) => { if (!disposed && (error as Error).name !== "AbortError") dispatch({ type: "error", message: error instanceof Error ? error.message : "Conversation unavailable" }); }).finally(() => { reloadRef.current = null; });
       reloadRef.current = promise; return promise;
     };
-    connect(0);
-    void reloadSnapshot().then(() => { if (!disposed && ready) { streamStop.current?.(); connect(latestSequence); } });
+    void reloadSnapshot().then(() => { if (!disposed && ready && currentGeneration === generation.current) connect(latestSequence); });
     return () => { disposed = true; abort.abort(); streamStop.current?.(); streamStop.current = null; if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current); };
     // The stable key is intentional: periodic catalog refreshes must not rebuild this conversation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -156,7 +177,7 @@ export function useSessionConversation(ref: SessionRef | null) {
     try { const result = await controller.send(text); const body = result as Json; const turnId = stringValue(body.turnId ?? body.id); const clientRequestId = stringValue(body.clientRequestId); const messageId = stringValue(body.userMessageId ?? body.messageId); dispatch({ type: "accepted", turnId, message: messageId ? { id: messageId, role: "user", text, state: "complete", clientRequestId } : undefined }); return result; }
     catch (error: unknown) { dispatch({ type: "submission", value: "idle" }); dispatch({ type: "error", message: error instanceof Error ? error.message : "Prompt rejected" }); throw error; }
   }, [controller, state.submission]);
-  const cancel = useCallback(async (turnId = state.activeTurnId) => { if (!controller || !turnId || state.capabilities.cancellation === false) return; await controller.cancel(turnId); }, [controller, state.activeTurnId, state.capabilities]);
+  const cancel = useCallback(async (turnId = state.activeTurnId) => { if (!controller || !turnId || state.capabilities.cancellation === false) return; try { await controller.cancel(turnId); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Cancellation could not be requested" }); throw error; } }, [controller, state.activeTurnId, state.capabilities]);
   const resume = useCallback(async () => { if (!controller) return; try { await controller.resume(); const snapshot = await controller.load(); dispatch({ type: "snapshot", snapshot }); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Resume is unavailable" }); throw error; } }, [controller]);
   const loadOlderMessages = useCallback(async () => { if (!controller || state.pagination.loadingOlder || !state.pagination.hasOlder) return; dispatch({ type: "older-start" }); try { const page = await controller.loadOlderMessages(state.pagination.cursor); dispatch({ type: "older", messages: page.messages, cursor: page.cursor, hasOlder: page.hasOlder }); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Older messages unavailable" }); dispatch({ type: "older", messages: [], cursor: state.pagination.cursor, hasOlder: true }); } }, [controller, state.pagination]);
   const respondPermission = useCallback(async (permissionId: string, optionId?: string, cancelDecision = false) => { if (!controller) return; dispatch({ type: "permission", id: permissionId, value: { state: "submitting", error: undefined } }); try { await controller.respondPermission(permissionId, optionId, cancelDecision); dispatch({ type: "permission", id: permissionId, value: { state: "resolved" } }); } catch (error: unknown) { dispatch({ type: "permission-error", id: permissionId, message: error instanceof Error ? error.message : "Permission decision failed" }); } }, [controller]);

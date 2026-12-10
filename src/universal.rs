@@ -326,6 +326,7 @@ impl UniversalStore {
             return Ok(None);
         };
         let active_turn = active_turn_query(&transaction, session_id)?;
+        let latest_turn = latest_turn_query(&transaction, session_id)?;
         let permissions = permissions_query(&transaction, session_id)?;
         let messages = message_page_query(&transaction, session_id, None, Some(i64::MAX), limit)?;
         let last_event_sequence: i64 = transaction
@@ -340,12 +341,75 @@ impl UniversalStore {
         Ok(Some(serde_json::json!({
             "session": session,
             "activeTurn": active_turn,
+            "latestTurn": latest_turn,
             "messages": messages.items,
             "olderCursor": messages.older_cursor,
             "hasOlder": messages.has_older,
             "pendingPermissions": permissions,
             "lastEventSequence": last_event_sequence
         })))
+    }
+
+    /// A managed ACP child is intentionally not restored implicitly after a
+    /// process restart. Reconcile durable state before the HTTP server starts
+    /// serving snapshots so the browser cannot mistake an old `idle` state for
+    /// a live runtime. Active work is uncertain, and pending permissions fail
+    /// closed while remaining durable for audit/history inspection.
+    pub fn reconcile_after_restart(&self) -> Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let transaction = connection.unchecked_transaction()?;
+        let managed_sessions = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM sessions WHERE instance_id <> 'local-daemon' AND state NOT IN ('closed','archived','disconnected','stored')",
+            )?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let uncertain_turns = {
+            let mut statement = transaction.prepare(
+                "SELECT id,session_id FROM turns WHERE state IN ('queued','running','awaiting_permission','cancelling')",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let current = now();
+        for (turn_id, session_id) in &uncertain_turns {
+            transaction.execute(
+                "UPDATE turns SET state='unknown_outcome',finished_at=?1 WHERE id=?2 AND session_id=?3 AND state IN ('queued','running','awaiting_permission','cancelling')",
+                params![current, turn_id, session_id],
+            )?;
+            let sequence = next_event_sequence(&transaction, session_id)?;
+            transaction.execute(
+                "INSERT INTO session_events(session_id,sequence,turn_id,kind,payload_json,created_at) VALUES(?1,?2,?3,'turn.unknown',?4,?5)",
+                params![session_id, sequence, turn_id, serde_json::to_string(&serde_json::json!({"reason":"server_restart","state":"unknown_outcome"}))?, current],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE pending_permissions SET state='expired' WHERE state='pending'",
+            [],
+        )?;
+        for session_id in &managed_sessions {
+            transaction.execute(
+                "UPDATE sessions SET state='disconnected',updated_at=?1 WHERE id=?2 AND state NOT IN ('closed','archived','disconnected','stored')",
+                params![current, session_id],
+            )?;
+            let sequence = next_event_sequence(&transaction, session_id)?;
+            transaction.execute(
+                "INSERT INTO session_events(session_id,sequence,kind,payload_json,created_at) VALUES(?1,?2,'session.updated',?3,?4)",
+                params![session_id, sequence, serde_json::to_string(&serde_json::json!({"state":"disconnected","reason":"server_restart"}))?, current],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn update_session_state(&self, id: &str, state: &str) -> Result<bool> {
@@ -675,6 +739,18 @@ impl UniversalStore {
         Ok(changed == 1)
     }
 
+    pub fn transition_turn_to_cancelling(&self, session_id: &str, turn_id: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        let changed = connection.execute(
+            "UPDATE turns SET state='cancelling' WHERE id=?1 AND session_id=?2 AND state IN ('queued','running','awaiting_permission')",
+            params![turn_id, session_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn add_permission(&self, input: PermissionInput<'_>) -> Result<Value> {
         let id = opaque_id()?;
         let connection = self
@@ -729,6 +805,28 @@ impl UniversalStore {
         }
         transaction.commit()?;
         Ok(row)
+    }
+
+    pub fn resolve_permission(&self, session_id: &str, permission_id: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        Ok(connection.execute(
+            "UPDATE pending_permissions SET state='resolved' WHERE id=?1 AND session_id=?2 AND state='consumed'",
+            params![permission_id, session_id],
+        )? == 1)
+    }
+
+    pub fn mark_permission_unknown(&self, session_id: &str, permission_id: &str) -> Result<bool> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("universal store unavailable"))?;
+        Ok(connection.execute(
+            "UPDATE pending_permissions SET state='unknown' WHERE id=?1 AND session_id=?2 AND state='consumed'",
+            params![permission_id, session_id],
+        )? == 1)
     }
 
     pub fn permission(
@@ -888,6 +986,17 @@ fn active_turn_query(connection: &Connection, session_id: &str) -> Result<Option
     connection
         .query_row(
             "SELECT id,session_id,client_request_id,state,started_at,finished_at,native_turn_id FROM turns WHERE session_id=?1 AND state IN ('queued','running','awaiting_permission','cancelling')",
+            params![session_id],
+            turn_value,
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+fn latest_turn_query(connection: &Connection, session_id: &str) -> Result<Option<Value>> {
+    connection
+        .query_row(
+            "SELECT id,session_id,client_request_id,state,started_at,finished_at,native_turn_id FROM turns WHERE session_id=?1 ORDER BY started_at DESC,rowid DESC LIMIT 1",
             params![session_id],
             turn_value,
         )

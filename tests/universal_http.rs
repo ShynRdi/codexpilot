@@ -11,11 +11,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     time::{sleep, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, WebSocketStream};
 
 fn temporary_directory() -> Result<PathBuf> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -112,6 +112,90 @@ fn cookie_from(response: &reqwest::Response) -> Result<String> {
 
 fn event_kind(value: &Value) -> Option<&str> {
     value.get("kind").and_then(Value::as_str)
+}
+
+async fn next_event<S>(socket: &mut WebSocketStream<S>) -> Result<Value>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let message = timeout(Duration::from_secs(10), socket.next())
+            .await?
+            .context("universal WebSocket closed")??;
+        if let Ok(text) = message.to_text() {
+            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                return Ok(value);
+            }
+        }
+    }
+}
+
+async fn prompt_and_reject<S>(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    session_id: &str,
+    socket: &mut WebSocketStream<S>,
+    request_id: &str,
+    text: &str,
+) -> Result<Value>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let response = client
+        .post(format!("{base}/api/v2/sessions/{session_id}/turns"))
+        .header(COOKIE, cookie)
+        .header(ORIGIN, base)
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&json!({
+            "clientRequestId": request_id,
+            "text": text,
+            "attachments": []
+        }))?)
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let turn: Value = serde_json::from_slice(&response.bytes().await?)?;
+    let mut permission_decided = false;
+    loop {
+        let event = next_event(socket).await?;
+        match event_kind(&event) {
+            Some("permission.requested") if !permission_decided => {
+                let permissions = client
+                    .get(format!("{base}/api/v2/sessions/{session_id}/permissions"))
+                    .header(COOKIE, cookie)
+                    .send()
+                    .await?;
+                let permissions: Value = serde_json::from_slice(&permissions.bytes().await?)?;
+                let permission_id = permissions["items"][0]["id"].as_str();
+                let permission_id = permissions["items"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|item| item["state"] == "pending"))
+                    .and_then(|item| item["id"].as_str())
+                    .or(permission_id)
+                    .context("fixture permission id")?;
+                let decision = client
+                    .post(format!(
+                        "{base}/api/v2/sessions/{session_id}/permissions/{permission_id}"
+                    ))
+                    .header(COOKIE, cookie)
+                    .header(ORIGIN, base)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(br#"{"optionId":"reject"}"#.to_vec())
+                    .send()
+                    .await?;
+                assert_eq!(decision.status(), reqwest::StatusCode::OK);
+                permission_decided = true;
+            }
+            Some("turn.completed")
+            | Some("turn.failed")
+            | Some("turn.cancelled")
+            | Some("turn.unknown") => {
+                return Ok(turn);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test]
@@ -513,6 +597,226 @@ async fn multi_device_auth_and_installation_cookies_are_isolated() -> Result<()>
     .await;
     let _ = server_a.kill();
     let _ = server_a.wait();
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
+
+#[tokio::test]
+async fn conversation_lifecycle_cancellation_errors_and_restart_recovery() -> Result<()> {
+    let directory = temporary_directory()?;
+    let config = directory.join("config.json");
+    let workspace = directory.join("workspace");
+    let web_dir = directory.join("web");
+    fs::create_dir(&workspace)?;
+    fs::create_dir(&web_dir)?;
+    fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><title>fixture</title>",
+    )?;
+    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_acp_fixture_agent"));
+    fixture_config(&config, &fixture, &workspace)?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let mut server = spawn_server(&config, &format!("127.0.0.1:{port}"), &web_dir)?;
+    let result = async {
+        wait_for_health(&client, &base).await?;
+        let code = local_pairing_code(&config).await?;
+        let paired = client
+            .post(format!("{base}/api/auth/pair"))
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"code":code,"deviceName":"conversation-lifecycle"}))?)
+            .send()
+            .await?;
+        let cookie = cookie_from(&paired)?;
+        assert!(paired.status().is_success());
+
+        let created = client
+            .post(format!("{base}/api/v2/sessions"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({
+                "instanceId":"fixture-acp",
+                "workspace":workspace,
+                "clientRequestId":"lifecycle-create"
+            }))?)
+            .send()
+            .await?;
+        assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+        let session: Value = serde_json::from_slice(&created.bytes().await?)?;
+        let session_id = session["id"].as_str().context("lifecycle session id")?.to_owned();
+
+        let ws_url = format!("ws://127.0.0.1:{port}/api/v2/sessions/{session_id}/events");
+        let mut request = ws_url.into_client_request()?;
+        request.headers_mut().insert(COOKIE, HeaderValue::from_str(&cookie)?);
+        request.headers_mut().insert(ORIGIN, HeaderValue::from_str(&base)?);
+        let (mut socket, _) = connect_async(request).await?;
+        prompt_and_reject(
+            &client,
+            &base,
+            &cookie,
+            &session_id,
+            &mut socket,
+            "lifecycle-first",
+            "first lifecycle prompt",
+        )
+        .await?;
+
+        let long_response = client
+            .post(format!("{base}/api/v2/sessions/{session_id}/turns"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"clientRequestId":"lifecycle-long","text":"long-running","attachments":[]}))?)
+            .send()
+            .await?;
+        assert_eq!(long_response.status(), reqwest::StatusCode::ACCEPTED);
+        let long_turn: Value = serde_json::from_slice(&long_response.bytes().await?)?;
+        let long_turn_id = long_turn["id"].as_str().context("long turn id")?.to_owned();
+        let active = client
+            .get(format!("{base}/api/v2/sessions/{session_id}/snapshot"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        let active: Value = serde_json::from_slice(&active.bytes().await?)?;
+        assert_eq!(active["activeTurn"]["id"], long_turn_id);
+        let cancelled = client
+            .post(format!("{base}/api/v2/sessions/{session_id}/turns/{long_turn_id}/cancel"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .send()
+            .await?;
+        assert_eq!(cancelled.status(), reqwest::StatusCode::OK);
+        let cancelled_body: Value = serde_json::from_slice(&cancelled.bytes().await?)?;
+        assert_eq!(cancelled_body["state"], "cancelling");
+        let mut saw_cancelled = false;
+        for _ in 0..8 {
+            if event_kind(&next_event(&mut socket).await?) == Some("turn.cancelled") {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "fixture did not reconcile the cancellation");
+
+        prompt_and_reject(
+            &client,
+            &base,
+            &cookie,
+            &session_id,
+            &mut socket,
+            "lifecycle-follow-up",
+            "follow-up after cancellation",
+        )
+        .await?;
+        let auth_turn = client
+            .post(format!("{base}/api/v2/sessions/{session_id}/turns"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"clientRequestId":"lifecycle-auth-error","text":"auth-error","attachments":[]}))?)
+            .send()
+            .await?;
+        assert_eq!(auth_turn.status(), reqwest::StatusCode::ACCEPTED);
+        let mut auth_error = None;
+        for _ in 0..6 {
+            let event = next_event(&mut socket).await?;
+            if event_kind(&event) == Some("turn.failed") {
+                auth_error = Some(event);
+                break;
+            }
+        }
+        assert_eq!(auth_error.as_ref().and_then(|event| event["payload"]["code"].as_str()), Some("AUTHENTICATION_REQUIRED"));
+
+        let rate_turn = client
+            .post(format!("{base}/api/v2/sessions/{session_id}/turns"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&json!({"clientRequestId":"lifecycle-rate-limit","text":"rate-limit","attachments":[]}))?)
+            .send()
+            .await?;
+        assert_eq!(rate_turn.status(), reqwest::StatusCode::ACCEPTED);
+        let mut rate_error = None;
+        for _ in 0..6 {
+            let event = next_event(&mut socket).await?;
+            if event_kind(&event) == Some("turn.failed") {
+                rate_error = Some(event);
+                break;
+            }
+        }
+        assert_eq!(rate_error.as_ref().and_then(|event| event["payload"]["code"].as_str()), Some("RATE_LIMITED"));
+        assert_eq!(rate_error.as_ref().and_then(|event| event["payload"]["retryAfterSeconds"].as_i64()), Some(7));
+        let failed_snapshot = client
+            .get(format!("{base}/api/v2/sessions/{session_id}/snapshot"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        let failed_snapshot: Value = serde_json::from_slice(&failed_snapshot.bytes().await?)?;
+        assert_eq!(failed_snapshot["latestTurn"]["state"], "failed");
+        assert_eq!(failed_snapshot["capabilities"]["negotiated"]["sessionCapabilities"]["model"]["currentModel"], "fixture-model");
+
+        server.kill()?;
+        server.wait()?;
+        server = spawn_server(&config, &format!("127.0.0.1:{port}"), &web_dir)?;
+        wait_for_health(&client, &base).await?;
+        let recovered_snapshot = client
+            .get(format!("{base}/api/v2/sessions/{session_id}/snapshot"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        let recovered_snapshot: Value = serde_json::from_slice(&recovered_snapshot.bytes().await?)?;
+        assert_eq!(recovered_snapshot["session"]["state"], "disconnected");
+        assert_eq!(recovered_snapshot["runtimeAvailable"], false);
+        assert!(recovered_snapshot["messages"].as_array().is_some_and(|messages| messages.len() >= 6));
+        let resumed = client
+            .post(format!("{base}/api/v2/sessions/{session_id}/resume"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .send()
+            .await?;
+        assert_eq!(resumed.status(), reqwest::StatusCode::OK);
+        let resumed: Value = serde_json::from_slice(&resumed.bytes().await?)?;
+        assert_eq!(resumed["id"], session_id);
+        assert_eq!(resumed["nativeSessionId"], session["nativeSessionId"]);
+        let resumed_snapshot = client
+            .get(format!("{base}/api/v2/sessions/{session_id}/snapshot"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        let resumed_snapshot: Value = serde_json::from_slice(&resumed_snapshot.bytes().await?)?;
+        assert_eq!(resumed_snapshot["runtimeAvailable"], true);
+        assert_eq!(resumed_snapshot["session"]["state"], "idle");
+        let ws_url = format!("ws://127.0.0.1:{port}/api/v2/sessions/{session_id}/events");
+        let mut request = ws_url.into_client_request()?;
+        request.headers_mut().insert(COOKIE, HeaderValue::from_str(&cookie)?);
+        request.headers_mut().insert(ORIGIN, HeaderValue::from_str(&base)?);
+        let (mut resumed_socket, _) = connect_async(request).await?;
+        prompt_and_reject(
+            &client,
+            &base,
+            &cookie,
+            &session_id,
+            &mut resumed_socket,
+            "lifecycle-after-restart",
+            "follow-up after exact session resume",
+        )
+        .await?;
+        let listed = client
+            .get(format!("{base}/api/v2/sessions?limit=100"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await?;
+        let listed: Value = serde_json::from_slice(&listed.bytes().await?)?;
+        assert_eq!(listed["items"].as_array().map(Vec::len), Some(1));
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let _ = server.kill();
+    let _ = server.wait();
     let _ = fs::remove_dir_all(&directory);
     result
 }

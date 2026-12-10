@@ -37,21 +37,34 @@ export function ConnectionIndicator({ state }: { state: string }) {
 
 export function ConversationComposer({ draft, setDraft, disabled, activeTurn, onSubmit, onCancel, error }: { draft: string; setDraft: (value: string) => void; disabled: boolean; activeTurn: string; onSubmit: () => void; onCancel: () => void; error: string }) {
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } };
-  return <form className="composer-wrap" onSubmit={(event: FormEvent) => { event.preventDefault(); onSubmit(); }}><div className="composer"><textarea aria-label="Message agent" value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={keyDown} placeholder={activeTurn ? "A turn is running…" : "Message the agent"} rows={2} disabled={disabled && !activeTurn} /><div className="composer-foot"><span className="composer-hint">Enter to send · Shift+Enter for a new line</span><div>{activeTurn && <button className="stop-button" type="button" onClick={onCancel}><Square size={12} /> Cancel turn</button>}<button className="send-button" type="submit" disabled={!draft.trim() || disabled}>{disabled ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></div></div>{error && <p className="composer-error" role="alert"><AlertCircle size={13} /> {error}</p>}</form>;
+  return <form className="composer-wrap" onSubmit={(event: FormEvent) => { event.preventDefault(); onSubmit(); }}><div className="composer"><textarea aria-label="Message agent" value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={keyDown} placeholder={activeTurn ? "A turn is running…" : "Message the agent"} rows={2} disabled={disabled && !activeTurn} /><div className="composer-foot"><span className="composer-hint">Enter to send · Shift+Enter for a new line</span><div>{activeTurn && <button className="stop-button" type="button" aria-label={activeTurn === "cancelling" ? "Cancelling turn" : "Stop active turn"} onClick={onCancel} disabled={activeTurn === "cancelling"}><Square size={12} /> {activeTurn === "cancelling" ? "Cancelling…" : "Stop"}</button>}<button className="send-button" type="submit" disabled={!draft.trim() || disabled}>{disabled ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></div></div></div>{error && <p className="composer-error" role="alert"><AlertCircle size={13} /> {error}</p>}</form>;
 }
 
 function draftKey(session: SessionRef) { return `codexpilot-draft-v2:${location.origin}:${session.key}`; }
+function negotiatedModel(capabilities: Record<string, unknown>): string {
+  const negotiated = capabilities.negotiated && typeof capabilities.negotiated === "object" ? capabilities.negotiated as Record<string, unknown> : {};
+  const session = negotiated.sessionCapabilities && typeof negotiated.sessionCapabilities === "object" ? negotiated.sessionCapabilities as Record<string, unknown> : {};
+  const model = session.model ?? negotiated.model;
+  if (typeof model === "string") return model;
+  if (model && typeof model === "object") {
+    const value = model as Record<string, unknown>;
+    return String(value.currentModel ?? value.model ?? value.id ?? "");
+  }
+  return "";
+}
 
 export function UnifiedConversation({ session, onBack }: { session: SessionRef; onBack: () => void }) {
   const conversation = useSessionConversation(session);
-  const { messages, permissions, tools, connection, loading, error, notice, activeTurnId, capabilities, sessionState, pagination, submission } = conversation;
+  const { messages, permissions, tools, connection, loading, error, notice, activeTurnId, activeTurn, latestTurn, capabilities, sessionState, pagination, submission } = conversation;
   const [draft, setDraft] = useState(() => { try { return localStorage.getItem(draftKey(session)) || ""; } catch { return ""; } });
   const [nearBottom, setNearBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const firstRender = useRef(true);
   const historyAnchor = useRef<{ height: number; top: number } | null>(null);
   const previousCount = useRef(0);
-  const canCancel = capabilities.cancellation !== false && capabilities.cancellation !== "unsupported";
+  const cancellation = String(capabilities.cancellation || "").toLowerCase();
+  const canCancel = cancellation !== "false" && cancellation !== "unsupported" && cancellation !== "blocked";
+  const model = negotiatedModel(capabilities);
   const resumable = sessionState === "stored" || sessionState === "disconnected" || session.state === "stored" || session.state === "disconnected";
   const activePermissions = useMemo(() => permissions.filter((permission) => permission.state !== "resolved"), [permissions]);
 
@@ -62,10 +75,10 @@ export function UnifiedConversation({ session, onBack }: { session: SessionRef; 
   const resume = () => { void conversation.resume().catch(() => undefined); };
   return <section className="conversation-screen">
     <header className="conversation-header"><button className="back-button" type="button" onClick={onBack} aria-label="Back to sessions"><ArrowLeft size={18} /><span>Back</span></button><div className="conversation-title"><span>{session.title || session.displayName || session.providerId}</span><small>{session.workspace} · {sessionState || session.state || "stored"}</small></div><div className="conversation-actions"><ConnectionIndicator state={connection} /></div></header>
-    <div className="conversation-body"><div className="conversation-context"><div className="context-line"><span>{session.displayName || session.providerId}</span><span className="context-separator">·</span><span>{session.instanceId}</span></div>{resumable && <button className="secondary-button resume-button" type="button" onClick={resume}>Resume session</button>}</div>
-      {(error || notice) && <div className={`conversation-status ${error ? "error" : "notice"}`} role={error ? "alert" : "status"}>{error || notice}</div>}
+    <div className="conversation-body"><div className="conversation-context"><div className="context-line"><span>{session.displayName || session.providerId}</span><span className="context-separator">·</span><span>{session.instanceId}</span>{model && <><span className="context-separator">·</span><span>Model: {model}</span></>}</div>{resumable && <button className="secondary-button resume-button" type="button" onClick={resume}>Resume session</button>}</div>
+      {(error || notice || latestTurn?.state === "failed") && <div className={`conversation-status ${error || latestTurn?.state === "failed" ? "error" : "notice"}`} role={error || latestTurn?.state === "failed" ? "alert" : "status"}>{error || (latestTurn?.state === "failed" ? "The provider reported a failed turn. Review the error and try again when ready." : notice)}</div>}
       <div className="message-region"><div className="message-scroll" ref={scrollRef} onScroll={onScroll} aria-live="polite">{pagination.loadingOlder && <div className="history-loader">Loading older messages…</div>}{activePermissions.map((permission: PendingPermission) => <PermissionCard key={permission.id} permission={permission} onDecision={(optionId, cancel) => conversation.respondPermission(permission.id, optionId, cancel)} />)}{loading ? <div className="loading-card"><LoaderCircle className="spin" size={19} /> Loading conversation…</div> : <MessageList messages={messages} />}{tools.length > 0 && <div className="activity-stack" aria-label="Tool activity">{tools.map((tool) => <ToolCallCard key={tool.id} tool={tool} />)}</div>}</div>{!nearBottom && <button className="jump-button latest-button" type="button" onClick={() => { const element = scrollRef.current; if (element) element.scrollTo({ top: element.scrollHeight, behavior: "smooth" }); }}><ArrowDown size={14} /> Latest</button>}</div>
-      <ConversationComposer draft={draft} setDraft={setDraft} disabled={submission !== "idle" || Boolean(activeTurnId)} activeTurn={canCancel ? activeTurnId : ""} onSubmit={() => void submit()} onCancel={() => void conversation.cancel(activeTurnId)} error={submission === "idle" ? "" : ""} />
+      <ConversationComposer draft={draft} setDraft={setDraft} disabled={submission !== "idle" || Boolean(activeTurnId)} activeTurn={canCancel ? (activeTurn?.state === "cancelling" ? "cancelling" : activeTurnId) : ""} onSubmit={() => void submit()} onCancel={() => void conversation.cancel(activeTurnId).catch(() => undefined)} error={error} />
     </div>
   </section>;
 }

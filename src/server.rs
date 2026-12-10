@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::SocketAddr,
     path::{Component, Path as FsPath, PathBuf},
@@ -37,7 +37,10 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use codexpilot::{
     acp_runtime::ManagedAcpRuntime,
-    agent::{AgentProvider, AgentRegistry, ManagedAcpProvider, SessionIdentity},
+    agent::{
+        negotiated_capability_snapshot, AgentProvider, AgentRegistry, ManagedAcpProvider,
+        SessionIdentity,
+    },
     agents::supervisor::{Reservation, SessionCapacity},
     commands, connection, connection_setup, platform, relevant_event, session_events,
     telemetry::{RateLimitResponse, TelemetryStore},
@@ -288,6 +291,8 @@ struct AcpManager {
     sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
     runtime_generations: Arc<Mutex<HashMap<SessionIdentity, String>>>,
     reservations: Arc<Mutex<HashMap<SessionIdentity, Reservation>>>,
+    recovering: Arc<Mutex<HashSet<SessionIdentity>>>,
+    negotiated_capabilities: Arc<Mutex<HashMap<String, Value>>>,
     capacity: Arc<SessionCapacity>,
 }
 
@@ -334,6 +339,8 @@ impl AcpManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             runtime_generations: Arc::new(Mutex::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashMap::new())),
+            recovering: Arc::new(Mutex::new(HashSet::new())),
+            negotiated_capabilities: Arc::new(Mutex::new(HashMap::new())),
             capacity: Arc::new(SessionCapacity::new(SessionCapacity::DEFAULT_LIMIT)),
         }
     }
@@ -370,12 +377,21 @@ impl AcpManager {
     }
 
     fn snapshot(&self) -> Value {
+        let negotiated = self
+            .negotiated_capabilities
+            .lock()
+            .map(|values| values.clone())
+            .unwrap_or_default();
         let providers = self
             .providers
             .values()
             .map(|value| {
+                let mut provider = serde_json::to_value(value.descriptor()).unwrap_or_else(|_| json!({}));
+                if let Some(capabilities) = negotiated.get(&value.config.instance_id) {
+                    provider["capabilities"] = capabilities.clone();
+                }
                 json!({
-                    "provider": value.descriptor(),
+                    "provider": provider,
                     "instance": value.instances().into_iter().next(),
                     "workspaceRoots": self.workspace_roots.get(&value.config.instance_id).cloned().unwrap_or_default(),
                 })
@@ -421,6 +437,13 @@ impl AcpManager {
             .map(|provider| provider.descriptor.display_name.clone())
     }
 
+    fn negotiated_capabilities(&self, instance_id: &str) -> Option<Value> {
+        self.negotiated_capabilities
+            .lock()
+            .ok()
+            .and_then(|values| values.get(instance_id).cloned())
+    }
+
     async fn create_session(
         &self,
         instance_id: Option<&str>,
@@ -442,7 +465,14 @@ impl AcpManager {
             .capacity
             .reserve()
             .context("managed ACP session limit reached; close an existing session first")?;
-        let runtime = provider.connect().await?;
+        let (runtime, initialize) = provider.connect_with_capabilities().await?;
+        self.negotiated_capabilities
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(
+                provider.config.instance_id.clone(),
+                negotiated_capability_snapshot(&initialize),
+            );
         let native_session_id = runtime.new_session(cwd).await?;
         let identity = runtime.identity(&native_session_id)?;
         self.sessions
@@ -480,8 +510,32 @@ impl AcpManager {
 
     async fn resume(&self, identity: &SessionIdentity, cwd: &FsPath) -> Result<ManagedAcpRuntime> {
         if let Ok(runtime) = self.runtime(identity) {
-            return Ok(runtime);
+            if runtime.is_connected() {
+                return Ok(runtime);
+            }
+            self.remove_disconnected(identity);
         }
+        {
+            let mut recovering = self
+                .recovering
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?;
+            if !recovering.insert(identity.clone()) {
+                bail!("session resume is already in progress")
+            }
+        }
+        let result = self.resume_inner(identity, cwd).await;
+        if let Ok(mut recovering) = self.recovering.lock() {
+            recovering.remove(identity);
+        }
+        result
+    }
+
+    async fn resume_inner(
+        &self,
+        identity: &SessionIdentity,
+        cwd: &FsPath,
+    ) -> Result<ManagedAcpRuntime> {
         self.validate_workspace(&identity.instance_id, cwd)?;
         let provider = self
             .providers
@@ -491,7 +545,7 @@ impl AcpManager {
             .capacity
             .reserve()
             .context("managed ACP session limit reached; close an existing session first")?;
-        let runtime = provider.connect().await?;
+        let (runtime, initialize) = provider.connect_with_capabilities().await?;
         if let Err(error) = runtime.load_session(&identity.native_session_id, cwd).await {
             let _ = runtime.shutdown().await;
             drop(reservation);
@@ -503,6 +557,7 @@ impl AcpManager {
             drop(reservation);
             bail!("ACP runtime returned a mismatched session identity")
         }
+        let generation = random_hex(16)?;
         self.sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
@@ -510,11 +565,18 @@ impl AcpManager {
         self.runtime_generations
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
-            .insert(identity.clone(), random_hex(16)?);
+            .insert(identity.clone(), generation);
         self.reservations
             .lock()
             .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
             .insert(identity.clone(), reservation);
+        self.negotiated_capabilities
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(
+                identity.instance_id.clone(),
+                negotiated_capability_snapshot(&initialize),
+            );
         Ok(runtime)
     }
 
@@ -1166,6 +1228,7 @@ pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
     let universal = Arc::new(UniversalStore::open(
         config_path.with_file_name("universal.sqlite3"),
     )?);
+    universal.reconcile_after_restart()?;
     let turns = TurnCoordinator::new(Arc::clone(&universal));
     let (universal_events, _) = broadcast::channel(2048);
     let (events, _) = broadcast::channel(2048);
@@ -1686,6 +1749,43 @@ async fn v2_messages(
     })))
 }
 
+fn provider_error_payload(error: &anyhow::Error) -> Value {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    let authentication = [
+        "authentication",
+        "auth required",
+        "unauthorized",
+        "login required",
+        "credentials",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let rate_limited = lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("429");
+    let mut payload = json!({
+        "message": message,
+        "code": if authentication { "AUTHENTICATION_REQUIRED" } else if rate_limited { "RATE_LIMITED" } else { "PROVIDER_ERROR" },
+        "retryable": rate_limited,
+    });
+    if authentication {
+        payload["action"] = json!("Authenticate with the provider's supported local login flow, then resume this session.");
+    }
+    if rate_limited {
+        payload["action"] = json!("Wait for the provider's limit window to reset; CodexPilot will not retry automatically.");
+        if let Some(retry_after) = lower.find("retry-after").and_then(|index| {
+            lower[index + "retry-after".len()..]
+                .split(|character: char| !character.is_ascii_digit())
+                .find_map(|value| value.parse::<u64>().ok())
+        }) {
+            payload["retryAfterSeconds"] = json!(retry_after.min(86_400));
+        }
+    }
+    payload
+}
+
 async fn v2_create_turn(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1791,7 +1891,7 @@ async fn v2_create_turn(
                 }
             }
             Err(error) => {
-                let payload = json!({"message": error.to_string()});
+                let payload = provider_error_payload(&error);
                 let _ = store.update_turn_scoped(&session_id, &turn_for_task, "failed", None);
                 if let Ok(sequence) =
                     store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload)
@@ -1856,6 +1956,10 @@ fn spawn_acp_ingestion(
                     }) else {
                         continue;
                     };
+                    let mut permission = permission;
+                    if let Some(display_name) = manager.display_name(&identity.instance_id) {
+                        permission["agent"] = json!(display_name);
+                    }
                     if let Ok(sequence) =
                         store.append_event(&session_id, Some(turn_id), normalized.kind, &permission)
                     {
@@ -1987,6 +2091,7 @@ async fn v2_permission_decision(
         return Err(ApiError::conflict("permission was already resolved"));
     };
     if let Err(error) = runtime.respond(request_id, outcome.clone()).await {
+        let _ = state.universal.mark_permission_unknown(&id, &permission);
         let _ = state
             .universal
             .update_turn_scoped(&id, &turn_id, "unknown_outcome", None);
@@ -2000,6 +2105,10 @@ async fn v2_permission_decision(
         }
         return Err(ApiError::backend());
     }
+    state
+        .universal
+        .resolve_permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?;
     state
         .universal
         .update_turn_scoped(&id, &turn_id, "running", None)
@@ -2103,18 +2212,25 @@ async fn v2_snapshot(
         .universal
         .session_runtime(&id)
         .map_err(|_| ApiError::backend())?;
+    let runtime_available = runtime
+        .as_ref()
+        .is_some_and(|(provider, instance, native)| {
+            state
+                .acp
+                .runtime(&SessionIdentity {
+                    provider_id: provider.clone(),
+                    instance_id: instance.clone(),
+                    native_session_id: native.clone(),
+                })
+                .is_ok_and(|runtime| runtime.is_connected())
+        });
     let capabilities = runtime
         .as_ref()
-        .and_then(|(_, instance, _)| {
-            state.acp.snapshot()["providers"]
-                .as_array()?
-                .iter()
-                .find(|provider| provider["instance"]["instanceId"] == json!(instance))
-                .cloned()
-        })
+        .and_then(|(_, instance, _)| state.acp.negotiated_capabilities(instance))
         .unwrap_or(Value::Null);
     let mut snapshot = snapshot;
     snapshot["capabilities"] = capabilities;
+    snapshot["runtimeAvailable"] = json!(runtime_available);
     Ok(Json(snapshot))
 }
 
@@ -2182,6 +2298,11 @@ async fn v2_cancel_turn(
             "requested turn is not the active turn for this session",
         ));
     }
+    if requested["state"] == "cancelling" {
+        return Err(ApiError::conflict(
+            "turn cancellation is already in progress",
+        ));
+    }
     let (provider, instance, native) = state
         .universal
         .session_runtime(&id)
@@ -2203,10 +2324,13 @@ async fn v2_cancel_turn(
             code: Some("AGENT_UNAVAILABLE"),
             retryable: true,
         })?;
-    state
+    if !state
         .universal
-        .update_turn_scoped(&id, &turn, "cancelling", None)
-        .map_err(|_| ApiError::backend())?;
+        .transition_turn_to_cancelling(&id, &turn)
+        .map_err(|_| ApiError::backend())?
+    {
+        return Err(ApiError::conflict("turn is no longer cancellable"));
+    }
     let sequence = state
         .universal
         .append_event(
@@ -2242,13 +2366,41 @@ async fn v2_events_ws(
     axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    if state
+    let session = if let Some(session) = state
         .universal
         .session(&id)
         .map_err(|_| ApiError::backend())?
-        .is_none()
     {
+        session
+    } else {
         return Err(session_not_found());
+    };
+    if session["instanceId"] != "local-daemon" {
+        let Some((provider, instance, native)) = state
+            .universal
+            .session_runtime(&id)
+            .map_err(|_| ApiError::backend())?
+        else {
+            return Err(session_not_found());
+        };
+        let identity = SessionIdentity {
+            provider_id: provider,
+            instance_id: instance,
+            native_session_id: native,
+        };
+        if !state
+            .acp
+            .runtime(&identity)
+            .map(|runtime| runtime.is_connected())
+            .unwrap_or(false)
+        {
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "managed runtime is unavailable; resume the session explicitly",
+                code: Some("AGENT_UNAVAILABLE"),
+                retryable: true,
+            });
+        }
     }
     let after = query.after.unwrap_or(0);
     let live = state.universal_events.subscribe();

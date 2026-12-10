@@ -84,6 +84,16 @@ try {
   await capture("approval-dark"); await evaluate(cdp, "document.documentElement.dataset.theme='light'; true"); await capture("approval-light"); await evaluate(cdp, "document.documentElement.dataset.theme='dark'; true");
   await evaluate(cdp, "(() => { const item=[...document.querySelectorAll('.approval-card button')].find((node)=>node.textContent.includes('Reject')); if(!item)return false; item.click(); return true; })()");
   await waitFor(() => evaluate(cdp, "document.body.innerText.includes('fixture-stream')"), "fixture stream"); await capture("conversation-stream-dark"); await evaluate(cdp, "document.documentElement.dataset.theme='light'; true"); await capture("conversation-light"); await evaluate(cdp, "document.documentElement.dataset.theme='dark'; true");
+  await evaluate(cdp, `fetch('/api/v2/sessions/${session.id}/turns', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clientRequestId:'real-browser-long-running',text:'long-running',attachments:[]})}).then(r=>{if(r.status!==202)throw new Error(r.status);return r.json()})`);
+  await cdp.command("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => evaluate(cdp, "Boolean(document.querySelector('button[aria-label=\"Stop active turn\"]'))"), "desktop Stop control");
+  await capture("stop-desktop-dark");
+  await cdp.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await waitFor(() => evaluate(cdp, "Boolean(document.querySelector('button[aria-label=\"Stop active turn\"]'))"), "mobile Stop control");
+  await capture("stop-mobile-dark");
+  await evaluate(cdp, "document.querySelector('button[aria-label=\"Stop active turn\"]')?.click(); true");
+  await waitFor(() => evaluate(cdp, "!document.querySelector('button[aria-label=\"Stop active turn\"]')"), "terminal cancellation");
+  await cdp.command("Emulation.clearDeviceMetricsOverride");
   await evaluate(cdp, "document.querySelector('.back-button')?.click(); true"); await waitFor(() => evaluate(cdp, "document.body.innerText.includes('Deterministic ACP fixture')"), "return Home");
   await evaluate(cdp, "document.documentElement.dataset.theme='light'; true"); await capture("home-light"); await cdp.command("Page.reload", { ignoreCache: true }); await waitFor(() => evaluate(cdp, "document.body.innerText.includes('Deterministic ACP fixture')"), "reload rediscovery");
   const pairing = await evaluate(cdp, "fetch('/api/auth/pairing', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(async response => ({status:response.status, body:await response.json()}))");
@@ -106,5 +116,5 @@ try {
   await waitFor(() => evaluate(cdpSecond, "Boolean(document.querySelector('.pair-screen'))"), "revoked second device returns to pairing");
   const firstAfterRevoke = await evaluate(cdp, "fetch('/api/v2/agents').then(response=>response.status)");
   if (firstAfterRevoke !== 200) throw new Error(`first device lost access after second revoke: ${firstAfterRevoke}`);
-  console.log(JSON.stringify({ status: "PASS", multiDevice: "first and second device pair/refresh/revoke isolation verified", screenshots: ["home-dark.png", "new-session-dark.png", "new-session-light.png", "conversation-dark.png", "approval-dark.png", "approval-light.png", "conversation-light.png", "home-light.png"].map((name) => join(reportDir, name)), workspace, sessionId: session.id }));
+  console.log(JSON.stringify({ status: "PASS", multiDevice: "first and second device pair/refresh/revoke isolation verified", cancellation: "desktop and iPhone-sized Stop controls verified", screenshots: ["home-dark.png", "new-session-dark.png", "new-session-light.png", "conversation-dark.png", "approval-dark.png", "approval-light.png", "conversation-light.png", "home-light.png", "stop-desktop-dark.png", "stop-mobile-dark.png"].map((name) => join(reportDir, name)), workspace, sessionId: session.id }));
 } finally { cdpSecond?.close(); cdp?.close(); await terminate(chromeSecond); await terminate(chrome); await terminate(server); await rm(directory, { recursive: true, force: true }); }

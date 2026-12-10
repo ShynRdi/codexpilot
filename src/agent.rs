@@ -450,6 +450,22 @@ fn capabilities_from_negotiated(
     }
 }
 
+/// Convert the actual ACP initialize response into the capability contract
+/// exposed by the universal API. The negotiated response is retained alongside
+/// the normalized statuses so the UI can display provider-owned model metadata
+/// without inventing model names from a manifest.
+pub fn negotiated_capability_snapshot(response: &Value) -> Value {
+    let negotiated = crate::agents::capabilities::NegotiatedCapabilities::from_initialize(response);
+    let mut snapshot = serde_json::to_value(capabilities_from_negotiated(&negotiated))
+        .unwrap_or_else(|_| json!({}));
+    snapshot["protocolVersion"] = json!(negotiated.protocol_version);
+    snapshot["negotiated"] = response
+        .get("agentCapabilities")
+        .cloned()
+        .unwrap_or(Value::Null);
+    snapshot
+}
+
 fn managed_acp_descriptor(manifest: &AgentManifest) -> AgentDescriptor {
     let capabilities = AgentCapabilities {
         // A manifest is a launch contract, not capability evidence. These are

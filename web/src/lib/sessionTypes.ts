@@ -64,9 +64,11 @@ export type ConversationSnapshot = {
   session?: Json;
   messages: ConversationMessage[];
   activeTurn?: Json | null;
+  latestTurn?: Json | null;
   pendingPermissions: PendingPermission[];
   capabilities: SessionCapabilities;
   lastEventSequence: number;
+  runtimeAvailable?: boolean;
   olderCursor?: string | null;
   hasOlder: boolean;
 };
@@ -76,6 +78,7 @@ export type ConversationState = {
   messageOrder: string[];
   activeTurnId: string;
   activeTurn?: Json;
+  latestTurn?: Json;
   pendingPermissions: Record<string, PendingPermission>;
   toolActivity: Record<string, ToolActivity>;
   toolOrder: string[];
@@ -89,6 +92,7 @@ export type ConversationState = {
   notice: string;
   resumeAvailable: boolean;
   sessionState?: string;
+  runtimeAvailable?: boolean;
 };
 
 export function sessionKey(source: SessionSource, providerId: string, instanceId: string, nativeSessionId: string) {
