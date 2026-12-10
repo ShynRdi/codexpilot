@@ -144,7 +144,10 @@ async fn spawn_server(
     web_dir: &Path,
     cert: Option<(&Path, &Path)>,
 ) -> Result<Child> {
-    let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_codexpilot"));
+    let mut command = TokioCommand::new(
+        std::env::var_os("CODEXPILOT_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_codexpilot").into()),
+    );
     command.args([
         "--socket",
         socket.to_str().context("native socket path")?,

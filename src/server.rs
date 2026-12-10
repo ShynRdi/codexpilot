@@ -1507,8 +1507,7 @@ async fn health() -> Json<Value> {
         "ok": true,
         "service": "codexpilot",
         "applicationVersion": env!("CARGO_PKG_VERSION"),
-        "releaseId": std::env::var("CODEXPILOT_RELEASE_ID")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+        "releaseId": option_env!("CODEXPILOT_BUILD_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION"))
     }))
 }
 

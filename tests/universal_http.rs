@@ -82,22 +82,25 @@ fn fixture_config(path: &Path, executable: &Path, workspace: &Path) -> Result<()
 
 fn spawn_server(config: &Path, bind: &str, web_dir: &Path) -> Result<Child> {
     let native_socket = config.with_file_name("no-codex.sock");
-    Ok(Command::new(env!("CARGO_BIN_EXE_codexpilot"))
-        .args([
-            "--socket",
-            native_socket.to_str().context("native socket path")?,
-            "serve",
-            "--bind",
-            bind,
-            "--web-dir",
-            web_dir.to_str().context("web directory path")?,
-            "--config",
-            config.to_str().context("config path")?,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?)
+    Ok(Command::new(
+        std::env::var_os("CODEXPILOT_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_codexpilot").into()),
+    )
+    .args([
+        "--socket",
+        native_socket.to_str().context("native socket path")?,
+        "serve",
+        "--bind",
+        bind,
+        "--web-dir",
+        web_dir.to_str().context("web directory path")?,
+        "--config",
+        config.to_str().context("config path")?,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()?)
 }
 
 fn cookie_from(response: &reqwest::Response) -> Result<String> {

@@ -35,8 +35,11 @@ VIEWPORTS = [
     ("keyboard-like", 390, 480, True),
     ("landscape", 844, 390, True),
     ("tablet", 768, 1024, True),
+    ("tablet-wide", 820, 1180, True),
+    ("desktop-compact", 1024, 768, False),
     ("desktop", 1280, 900, False),
     ("desktop-wide", 1440, 900, False),
+    ("desktop-full-hd", 1920, 1080, False),
     ("desktop-ultrawide", 2560, 1200, False),
 ]
 
@@ -225,7 +228,7 @@ class Fixture:
                          "messages": self.v2_messages,
                          "pendingPermissions": self.v2_permissions,
                          "activeTurn": {"id": self.v2_turn_id, "state": "running"} if self.v2_turn_id else None,
-                         "lastEventSequence": self.v2_sequence,
+                         "lastEventSequence": self.v2_sequence, "runtimeAvailable": True,
                          "capabilities": {"streaming": "EXPERIMENTAL", "cancellation": True, "resume": True}})
         if p == "/api/v2/sessions/internal-fixture-session/messages":
             return send({"items": self.v2_messages[:1], "nextCursor": None})

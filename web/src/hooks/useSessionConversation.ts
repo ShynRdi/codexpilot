@@ -136,7 +136,7 @@ export function useSessionConversation(ref: SessionRef | null) {
   const controller = useMemo<SessionController | null>(() => ref ? controllerFor(ref) : null, [stableKey]);
   const [state, dispatch] = useReducer(reducer, initialState);
   const generation = useRef(0);
-  const reloadRef = useRef<Promise<void> | null>(null);
+  const refresh = useRef<(() => Promise<void>) | null>(null);
   const streamStop = useRef<(() => void) | null>(null);
   const reconnectTimer = useRef<number | null>(null);
   useEffect(() => {
@@ -144,29 +144,43 @@ export function useSessionConversation(ref: SessionRef | null) {
     const currentGeneration = generation.current;
     streamStop.current?.(); streamStop.current = null;
     if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
+    reconnectTimer.current = null;
     dispatch({ type: "reset" });
     if (!controller || !ref) return;
-    const abort = new AbortController(); let disposed = false; let ready = false; let buffered: ConversationEvent[] = []; let retries = 0; let latestSequence = 0;
+    const abort = new AbortController(); let disposed = false; let retries = 0; let latestSequence = 0;
+    let reload: Promise<void> | null = null;
     const accept = (event: ConversationEvent) => {
       if (disposed || currentGeneration !== generation.current) return;
       if (event.sessionId && event.sessionId !== expectedNativeId(ref)) return;
-      if (event.kind === "event.gap") { dispatch({ type: "event", event }); void reloadSnapshot(); return; }
+      if (event.kind === "event.gap") { dispatch({ type: "event", event }); void reloadAndConnect(); return; }
       if (typeof event.sequence === "number") latestSequence = Math.max(latestSequence, event.sequence);
       dispatch({ type: "event", event });
     };
     const connect = (after: number) => {
       if (disposed) return;
       latestSequence = Math.max(latestSequence, after);
-      streamStop.current = controller.subscribe(after, { onEvent: (event) => { if (!ready) buffered.push(event); else accept(event); }, onState: (value) => { if (value === "connected") { retries = 0; dispatch({ type: "connection", value: "connected" }); } else if (value === "closed" && !disposed) scheduleReconnect(); }, onError: () => { dispatch({ type: "connection", value: "reconnecting" }); scheduleReconnect(); } });
+      streamStop.current = controller.subscribe(after, { onEvent: accept, onState: (value) => { if (value === "connected") { retries = 0; dispatch({ type: "connection", value: "connected" }); } else if (value === "closed" && !disposed) scheduleReconnect(); }, onError: () => { if (!disposed) { dispatch({ type: "connection", value: "reconnecting" }); scheduleReconnect(); } } });
     };
     const scheduleReconnect = () => { if (disposed || reconnectTimer.current) return; streamStop.current?.(); streamStop.current = null; retries += 1; const delay = Math.min(15000, 500 * (2 ** Math.min(retries, 5))) + Math.floor(Math.random() * 250); reconnectTimer.current = window.setTimeout(() => { reconnectTimer.current = null; dispatch({ type: "connection", value: "reconnecting" }); connect(latestSequence); }, delay); };
-    const reloadSnapshot = async () => {
-      if (reloadRef.current) return reloadRef.current;
-      const promise = controller.load(abort.signal).then((snapshot) => { if (!disposed) { latestSequence = snapshot.lastEventSequence; dispatch({ type: "snapshot", snapshot }); ready = true; buffered.sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)).forEach(accept); buffered = []; } }).catch((error: unknown) => { if (!disposed && (error as Error).name !== "AbortError") dispatch({ type: "error", message: error instanceof Error ? error.message : "Conversation unavailable" }); }).finally(() => { reloadRef.current = null; });
-      reloadRef.current = promise; return promise;
+    const reloadAndConnect = () => {
+      if (reload) return reload;
+      streamStop.current?.();
+      streamStop.current = null;
+      if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+      reload = controller.load(abort.signal).then((snapshot) => {
+        if (disposed) return;
+        latestSequence = snapshot.lastEventSequence;
+        dispatch({ type: "snapshot", snapshot });
+        if (snapshot.runtimeAvailable !== false) connect(latestSequence);
+      }).catch((error: unknown) => {
+        if (!disposed) dispatch({ type: "error", message: error instanceof Error ? error.message : "Conversation unavailable" });
+      }).finally(() => { reload = null; });
+      return reload;
     };
-    void reloadSnapshot().then(() => { if (!disposed && ready && currentGeneration === generation.current) connect(latestSequence); });
-    return () => { disposed = true; abort.abort(); streamStop.current?.(); streamStop.current = null; if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current); };
+    refresh.current = reloadAndConnect;
+    void reloadAndConnect();
+    return () => { disposed = true; refresh.current = null; abort.abort(); streamStop.current?.(); streamStop.current = null; if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current); };
     // The stable key is intentional: periodic catalog refreshes must not rebuild this conversation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, stableKey]);
@@ -178,7 +192,17 @@ export function useSessionConversation(ref: SessionRef | null) {
     catch (error: unknown) { dispatch({ type: "submission", value: "idle" }); dispatch({ type: "error", message: error instanceof Error ? error.message : "Prompt rejected" }); throw error; }
   }, [controller, state.submission]);
   const cancel = useCallback(async (turnId = state.activeTurnId) => { if (!controller || !turnId || state.capabilities.cancellation === false) return; try { await controller.cancel(turnId); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Cancellation could not be requested" }); throw error; } }, [controller, state.activeTurnId, state.capabilities]);
-  const resume = useCallback(async () => { if (!controller) return; try { await controller.resume(); const snapshot = await controller.load(); dispatch({ type: "snapshot", snapshot }); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Resume is unavailable" }); throw error; } }, [controller]);
+  const resume = useCallback(async () => {
+    if (!controller) return;
+    const reload = refresh.current;
+    try {
+      await controller.resume();
+      if (reload === refresh.current) await reload?.();
+    } catch (error: unknown) {
+      if (reload === refresh.current) dispatch({ type: "error", message: error instanceof Error ? error.message : "Resume is unavailable" });
+      throw error;
+    }
+  }, [controller]);
   const loadOlderMessages = useCallback(async () => { if (!controller || state.pagination.loadingOlder || !state.pagination.hasOlder) return; dispatch({ type: "older-start" }); try { const page = await controller.loadOlderMessages(state.pagination.cursor); dispatch({ type: "older", messages: page.messages, cursor: page.cursor, hasOlder: page.hasOlder }); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Older messages unavailable" }); dispatch({ type: "older", messages: [], cursor: state.pagination.cursor, hasOlder: true }); } }, [controller, state.pagination]);
   const respondPermission = useCallback(async (permissionId: string, optionId?: string, cancelDecision = false) => { if (!controller) return; dispatch({ type: "permission", id: permissionId, value: { state: "submitting", error: undefined } }); try { await controller.respondPermission(permissionId, optionId, cancelDecision); dispatch({ type: "permission", id: permissionId, value: { state: "resolved" } }); } catch (error: unknown) { dispatch({ type: "permission-error", id: permissionId, message: error instanceof Error ? error.message : "Permission decision failed" }); } }, [controller]);
   return { ...state, messages: state.messageOrder.map((id) => state.messageById[id]), permissions: Object.values(state.pendingPermissions), tools: state.toolOrder.map((id) => state.toolActivity[id]), controller, send, cancel, resume, loadOlderMessages, respondPermission };

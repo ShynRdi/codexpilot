@@ -51,7 +51,7 @@ const evaluate = (cdp, expression) => cdp.command("Runtime.evaluate", { expressi
 const directory = await mkdtemp("/tmp/codexpilot-real-browser-");
 const reportDir = resolve(process.env.CODEXPILOT_BROWSER_REPORT || "/tmp/codexpilot-real-browser-evidence");
 await mkdir(reportDir, { recursive: true });
-const workspace = join(directory, "workspace"); const config = join(directory, "config.json"); const socket = join(directory, "codexpilot-management.sock"); const webDir = resolve("web/dist");
+const workspace = join(directory, "workspace"); const config = join(directory, "config.json"); const socket = join(directory, "codexpilot-management.sock"); const webDir = resolve(process.env.CODEXPILOT_WEB_DIR || "web/dist");
 await mkdir(workspace); await writeFile(join(directory, "agents.json"), JSON.stringify({ schemaVersion: 1, providers: [{ providerId: "custom-acp", instanceId: "fixture-acp", displayName: "Deterministic ACP fixture", executable: fixture, args: [], enabled: true, protocol: "acp", workspaceRoots: [workspace] }] }, null, 2));
 const port = 19000 + (process.pid % 500); const debugPort = port + 1; const secondDebugPort = port + 2; const base = `http://127.0.0.1:${port}`;
 let server; let chrome; let chromeSecond; let cdp; let cdpSecond; let serverLog = "";

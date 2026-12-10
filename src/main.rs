@@ -26,6 +26,8 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print the source commit embedded by release packaging.
+    ReleaseId,
     /// Read-only handshake and loaded IDs.
     Probe,
     /// List stored and live sessions, grouped by exact cwd.
@@ -163,6 +165,13 @@ async fn main() -> Result<()> {
         .install_default()
         .map_err(|_| anyhow::anyhow!("Failed to initialize Rustls CryptoProvider"))?;
     let args = Args::parse();
+    if matches!(args.command, Command::ReleaseId) {
+        println!(
+            "{}",
+            option_env!("CODEXPILOT_BUILD_COMMIT").unwrap_or("development")
+        );
+        return Ok(());
+    }
     if is_management(&args.command) {
         return management_command(&args.command).await;
     }

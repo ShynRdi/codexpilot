@@ -164,6 +164,11 @@ if ! candidate_version=$("$root/codexpilot" --version 2>&1); then
   exit 1
 fi
 grep -Fq "codexpilot $version" <<<"$candidate_version" || fail "binary/VERSION mismatch"
+if [[ -f "$root/COMPONENTS.sha256" ]]; then
+  (cd "$root" && "${checksum_command[@]}" -c COMPONENTS.sha256 >/dev/null) || fail "release component checksum mismatch"
+  [[ "$("$root/codexpilot" release-id)" == "$candidate_release_id" &&
+     "$(cat "$root/web/dist/RELEASE_ID")" == "$candidate_release_id" ]] || fail "release source identity mismatch"
+fi
 if [[ -x "$root/scripts/check-elf-compatibility.sh" ]] && command -v readelf >/dev/null; then
   "$root/scripts/check-elf-compatibility.sh" "$root/codexpilot" "${CODEXPILOT_GLIBC_BASELINE:-2.31}"
 fi

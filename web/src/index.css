@@ -441,3 +441,11 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
   .chat-footnote { padding-top: 4px; }
   .command-popover { max-height: calc(100vh - 170px); }
 }
+/* Keep the managed workspace compact and its primary actions reachable. */
+.conversation-screen .context-line { flex-wrap: wrap; overflow-wrap: anywhere; }
+.conversation-screen .stop-button { min-width: 64px; min-height: 44px; }
+.conversation-screen .composer:focus-within { border-color: var(--accent); }
+@media (max-width: 767px) {
+  .conversation-screen .composer-hint { display: none; }
+  .conversation-screen .composer-foot { justify-content: flex-end; }
+}

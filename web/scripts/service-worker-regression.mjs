@@ -25,7 +25,7 @@ navigator.serviceWorker?.addEventListener('error', (event) => errors.push(String
 const deadline = (promise, label, timeout = 12000) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' timeout')), timeout))]);
 (async () => {
   try {
-    const oldCache = 'codexpilot-old-cache-fixture';
+    const oldCache = 'codexpilot-shell-old-fixture';
     await deadline(caches.open(oldCache), 'CacheStorage');
     const registration = await deadline(navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }), 'registration');
     const ready = await deadline(navigator.serviceWorker.ready, 'navigator.serviceWorker.ready');
