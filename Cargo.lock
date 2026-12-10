@@ -415,6 +415,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rusqlite",
+ "rustls",
  "sad-web-push",
  "serde",
  "serde_json",

@@ -159,6 +159,9 @@ fn output(v: &Value) {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("Failed to initialize Rustls CryptoProvider"))?;
     let args = Args::parse();
     if is_management(&args.command) {
         return management_command(&args.command).await;
