@@ -4,7 +4,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Path, State,
     },
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, Version},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -2465,14 +2465,28 @@ async fn auth_middleware(
         path,
         "/auth/state" | "/auth/pair" | "/api/auth/state" | "/api/auth/pair"
     );
+    let websocket = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let origin_required =
+        path.ends_with("/auth/pair") || request.method() != Method::GET || websocket;
+    if origin_required
+        && !origin_allowed(
+            request.headers(),
+            request.uri(),
+            request.version(),
+            &state.auth,
+        )
+    {
+        return ApiError::forbidden().into_response();
+    }
     if public {
         return next.run(request).await;
     }
     if !authenticated(request.headers(), &state.auth) {
         return ApiError::unauthorized().into_response();
-    }
-    if request.method() != Method::GET && !origin_allowed(request.headers()) {
-        return ApiError::forbidden().into_response();
     }
     next.run(request).await
 }
@@ -2502,9 +2516,6 @@ async fn pair(
     headers: HeaderMap,
     Json(body): Json<PairRequest>,
 ) -> Result<Response, ApiError> {
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     let key = client_key(&headers);
     if !state.auth.allow_pair(&key) {
         return Err(ApiError {
@@ -2565,9 +2576,6 @@ async fn pair(
 }
 
 async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     let device_id =
         authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
@@ -4408,9 +4416,6 @@ async fn events_ws(
     if !authenticated(&headers, &state.auth) {
         return Err(ApiError::unauthorized());
     }
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
@@ -4539,29 +4544,134 @@ fn client_key(headers: &HeaderMap) -> String {
         .collect()
 }
 
-fn origin_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanonicalOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn origin_allowed(headers: &HeaderMap, uri: &Uri, version: Version, auth: &AuthState) -> bool {
+    let Some(origin_header) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let Some(host) = headers
+    let Some(origin) = origin_header.to_str().ok() else {
+        return reject_origin(headers, uri, version, "origin is not valid UTF-8");
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return reject_origin(headers, uri, version, "null origin");
+    }
+    let Some(parsed_origin) = parse_origin(origin) else {
+        return reject_origin(headers, uri, version, "malformed origin");
+    };
+
+    let transport_scheme = if auth.secure_cookie { "https" } else { "http" };
+    if let Some(uri_scheme) = uri.scheme_str() {
+        if !uri_scheme.eq_ignore_ascii_case(transport_scheme) {
+            return reject_origin(headers, uri, version, "URI scheme conflicts with transport");
+        }
+    }
+    let scheme = uri.scheme_str().unwrap_or(transport_scheme);
+    let uri_authority = uri.authority().map(ToString::to_string);
+    let host_header = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-    else {
-        return false;
+        .map(str::to_owned);
+    let uri_origin = uri_authority
+        .as_deref()
+        .and_then(|authority| canonical_authority(scheme, authority));
+    if uri_authority.is_some() && uri_origin.is_none() {
+        return reject_origin(headers, uri, version, "malformed URI authority");
+    }
+    let host_origin = host_header
+        .as_deref()
+        .and_then(|authority| canonical_authority(scheme, authority));
+    if host_header.is_some() && host_origin.is_none() {
+        return reject_origin(headers, uri, version, "malformed Host authority");
+    }
+    if let (Some(uri_origin), Some(host_origin)) = (&uri_origin, &host_origin) {
+        if uri_origin != host_origin {
+            return reject_origin(headers, uri, version, "conflicting URI authority and Host");
+        }
+    }
+    let authority_origin = uri_origin.or(host_origin);
+
+    if trusted_origins()
+        .iter()
+        .any(|trusted| trusted == &parsed_origin)
+    {
+        return true;
+    }
+    let Some(authority_origin) = authority_origin else {
+        return reject_origin(
+            headers,
+            uri,
+            version,
+            "no authority and origin is not explicitly trusted",
+        );
     };
-    let same_origin = origin == format!("http://{host}") || origin == format!("https://{host}");
-    let configured = std::env::var("CODEXPILOT_TRUSTED_ORIGINS")
+    if parsed_origin == authority_origin {
+        true
+    } else {
+        reject_origin(
+            headers,
+            uri,
+            version,
+            "origin does not match request authority",
+        )
+    }
+}
+
+fn parse_origin(value: &str) -> Option<CanonicalOrigin> {
+    let parsed = url::Url::parse(value).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (!parsed.path().is_empty() && parsed.path() != "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(CanonicalOrigin {
+        scheme: parsed.scheme().to_ascii_lowercase(),
+        host,
+        port,
+    })
+}
+
+fn canonical_authority(scheme: &str, authority: &str) -> Option<CanonicalOrigin> {
+    parse_origin(&format!("{scheme}://{authority}"))
+}
+
+fn trusted_origins() -> Vec<CanonicalOrigin> {
+    std::env::var("CODEXPILOT_TRUSTED_ORIGINS")
         .ok()
-        .is_some_and(|origins| {
+        .map(|origins| {
             origins
                 .split(',')
-                .map(str::trim)
-                .any(|allowed| allowed == origin)
-        });
-    same_origin || configured
+                .filter_map(|origin| parse_origin(origin.trim()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn reject_origin(headers: &HeaderMap, uri: &Uri, version: Version, reason: &str) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_origin(value).map(|_| value))
+        .unwrap_or("<invalid>");
+    let authority = uri.authority().map(ToString::to_string).unwrap_or_default();
+    eprintln!(
+        "codexpilot_origin_reject httpVersion={version:?} origin={} hostPresent={} uriAuthority={} reason={reason}",
+        origin.chars().take(256).collect::<String>(),
+        headers.contains_key(header::HOST),
+        authority.chars().take(256).collect::<String>(),
+    );
+    false
 }
 
 fn set_auth_cookie(headers: &mut HeaderMap, cookie_name: &str, token: &str, secure: bool) {
@@ -4831,17 +4941,24 @@ mod tests {
 
     #[test]
     fn origin_check_rejects_cross_site_mutation() {
+        let state = auth(None);
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        assert!(!origin_allowed(&headers));
+        assert!(!origin_allowed(
+            &headers,
+            &Uri::from_static("/api/auth/pair"),
+            Version::HTTP_11,
+            &state,
+        ));
     }
 
     #[test]
     fn websocket_origin_check_rejects_cross_site_cookie_access() {
+        let state = auth(Some("redacted-test-token"));
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("pilot.example"));
         headers.insert(
@@ -4852,7 +4969,65 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("cp_auth=redacted-test-token"),
         );
-        assert!(!origin_allowed(&headers));
+        assert!(!origin_allowed(
+            &headers,
+            &Uri::from_static("/api/events/thread"),
+            Version::HTTP_11,
+            &state,
+        ));
+    }
+
+    #[test]
+    fn http2_authority_allows_origin_without_host_header() {
+        let mut state = auth(None);
+        state.secure_cookie = true;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pilot.example:9443"),
+        );
+        assert!(origin_allowed(
+            &headers,
+            &Uri::from_static("https://pilot.example:9443/api/auth/pair"),
+            Version::HTTP_2,
+            &state,
+        ));
+    }
+
+    #[test]
+    fn trusted_origin_is_independent_of_host_header() {
+        std::env::set_var("CODEXPILOT_TRUSTED_ORIGINS", "https://trusted.example:443");
+        let state = auth(None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://trusted.example"),
+        );
+        assert!(origin_allowed(
+            &headers,
+            &Uri::from_static("/api/auth/pair"),
+            Version::HTTP_2,
+            &state,
+        ));
+        std::env::remove_var("CODEXPILOT_TRUSTED_ORIGINS");
+    }
+
+    #[test]
+    fn origin_rejects_null_malformed_and_conflicting_authority() {
+        let state = auth(None);
+        let uri = Uri::from_static("https://pilot.example:9443/api/auth/pair");
+        for value in ["null", "not-an-origin", "https://pilot.example:9443/path"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, HeaderValue::from_str(value).unwrap());
+            assert!(!origin_allowed(&headers, &uri, Version::HTTP_2, &state));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pilot.example:9443"),
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("other.example:9443"));
+        assert!(!origin_allowed(&headers, &uri, Version::HTTP_2, &state));
     }
 
     #[test]

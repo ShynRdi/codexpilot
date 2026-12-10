@@ -206,6 +206,10 @@ async fn native_https_startup_and_boundaries_are_executable() -> Result<()> {
         let ca_client = reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(&ca)?)?)
             .build()?;
+        let http1_client = reqwest::Client::builder()
+            .http1_only()
+            .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(&ca)?)?)
+            .build()?;
         let mut https = spawn_server(
             &format!("127.0.0.1:{port}"),
             &config,
@@ -226,7 +230,7 @@ async fn native_https_startup_and_boundaries_are_executable() -> Result<()> {
             bail!("untrusted certificate was accepted");
         }
         let code = pairing_code(&config).await?;
-        let paired = ca_client
+        let paired = http1_client
             .post(format!("{base}/api/auth/pair"))
             .header(ORIGIN, &base)
             .header(CONTENT_TYPE, "application/json")
@@ -250,7 +254,7 @@ async fn native_https_startup_and_boundaries_are_executable() -> Result<()> {
             .split(';')
             .next()
             .context("cookie value missing")?;
-        let sessions = ca_client
+        let sessions = http1_client
             .get(format!("{base}/api/sessions"))
             .header(COOKIE, cookie)
             .send()
@@ -265,6 +269,88 @@ async fn native_https_startup_and_boundaries_are_executable() -> Result<()> {
             .await?;
         if push.status() != reqwest::StatusCode::OK {
             bail!("authenticated Web Push status failed: {}", push.status());
+        }
+
+        let next_pairing = http1_client
+            .post(format!("{base}/api/auth/pairing"))
+            .header(ORIGIN, &base)
+            .header(CONTENT_TYPE, "application/json")
+            .header(COOKIE, cookie)
+            .body("{}")
+            .send()
+            .await?;
+        if next_pairing.status() != reqwest::StatusCode::OK {
+            bail!(
+                "authenticated pairing challenge creation failed: {}",
+                next_pairing.status()
+            );
+        }
+        let next_pairing_body = next_pairing.bytes().await?;
+        let next_code = serde_json::from_slice::<serde_json::Value>(&next_pairing_body)?
+            .get("pairingCode")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+            .context("second pairing code missing")?;
+        let h2_headers = directory.join("http2-pairing-headers.txt");
+        let h2_pairing = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--http2",
+                "--cacert",
+                ca.to_str().context("CA path")?,
+                "--header",
+                &format!("Origin: {base}"),
+                "--header",
+                "Content-Type: application/json",
+                "--data",
+                &serde_json::to_string(
+                    &json!({"code":next_code,"deviceName":"native-https-http2"}),
+                )?,
+                "--dump-header",
+                h2_headers.to_str().context("HTTP/2 header path")?,
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                &format!("{base}/api/auth/pair"),
+            ])
+            .output()?;
+        if !h2_pairing.status.success()
+            || String::from_utf8_lossy(&h2_pairing.stdout).trim() != "200"
+        {
+            bail!(
+                "HTTP/2 pairing failed: status={} body={} stderr={}",
+                h2_pairing.status,
+                String::from_utf8_lossy(&h2_pairing.stdout).trim(),
+                String::from_utf8_lossy(&h2_pairing.stderr).trim()
+            );
+        }
+        let h2_header_text = fs::read_to_string(&h2_headers)?;
+        if !h2_header_text.lines().any(|line| {
+            line.to_ascii_lowercase().starts_with("set-cookie:") && line.contains("Secure")
+        }) {
+            bail!("HTTP/2 pairing did not return a Secure cookie");
+        }
+        let h2_cookie = h2_header_text
+            .lines()
+            .find_map(|line| {
+                let value = line
+                    .strip_prefix("set-cookie:")
+                    .or_else(|| line.strip_prefix("Set-Cookie:"))?;
+                value.trim().split(';').next().map(str::to_owned)
+            })
+            .context("HTTP/2 pairing cookie missing")?;
+        let h2_sessions = ca_client
+            .get(format!("{base}/api/sessions"))
+            .header(COOKIE, &h2_cookie)
+            .send()
+            .await?;
+        if h2_sessions.status() != reqwest::StatusCode::OK {
+            bail!(
+                "HTTP/2 paired cookie was not accepted: {}",
+                h2_sessions.status()
+            );
         }
         let ws_status = Command::new("curl")
             .args([
@@ -299,6 +385,45 @@ async fn native_https_startup_and_boundaries_are_executable() -> Result<()> {
                 "authenticated WSS did not upgrade: {}",
                 String::from_utf8_lossy(&ws_status.stdout)
             );
+        }
+        for path in [
+            "/api/v2/sessions/nonexistent/events",
+            "/api/agents/runtime/sessions/opencode/default/nonexistent/events",
+        ] {
+            let cross_origin_ws = Command::new("curl")
+                .args([
+                    "--silent",
+                    "--show-error",
+                    "--output",
+                    "/dev/null",
+                    "--write-out",
+                    "%{http_code}",
+                    "--cacert",
+                    ca.to_str().context("CA path")?,
+                    "--max-time",
+                    "3",
+                    "--http1.1",
+                    "--cookie",
+                    &h2_cookie,
+                    "-H",
+                    "Origin: https://cross-origin.invalid",
+                    "-H",
+                    "Connection: Upgrade",
+                    "-H",
+                    "Upgrade: websocket",
+                    "-H",
+                    "Sec-WebSocket-Version: 13",
+                    "-H",
+                    "Sec-WebSocket-Key: Y29kZXhzcGlsb3Q=",
+                    &format!("{base}{path}"),
+                ])
+                .output()?;
+            if String::from_utf8_lossy(&cross_origin_ws.stdout).trim() != "403" {
+                bail!(
+                    "cross-origin WSS was not rejected for {path}: {}",
+                    String::from_utf8_lossy(&cross_origin_ws.stdout).trim()
+                );
+            }
         }
         stop(&mut https).await?;
 
