@@ -220,7 +220,8 @@ esac
 node "$repo/scripts/compatibility/aggregate-results.mjs" --jsonl "$jsonl" --artifact "$artifact" --output "$report_dir/executable-results.json" > "$report_dir/aggregate.log"
 node "$repo/scripts/compatibility/render-results.mjs" --results "$report_dir/executable-results.json" --report-dir "$report_dir"
 if [[ "$mode" == complete ]]; then
-  if ! node "$repo/scripts/compatibility/capability-report.mjs" --matrix "$repo/tests/acceptance/capability-matrix.json" --definitions "$repo/tests/acceptance/test-definitions.json" --results "$report_dir/executable-results.json" --report-dir "$report_dir/capabilities"; then overall=1; fi
+  # Apply the same per-distribution provenance and acceptance rules as CI.
+  if ! node "$repo/scripts/compatibility/final-gate.mjs" --results-dir "$report_dir" --artifact "$artifact" --output "${report_dir%/}-final"; then overall=1; fi
 fi
 printf 'Results: %s\n' "$report_dir/executable-results.json"
 printf 'Overall: %s\n' "$([[ $overall == 0 ]] && echo PASS || echo FAIL)"

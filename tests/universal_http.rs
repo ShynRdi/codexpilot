@@ -382,7 +382,8 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
                 }
             }
         })
-        .await??;
+        .await
+        .context("waiting for streamed ACP permission")??;
         let _ = permission;
 
         let permissions = client
@@ -410,7 +411,10 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
         let mut saw_delta = false;
         let mut saw_completion = false;
         for _ in 0..8 {
-            let message = match timeout(Duration::from_secs(5), socket.next()).await? {
+            let message = match timeout(Duration::from_secs(5), socket.next())
+                .await
+                .context("waiting for streamed ACP delta and completion")?
+            {
                 Some(message) => message?,
                 None => break,
             };

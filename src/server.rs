@@ -1924,8 +1924,8 @@ fn spawn_acp_ingestion(
     native_session_id: String,
     runtime_generation: String,
 ) {
+    let mut events = runtime.events();
     tokio::spawn(async move {
-        let mut events = runtime.events();
         let mut last_turn_id: Option<String> = None;
         while let Ok(event) = events.recv().await {
             if event["method"] == "acp/disconnected" {
@@ -2506,13 +2506,41 @@ async fn v2_events_ws(
                     if sequence <= cursor {
                         continue;
                     }
-                    cursor = sequence;
-                    if socket
-                        .send(Message::Text(event.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    // ACP ingestion and prompt completion can publish in a
+                    // different order from their SQLite commits. Drain the
+                    // journal in sequence order before advancing the cursor.
+                    while cursor < sequence {
+                        let Ok(page) = store.events(&session_id, cursor, 500) else {
+                            return;
+                        };
+                        if page.is_empty() {
+                            return;
+                        }
+                        for committed in page {
+                            let Some(committed_sequence) = committed["sequence"].as_i64() else {
+                                return;
+                            };
+                            if committed_sequence > cursor.saturating_add(1) {
+                                let gap = session_events::envelope(
+                                    &session_id,
+                                    None,
+                                    cursor.saturating_add(1),
+                                    "event.gap",
+                                    json!({"after":cursor,"reload":"snapshot"}),
+                                    unix_now(),
+                                );
+                                let _ = socket.send(Message::Text(gap.to_string().into())).await;
+                                return;
+                            }
+                            if socket
+                                .send(Message::Text(committed.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            cursor = committed_sequence;
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
