@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "custom-acp",
+  "displayName": "Custom ACP",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": [],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": [],
+  "authenticationInstructions": "Configure and authenticate the explicitly selected local executable yourself.",
+  "officialDocumentation": "https://agentclientprotocol.com/",
+  "supportedAdapterVersions": ["acp-v1"],
+  "knownLimitations": ["Executable, arguments and workspace roots are operator-local configuration and are never accepted from remote requests."]
+}

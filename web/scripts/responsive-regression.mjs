@@ -88,11 +88,18 @@ function reportLatestPosition(label) {
 }
 function clickText(selector, text) { const element = [...doc().querySelectorAll(selector)].find((item) => item.textContent?.includes(text)); if (!element) throw new Error('Missing ' + text); element.click(); }
 async function screen(label, selector, text) { clickText(selector, text); await sleep(120); reportOverflow(label); }
+async function openMoreCard(label, title) {
+  clickText('.mobile-tabs .nav-button', 'More');
+  await until(() => Boolean(doc().querySelector('[data-testid="more-root"]')), label + ' More screen');
+  clickText('.more-card', title);
+  await until(() => Boolean(doc().querySelector('.screen')), label + ' screen');
+}
 async function run() {
   await until(() => Boolean(doc().querySelector('.app-shell')), 'authenticated app shell');
   await sleep(250);
   if (new URL(location.href).searchParams.has('usage-screenshot')) {
-    clickText('.mobile-tabs .nav-button', 'Usage');
+    await openMoreCard('Usage screenshot', 'Usage');
+    await until(() => Boolean(doc().querySelector('.usage-screen')), 'Usage screen');
     await sleep(800);
     result.style.display = 'none';
     return;
@@ -110,10 +117,14 @@ async function run() {
   }
   reportOverflow('home');
   reportMobileEditors('home');
+  await screen('agents', '.mobile-tabs .nav-button', 'Agents');
+  await until(() => doc().querySelector('.topbar-title')?.textContent?.includes('Agents'), 'Agents screen');
+  reportMobileEditors('agents');
   await screen('workspaces', '.mobile-tabs .nav-button', 'Projects');
   reportMobileEditors('workspaces');
   await screen('activity', '.mobile-tabs .nav-button', 'Activity');
-  await screen('usage', '.mobile-tabs .nav-button', 'Usage');
+  await openMoreCard('Usage', 'Usage');
+  await until(() => Boolean(doc().querySelector('.usage-screen')), 'Usage screen');
   reportOverflow('usage');
   reportMobileEditors('usage');
   await screen('more', '.mobile-tabs .nav-button', 'More');

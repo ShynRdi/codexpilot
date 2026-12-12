@@ -1,0 +1,62 @@
+name: Native platform execution
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - scripts/**
+      - .github/workflows/native-platform.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - scripts/**
+      - .github/workflows/native-platform.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: x86_64, runner: ubuntu-24.04 }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: macos, arch: x86_64, runner: macos-15-intel }
+          - { os: macos, arch: arm64, runner: macos-15 }
+          - { os: windows, arch: x86_64, runner: windows-latest }
+          - { os: windows, arch: arm64, runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Rust quality gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Build native release binary
+        run: cargo build --locked --release
+      - name: Execute native release binary on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./target/release/codexpilot --version
+      - name: Execute native release binary on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\release\codexpilot.exe --version
+      - name: Run deterministic ACP subprocess integration
+        run: cargo test --locked --test acp_runtime -- --nocapture
+      - name: Execute Windows installer and rollback fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\test-installer.ps1

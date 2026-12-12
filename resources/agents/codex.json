@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "codex",
+  "displayName": "OpenAI Codex",
+  "protocol": "native-app-server",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["codex"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": [],
+  "authenticationInstructions": "Use the existing Codex CLI authentication flow. CodexPilot never reads or copies its credentials.",
+  "officialDocumentation": "https://developers.openai.com/codex",
+  "supportedAdapterVersions": ["native-app-server"] ,
+  "knownLimitations": ["Native v2 mutation migration remains disabled until version-matched event evidence is available."]
+}

@@ -1,10 +1,17 @@
+#[cfg(unix)]
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(unix)]
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::{env, fs, path::PathBuf, process};
+#[cfg(unix)]
 use tokio::net::UnixListener;
+#[cfg(unix)]
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
+#[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let socket = env::args().nth(1).context("socket path required")?;
@@ -73,6 +80,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn main() {}
+
+#[cfg(unix)]
 fn params_text(params: &Value) -> String {
     params["input"]
         .as_array()
@@ -83,6 +94,7 @@ fn params_text(params: &Value) -> String {
         .join(" ")
 }
 
+#[cfg(unix)]
 fn response(method: &str, params: &Value) -> Value {
     match method {
         "initialize" => {

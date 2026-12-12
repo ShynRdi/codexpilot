@@ -28,13 +28,19 @@ A, B, STORED = "fixture-thread-a", "fixture-thread-b", "fixture-stored"
 WORKSPACE = "/tmp/codexpilot-ui-test-only"
 VIEWPORTS = [
     ("iphone-small", 320, 568, True),
+    ("iphone-small-tall", 320, 844, True),
     ("iphone-375", 375, 667, True),
     ("iphone-390", 390, 844, True),
     ("iphone-430", 430, 932, True),
     ("keyboard-like", 390, 480, True),
     ("landscape", 844, 390, True),
     ("tablet", 768, 1024, True),
+    ("tablet-wide", 820, 1180, True),
+    ("desktop-compact", 1024, 768, False),
     ("desktop", 1280, 900, False),
+    ("desktop-wide", 1440, 900, False),
+    ("desktop-full-hd", 1920, 1080, False),
+    ("desktop-ultrawide", 2560, 1200, False),
 ]
 
 
@@ -107,6 +113,12 @@ class Fixture:
         self.sockets = {}
         self.history_error = False
         self.approvals = []
+        self.v2_messages = []
+        self.v2_permissions = []
+        self.v2_sequence = 1
+        self.v2_turn_id = None
+        self.v2_socket = None
+        self.v2_catalog_pages = 0
         self.thread = {
             A: {"id": A, "name": "UI test alpha", "model": "fixture-model",
                 "status": {"type": "idle"}, "updatedAt": "2026-12-01T10:00:00Z"},
@@ -118,8 +130,14 @@ class Fixture:
 
     def ws(self, route):
         url = urlparse(route.url)
-        if url.netloc != urlparse(ORIGIN).netloc or not url.path.startswith("/api/events/"):
+        if url.netloc != urlparse(ORIGIN).netloc or not (
+                url.path.startswith("/api/events/")
+                or url.path == "/api/v2/sessions/internal-fixture-session/events"):
             route.close()
+            return
+        if url.path.startswith("/api/v2/"):
+            self.v2_socket = route
+            route.on_message(lambda _: None)
             return
         thread = url.path.rsplit("/", 1)[-1]
         if thread not in self.thread:
@@ -131,6 +149,21 @@ class Fixture:
     def event(self, thread, method, params):
         require(thread in self.sockets, "No fixture WebSocket for thread")
         self.sockets[thread].send(json.dumps({"method": method, "params": params}))
+
+    def v2_event(self, kind, payload=None, sequence=None, turn_id=None):
+        require(self.v2_socket is not None, "No fixture v2 WebSocket")
+        if sequence is None:
+            self.v2_sequence += 1
+            sequence = self.v2_sequence
+        else:
+            self.v2_sequence = max(self.v2_sequence, sequence)
+        self.v2_socket.send(json.dumps({"schemaVersion": 1,
+                                        "sessionId": "internal-fixture-session",
+                                        "turnId": turn_id or self.v2_turn_id,
+                                        "sequence": sequence,
+                                        "kind": kind,
+                                        "timestamp": 1796342400,
+                                        "payload": payload or {}}))
 
     def posts(self, suffix=None):
         return [r for r in self.requests if r["method"] != "GET"
@@ -171,8 +204,64 @@ class Fixture:
             return send({"workspaces": {WORKSPACE: [
                 {"loadedOnDaemon": self.loaded[t], "thread": data}
                 for t, data in self.thread.items()]}})
+        if p == "/api/v2/sessions":
+            if req.method == "POST":
+                require(body.get("instanceId") == "fixture-acp", "Managed session used the wrong agent instance")
+                require(body.get("workspace") == WORKSPACE, "Managed session used an unapproved workspace")
+                return send({"id": "internal-fixture-session", "providerId": "custom-acp",
+                             "instanceId": "fixture-acp", "nativeSessionId": "native-fixture-session",
+                             "workspace": WORKSPACE, "title": "Fixture ACP session", "state": "idle"}, 201)
+            self.v2_catalog_pages += 1
+            cursor = urlparse(req.url).query
+            if "cursor=fixture-page-2" in cursor:
+                return send({"items": [{"id": "internal-fixture-session-2", "providerId": "custom-acp", "instanceId": "fixture-acp", "nativeSessionId": "native-fixture-session-2", "workspace": WORKSPACE, "title": "Fixture paginated session", "state": "idle"}], "nextCursor": None})
+            return send({"items": [], "nextCursor": "fixture-page-2"})
+        if p == "/api/v2/agents":
+            return send({"providers": [], "instances": [], "runtime": {
+                "configured": True,
+                "providers": [{"provider": {"providerId": "custom-acp", "displayName": "Fixture ACP"},
+                               "instance": {"instanceId": "fixture-acp"},
+                               "workspaceRoots": [WORKSPACE]}],
+                "sessions": []}})
+        if p == "/api/v2/sessions/internal-fixture-session/snapshot":
+            return send({"session": {"id": "internal-fixture-session", "state": "idle"},
+                         "messages": self.v2_messages,
+                         "pendingPermissions": self.v2_permissions,
+                         "activeTurn": {"id": self.v2_turn_id, "state": "running"} if self.v2_turn_id else None,
+                         "lastEventSequence": self.v2_sequence, "runtimeAvailable": True,
+                         "capabilities": {"streaming": "EXPERIMENTAL", "cancellation": True, "resume": True}})
+        if p == "/api/v2/sessions/internal-fixture-session/messages":
+            return send({"items": self.v2_messages[:1], "nextCursor": None})
+        if p == "/api/v2/sessions/internal-fixture-session/turns" and req.method == "POST":
+            client_request_id = body.get("clientRequestId")
+            self.v2_turn_id = "fixture-turn"
+            self.v2_messages.append({"id": "fixture-user-message", "role": "user", "content": body.get("text", ""), "state": "complete", "clientRequestId": client_request_id})
+            self.v2_event("message.created", {"messageId": "fixture-user-message", "message": {"id": "fixture-user-message", "role": "user", "text": body.get("text", "")}}, turn_id=self.v2_turn_id)
+            self.v2_event("turn.started", {"state": "running"}, turn_id=self.v2_turn_id)
+            return send({"id": self.v2_turn_id, "turnId": self.v2_turn_id, "clientRequestId": client_request_id, "userMessageId": "fixture-user-message"}, 202)
+        if p == "/api/v2/sessions/internal-fixture-session/permissions" and req.method == "GET":
+            return send({"items": self.v2_permissions})
+        permission_match = re.fullmatch(r"/api/v2/sessions/internal-fixture-session/permissions/([^/]+)", p)
+        if permission_match and req.method == "POST":
+            permission_id = permission_match.group(1)
+            permission = next((item for item in self.v2_permissions if item.get("id") == permission_id), None)
+            require(permission is not None, "Unknown permission fixture")
+            require(not permission.get("resolved"), "Permission was submitted twice")
+            if not body.get("cancel") and body.get("optionId") not in [option.get("optionId") for option in permission.get("options", [])]:
+                return send({"error": "Invalid fixture permission option"}, 422)
+            permission["resolved"] = True
+            self.v2_event("permission.resolved", {"permissionId": permission_id}, turn_id=permission.get("turnId"))
+            return send({"resolved": True})
         if p == "/api/capabilities":
             return send({"commands": []})  # Exercise the shipped command registry.
+        if p == "/api/agents":
+            return send({"providers": [{"providerId": "codex", "displayName": "Codex app-server",
+                                         "protocol": "fixture", "version": "test", "status": "VERIFIED"}],
+                         "instances": [], "runtime": {"configured": False, "sessions": []}})
+        if p == "/api/connections":
+            return send({"bind": "127.0.0.1:8787", "loopback": True, "secureOrigin": False,
+                         "providers": [{"id": "loopback", "displayName": "Loopback", "status": "ready",
+                                        "limitation": "Fixture private path"}]})
         if p == "/api/models":
             return send({"data": [
                 {"id": "fixture-catalog", "model": "fixture-model", "displayName": "Fixture model",
@@ -554,11 +643,107 @@ def approval_readonly(page, f):
 
 def nav(page, f):
     home(page)
-    for name in ("Projects", "Activity", "Usage", "More", "Home"):
+    mobile = page.viewport_size["width"] < 768
+    names = ("Projects", "Agents", "Activity", "More", "Home") if mobile else ("Projects", "Agents", "Activity", "Usage", "More", "Home")
+    for name in names:
         page.get_by_role("button", name=re.compile(r"^" + name + r"\b")).filter(visible=True).first.click()
         expect(page.locator(".screen")).to_be_visible()
+        if name == "Agents":
+            expect(page.locator(".topbar-title")).to_contain_text("Agents")
+        if name == "Usage":
+            expect(page.locator(".topbar-title")).to_contain_text("Usage")
+            expect(page.get_by_text("Know the shape of the work.")).to_be_visible()
+        geometry(page)
+    if mobile:
+        page.get_by_role("button", name=re.compile(r"^More\b")).filter(visible=True).first.click()
+        expect(page.get_by_test_id("more-root")).to_be_visible()
+        page.get_by_role("button", name=re.compile(r"^Usage\b")).click()
+        expect(page.get_by_text("Know the shape of the work.")).to_be_visible()
         geometry(page)
     require(not f.posts(), "Read-only navigation emitted mutations")
+
+
+def agent_connectivity_surfaces(page, f):
+    home(page)
+    page.locator('[data-testid="more-primary-nav"]:visible, [data-testid="more-primary-mobile"]:visible').first.click()
+    expect(page.get_by_test_id("more-root")).to_be_visible()
+    page.get_by_role("button", name=re.compile(r"Agent monitor")).click()
+    expect(page.get_by_text("Managed ACP runtime is not configured")).to_be_visible()
+    geometry(page)
+    page.get_by_test_id("more-back").click()
+    expect(page.get_by_test_id("more-root")).to_be_visible()
+    page.get_by_role("button", name=re.compile(r"Connectivity")).click()
+    expect(page.get_by_text("Private by default.")).to_be_visible()
+    expect(page.get_by_text("Loopback")).to_be_visible()
+    require(not f.posts(), "Agent/connectivity read-only surfaces emitted mutations")
+
+
+def unified_new_session(page, f):
+    home(page)
+    page.get_by_role("button", name="New session", exact=True).first.click()
+    expect(page.get_by_role("dialog", name="Choose an agent and workspace")).to_be_visible()
+    page.get_by_label("Agent instance").select_option("fixture-acp")
+    page.locator("#cwd").select_option(WORKSPACE)
+    page.get_by_role("button", name="Create session", exact=True).click()
+    expect(page.locator(".conversation-screen")).to_be_visible()
+    expect(page.get_by_text("Fixture ACP session")).to_be_visible()
+    created = f.posts("/api/v2/sessions")
+    require(len(created) == 1 and created[0]["body"]["instanceId"] == "fixture-acp",
+            f"Managed session was not created through v2: {created}")
+
+
+def create_unified(page, f):
+    home(page)
+    page.get_by_role("button", name="New session", exact=True).first.click()
+    expect(page.get_by_role("dialog", name="Choose an agent and workspace")).to_be_visible()
+    page.get_by_label("Agent instance").select_option("fixture-acp")
+    page.locator("#cwd").select_option(WORKSPACE)
+    page.get_by_role("button", name="Create session", exact=True).click()
+    expect(page.locator(".conversation-screen")).to_be_visible()
+    page.wait_for_timeout(200)
+    require(f.v2_socket is not None, "Unified conversation did not open its event stream")
+
+
+def unified_rendering_and_permissions(page, f):
+    f.v2_messages = [{"id": "fixture-assistant", "role": "assistant",
+                      "content": "# Fixture response\n\n- safe list\n- `/very/long/path`\n\n| key | value |\n| --- | --- |\n| one | two |\n\n```rust\nfn main() {}\n```"}]
+    f.v2_permissions = [{"id": "fixture-permission", "turnId": "fixture-turn",
+                         "agent": "Fixture ACP", "action": "Run fixture command",
+                         "expiresAt": 4102444800,
+                         "options": [{"optionId": "allow-once", "label": "Allow once"},
+                                     {"optionId": "deny", "label": "Deny"}]}]
+    create_unified(page, f)
+    expect(page.get_by_role("heading", name="Fixture response")).to_be_visible()
+    expect(page.locator(".message-bubble table")).to_be_visible()
+    expect(page.locator(".code-block code.language-rust")).to_contain_text("fn main")
+    expect(page.get_by_role("article", name="Agent permission request")).to_contain_text("Run fixture command")
+    page.get_by_role("button", name="Allow once").click()
+    expect(page.locator(".approval-card")).to_have_count(0)
+    require(len(f.posts("/permissions/fixture-permission")) == 1,
+            "Permission decision was not sent exactly once")
+
+
+def unified_event_reconciliation(page, f):
+    create_unified(page, f)
+    editor = page.get_by_label("Message agent")
+    editor.fill("fixture prompt")
+    page.locator(".send-button").click()
+    require(len(f.posts("/api/v2/sessions/internal-fixture-session/turns")) == 1,
+            "Prompt was not accepted exactly once")
+    f.v2_event("message.delta", {"messageId": "fixture-assistant", "text": "streamed once"}, sequence=50, turn_id="fixture-turn")
+    f.v2_event("message.delta", {"messageId": "fixture-assistant", "text": "streamed once"}, sequence=50, turn_id="fixture-turn")
+    f.v2_event("message.completed", {"messageId": "fixture-assistant"}, sequence=51, turn_id="fixture-turn")
+    expect(page.locator('[data-message-id="fixture-assistant"]')).to_have_count(1)
+    expect(page.locator('[data-message-id="fixture-assistant"]')).to_contain_text("streamed once")
+    require(page.locator('[data-message-id="fixture-assistant"] >> text=streamed once').count() == 1,
+            "Duplicate normalized event duplicated assistant text")
+
+
+def unified_catalog_pagination(page, f):
+    home(page)
+    page.wait_for_timeout(300)
+    require(f.v2_catalog_pages >= 2, "Unified catalog stopped after its first cursor page")
+    require(not f.unknown, f"Unexpected catalog fixture endpoints: {f.unknown}")
 
 
 def focus_touch(page, f):
@@ -583,6 +768,11 @@ CASES = {
     "steer-interrupt": steer_interrupt, "stored-resume": stored_resume, "pairing": pairing,
     "attachment": attachment, "queue": queue, "approval-readonly": approval_readonly,
     "navigation": nav, "focus-touch": focus_touch,
+    "agent-connectivity": agent_connectivity_surfaces,
+    "unified-new-session": unified_new_session,
+    "unified-rendering-permissions": unified_rendering_and_permissions,
+    "unified-event-reconciliation": unified_event_reconciliation,
+    "unified-catalog-pagination": unified_catalog_pagination,
 }
 
 
@@ -628,6 +818,8 @@ def run(args, dist, digest):
                             if engine != "firefox":
                                 options["is_mobile"] = mobile
                             context = browser.new_context(**options)
+                            if args.theme:
+                                context.add_init_script(f"localStorage.setItem('codexpilot-theme', {json.dumps(args.theme)});")
                             context.set_default_timeout(6000)
                             context.route("**/*", fixture.route)
                             context.route_web_socket("**/*", fixture.ws)
@@ -688,6 +880,7 @@ def main():
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--all-viewports", action="store_true")
     parser.add_argument("--screenshots", action="store_true")
+    parser.add_argument("--theme", choices=("dark", "light"), help="Set the application theme before loading the fixture")
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("ui-behavior-results"))
     args = parser.parse_args()

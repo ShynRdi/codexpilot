@@ -1,4 +1,4 @@
-const CACHE = "codexpilot-shell-v15-service-worker-syntax";
+const CACHE = "codexpilot-shell-v16";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
 
 self.addEventListener("install", (event) => {
@@ -10,7 +10,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((key) => key !== CACHE)
+        keys.filter((key) => key.startsWith("codexpilot-shell-") && key !== CACHE)
           .map((key) => caches.delete(key))
       ))
       .then(() => self.clients.claim())
@@ -20,13 +20,18 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
+  if (request.method !== "GET" || url.origin !== self.location.origin ||
+      url.pathname.startsWith("/api/") || url.pathname === "/healthz" ||
+      url.pathname === "/RELEASE_ID") return;
   event.respondWith(
     fetch(request).then((response) => {
-      const copy = response.clone();
-      caches.open(CACHE).then((cache) => cache.put(request, copy));
+      if (response.ok) {
+        const copy = response.clone();
+        event.waitUntil(caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => {}));
+      }
       return response;
-    }).catch(() => caches.match(request).then((cached) => cached || caches.match("/"))),
+    }).catch(async () => (await caches.match(request)) ||
+      (request.mode === "navigate" ? await caches.match("/") : undefined) || Response.error()),
   );
 });
 

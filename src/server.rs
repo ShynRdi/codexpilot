@@ -4,7 +4,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Path, State,
     },
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, Version},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::SocketAddr,
     path::{Component, Path as FsPath, PathBuf},
@@ -27,13 +27,25 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(any(unix, windows))]
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 use tokio::{process::Command, time::timeout};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 use codexpilot::{
-    commands, relevant_event,
+    acp_runtime::ManagedAcpRuntime,
+    agent::{
+        negotiated_capability_snapshot, AgentProvider, AgentRegistry, ManagedAcpProvider,
+        SessionIdentity,
+    },
+    agents::supervisor::{Reservation, SessionCapacity},
+    commands, connection, connection_setup, platform, relevant_event, session_events,
     telemetry::{RateLimitResponse, TelemetryStore},
+    turn_coordinator::TurnCoordinator,
+    universal::{PermissionInput, TurnReservation, UniversalStore},
     ApprovalDecision, Client, CODEX_PROTOCOL_VERSION,
 };
 
@@ -44,10 +56,10 @@ use productivity::{ProductivityStore, PromptInput, WorkflowInput};
 mod push;
 use push::{PushKeys, PushSender, PushSubscriptionData, VapidState};
 
-const COOKIE_NAME: &str = "cp_auth";
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_LIMIT: usize = 5;
-const AUTH_SCHEMA_VERSION: u32 = 2;
+const LEGACY_AUTH_SCHEMA_VERSION: u32 = 2;
+const AUTH_SCHEMA_VERSION: u32 = 3;
 const DEVICE_LIMIT: usize = 8;
 const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 const PAIRING_ATTEMPT_LIMIT: u32 = 8;
@@ -65,13 +77,546 @@ pub struct ServerOptions {
 
 #[derive(Clone)]
 struct AppState {
-    client: Client,
+    client: NativeProvider,
     events: broadcast::Sender<Value>,
     auth: Arc<AuthState>,
     attachments: Arc<AttachmentStore>,
     telemetry: Arc<TelemetryStore>,
     productivity: Arc<ProductivityStore>,
+    universal: Arc<UniversalStore>,
+    turns: TurnCoordinator,
+    universal_events: broadcast::Sender<Value>,
     push: Arc<PushSender>,
+    agents: AgentRegistry,
+    connections: connection::ConnectionSnapshot,
+    acp: Arc<AcpManager>,
+}
+
+#[derive(Clone)]
+struct NativeProvider {
+    connected: Option<Client>,
+}
+
+impl NativeProvider {
+    fn new(client: Option<Client>) -> Self {
+        Self { connected: client }
+    }
+
+    fn require(&self) -> Result<&Client, ApiError> {
+        self.connected
+            .as_ref()
+            .ok_or_else(ApiError::agent_unavailable)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.as_ref().is_some_and(Client::is_connected)
+    }
+
+    fn connected(&self) -> Option<&Client> {
+        self.connected.as_ref()
+    }
+}
+
+#[cfg(unix)]
+fn spawn_local_management(auth: Arc<AuthState>) {
+    let path = auth.path.with_file_name("codexpilot-management.sock");
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else {
+        return;
+    };
+    // `from_std` requires a nonblocking descriptor. Keeping this conversion
+    // explicit also ensures the local management endpoint never blocks the
+    // Tokio executor while pairing requests are handled.
+    if listener.set_nonblocking(true).is_err() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    let listener = UnixListener::from_std(listener).ok();
+    let Some(listener) = listener else { return };
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_local_management_stream(stream, Arc::clone(&auth)));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn spawn_local_management(auth: Arc<AuthState>) {
+    let pipe = management_pipe_name(&auth.path);
+    tokio::spawn(async move {
+        loop {
+            let server = match current_user_management_pipe(&pipe) {
+                Ok(server) => server,
+                Err(_) => return,
+            };
+            if server.connect().await.is_err() {
+                continue;
+            }
+            tokio::spawn(serve_local_management_stream(server, Arc::clone(&auth)));
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_local_management(_auth: Arc<AuthState>) {}
+
+#[cfg(any(unix, windows))]
+async fn serve_local_management_stream<S>(stream: S, auth: Arc<AuthState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
+    let mut lines = BufReader::new(read).lines();
+    let Some(Ok(line)) = lines.next_line().await.transpose() else {
+        return;
+    };
+    let request = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+    let response = match request["method"].as_str() {
+        Some("pairing.get") => auth
+            .config
+            .lock()
+            .ok()
+            .and_then(|config| config.pairing.clone())
+            .map_or_else(
+                || json!({"error":"no active pairing challenge"}),
+                |pairing| json!({"code":pairing.code,"expiresAt":pairing.expires_at}),
+            ),
+        Some("pairing.rotate") => match auth.config.lock() {
+            Ok(mut config) => match new_pairing_challenge() {
+                Ok(pairing) => {
+                    let response = json!({"code":pairing.code,"expiresAt":pairing.expires_at});
+                    config.pairing = Some(pairing);
+                    match save_config(&auth.path, &config) {
+                        Ok(()) => response,
+                        Err(error) => json!({"error":error.to_string()}),
+                    }
+                }
+                Err(error) => json!({"error":error.to_string()}),
+            },
+            Err(_) => json!({"error":"authentication state is unavailable"}),
+        },
+        _ => json!({"error":"unsupported local management method"}),
+    };
+    let _ = write.write_all(format!("{}\n", response).as_bytes()).await;
+    let _ = write.shutdown().await;
+}
+
+#[cfg(windows)]
+pub(crate) fn management_pipe_name(path: &FsPath) -> String {
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let suffix = digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(r"\\.\pipe\codexpilot-management-{suffix}")
+}
+
+#[cfg(windows)]
+fn current_user_management_pipe(
+    name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, LocalFree, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        },
+        System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES,
+        },
+    };
+
+    let security = OsStr::new("D:P(A;;GA;;;CO)")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    let mut descriptor_size = 0;
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            security.as_ptr(),
+            1,
+            &mut descriptor,
+            &mut descriptor_size,
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65_536,
+            65_536,
+            0,
+            &attrs,
+        )
+    };
+    unsafe { LocalFree(descriptor) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        return Err(if error == ERROR_INVALID_PARAMETER {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid management pipe")
+        } else {
+            std::io::Error::from_raw_os_error(error as i32)
+        });
+    }
+    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(handle as _) }
+}
+
+#[derive(Clone)]
+struct AcpManager {
+    providers: Arc<HashMap<String, ManagedAcpProvider>>,
+    workspace_roots: Arc<HashMap<String, Vec<PathBuf>>>,
+    sessions: Arc<Mutex<HashMap<SessionIdentity, ManagedAcpRuntime>>>,
+    runtime_generations: Arc<Mutex<HashMap<SessionIdentity, String>>>,
+    reservations: Arc<Mutex<HashMap<SessionIdentity, Reservation>>>,
+    recovering: Arc<Mutex<HashSet<SessionIdentity>>>,
+    negotiated_capabilities: Arc<Mutex<HashMap<String, Value>>>,
+    capacity: Arc<SessionCapacity>,
+}
+
+impl AcpManager {
+    fn from_config_path(path: &FsPath) -> Result<Self> {
+        if path.exists() {
+            let config = codexpilot::agent::load_config(path)?;
+            let current = std::env::current_dir()?;
+            let mut providers = HashMap::new();
+            let mut workspace_roots = HashMap::new();
+            for value in config
+                .providers
+                .into_iter()
+                .filter(|value| value.enabled && value.protocol == "acp")
+            {
+                let cwd = value
+                    .workspace_roots
+                    .first()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| current.clone());
+                let provider = ManagedAcpProvider::from_configured(&value, cwd)?;
+                workspace_roots.insert(
+                    value.instance_id.clone(),
+                    value
+                        .workspace_roots
+                        .into_iter()
+                        .filter_map(|root| fs::canonicalize(root).ok())
+                        .collect(),
+                );
+                providers.insert(value.instance_id, provider);
+            }
+            return Ok(Self::with_providers(providers, workspace_roots));
+        }
+        Self::from_env()
+    }
+
+    fn with_providers(
+        providers: HashMap<String, ManagedAcpProvider>,
+        workspace_roots: HashMap<String, Vec<PathBuf>>,
+    ) -> Self {
+        Self {
+            providers: Arc::new(providers),
+            workspace_roots: Arc::new(workspace_roots),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            runtime_generations: Arc::new(Mutex::new(HashMap::new())),
+            reservations: Arc::new(Mutex::new(HashMap::new())),
+            recovering: Arc::new(Mutex::new(HashSet::new())),
+            negotiated_capabilities: Arc::new(Mutex::new(HashMap::new())),
+            capacity: Arc::new(SessionCapacity::new(SessionCapacity::DEFAULT_LIMIT)),
+        }
+    }
+
+    fn from_env() -> Result<Self> {
+        let Some(executable) = std::env::var_os("CODEXPILOT_ACP_EXECUTABLE") else {
+            return Ok(Self::with_providers(HashMap::new(), HashMap::new()));
+        };
+        let provider_id =
+            std::env::var("CODEXPILOT_ACP_PROVIDER").unwrap_or_else(|_| "custom-acp".to_owned());
+        let cwd = std::env::var_os("CODEXPILOT_ACP_CWD")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let mut provider =
+            ManagedAcpProvider::for_known_provider(&provider_id, PathBuf::from(executable), cwd)?;
+        if provider_id == "custom-acp" {
+            let args = match std::env::var("CODEXPILOT_ACP_ARGS") {
+                Ok(value) => serde_json::from_str::<Vec<String>>(&value)
+                    .context("CODEXPILOT_ACP_ARGS must be a JSON string array")?,
+                Err(_) => Vec::new(),
+            };
+            provider.config.args = args;
+        }
+        if let Some(instance_id) = std::env::var_os("CODEXPILOT_ACP_INSTANCE") {
+            provider.config.instance_id = instance_id.to_string_lossy().into_owned();
+        }
+        provider.config.validate()?;
+        let instance_id = provider.config.instance_id.clone();
+        let cwd = provider.config.cwd.clone();
+        Ok(Self::with_providers(
+            HashMap::from([(instance_id.clone(), provider)]),
+            HashMap::from([(instance_id, vec![cwd])]),
+        ))
+    }
+
+    fn snapshot(&self) -> Value {
+        let negotiated = self
+            .negotiated_capabilities
+            .lock()
+            .map(|values| values.clone())
+            .unwrap_or_default();
+        let providers = self
+            .providers
+            .values()
+            .map(|value| {
+                let mut provider = serde_json::to_value(value.descriptor()).unwrap_or_else(|_| json!({}));
+                if let Some(capabilities) = negotiated.get(&value.config.instance_id) {
+                    provider["capabilities"] = capabilities.clone();
+                }
+                json!({
+                    "provider": provider,
+                    "instance": value.instances().into_iter().next(),
+                    "workspaceRoots": self.workspace_roots.get(&value.config.instance_id).cloned().unwrap_or_default(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let sessions = self
+            .sessions
+            .lock()
+            .map(|values| {
+                values
+                    .keys()
+                    .map(|identity| {
+                        json!({
+                            "providerId": identity.provider_id,
+                            "instanceId": identity.instance_id,
+                            "nativeSessionId": identity.native_session_id,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        json!({"configured": !providers.is_empty(), "providers": providers, "sessions": sessions, "capacity": {"active": sessions.len(), "limit": SessionCapacity::DEFAULT_LIMIT}})
+    }
+
+    fn validate_workspace(&self, instance_id: &str, cwd: &FsPath) -> Result<()> {
+        let roots = self
+            .workspace_roots
+            .get(instance_id)
+            .context("no workspace roots are configured for this agent instance")?;
+        if roots.is_empty() || !roots.iter().any(|root| cwd.starts_with(root)) {
+            bail!("workspace is outside the configured roots for this agent instance")
+        }
+        Ok(())
+    }
+
+    fn has_provider(&self, instance_id: &str) -> bool {
+        self.providers.contains_key(instance_id)
+    }
+
+    fn display_name(&self, instance_id: &str) -> Option<String> {
+        self.providers
+            .get(instance_id)
+            .map(|provider| provider.descriptor.display_name.clone())
+    }
+
+    fn negotiated_capabilities(&self, instance_id: &str) -> Option<Value> {
+        self.negotiated_capabilities
+            .lock()
+            .ok()
+            .and_then(|values| values.get(instance_id).cloned())
+    }
+
+    async fn create_session(
+        &self,
+        instance_id: Option<&str>,
+        cwd: &FsPath,
+    ) -> Result<SessionIdentity> {
+        let provider = match instance_id {
+            Some(id) => self
+                .providers
+                .get(id)
+                .context("exact managed ACP instance is not configured")?,
+            None => self
+                .providers
+                .values()
+                .next()
+                .context("no managed ACP provider is configured")?,
+        };
+        self.validate_workspace(&provider.config.instance_id, cwd)?;
+        let reservation = self
+            .capacity
+            .reserve()
+            .context("managed ACP session limit reached; close an existing session first")?;
+        let (runtime, initialize) = provider.connect_with_capabilities().await?;
+        self.negotiated_capabilities
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(
+                provider.config.instance_id.clone(),
+                negotiated_capability_snapshot(&initialize),
+            );
+        let native_session_id = runtime.new_session(cwd).await?;
+        let identity = runtime.identity(&native_session_id)?;
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), runtime);
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), random_hex(16)?);
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), reservation);
+        Ok(identity)
+    }
+
+    async fn close(&self, identity: &SessionIdentity) -> Result<()> {
+        let runtime = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity)
+            .context("exact ACP provider, instance and session identity is not active")?;
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity);
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .remove(identity);
+        runtime.shutdown().await
+    }
+
+    async fn resume(
+        &self,
+        identity: &SessionIdentity,
+        cwd: &FsPath,
+    ) -> Result<(ManagedAcpRuntime, bool)> {
+        if let Ok(runtime) = self.runtime(identity) {
+            if runtime.is_connected() {
+                return Ok((runtime, false));
+            }
+            self.remove_disconnected(identity);
+        }
+        {
+            let mut recovering = self
+                .recovering
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?;
+            if !recovering.insert(identity.clone()) {
+                bail!("session resume is already in progress")
+            }
+        }
+        let result = self.resume_inner(identity, cwd).await;
+        if let Ok(mut recovering) = self.recovering.lock() {
+            recovering.remove(identity);
+        }
+        result.map(|runtime| (runtime, true))
+    }
+
+    async fn resume_inner(
+        &self,
+        identity: &SessionIdentity,
+        cwd: &FsPath,
+    ) -> Result<ManagedAcpRuntime> {
+        self.validate_workspace(&identity.instance_id, cwd)?;
+        let provider = self
+            .providers
+            .get(&identity.instance_id)
+            .context("exact managed ACP instance is not configured")?;
+        let reservation = self
+            .capacity
+            .reserve()
+            .context("managed ACP session limit reached; close an existing session first")?;
+        let (runtime, initialize) = provider.connect_with_capabilities().await?;
+        if initialize["agentCapabilities"]["loadSession"] != true {
+            let _ = runtime.shutdown().await;
+            bail!("ACP session loading is unsupported")
+        }
+        if let Err(error) = runtime.load_session(&identity.native_session_id, cwd).await {
+            let _ = runtime.shutdown().await;
+            drop(reservation);
+            return Err(error);
+        }
+        let runtime_identity = runtime.identity(&identity.native_session_id)?;
+        if runtime_identity != *identity {
+            let _ = runtime.shutdown().await;
+            drop(reservation);
+            bail!("ACP runtime returned a mismatched session identity")
+        }
+        let generation = random_hex(16)?;
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), runtime.clone());
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), generation);
+        self.reservations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(identity.clone(), reservation);
+        self.negotiated_capabilities
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .insert(
+                identity.instance_id.clone(),
+                negotiated_capability_snapshot(&initialize),
+            );
+        Ok(runtime)
+    }
+
+    fn runtime_generation(&self, identity: &SessionIdentity) -> Result<String> {
+        self.runtime_generations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .get(identity)
+            .cloned()
+            .context("managed ACP runtime generation is unavailable")
+    }
+
+    fn remove_disconnected(&self, identity: &SessionIdentity) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(identity);
+        }
+        if let Ok(mut generations) = self.runtime_generations.lock() {
+            generations.remove(identity);
+        }
+        if let Ok(mut reservations) = self.reservations.lock() {
+            reservations.remove(identity);
+        }
+    }
+
+    fn runtime(&self, identity: &SessionIdentity) -> Result<ManagedAcpRuntime> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ACP session manager unavailable"))?
+            .get(identity)
+            .cloned()
+            .context("exact ACP provider, instance and session identity is not active")
+    }
 }
 
 struct AttachmentStore {
@@ -95,6 +640,8 @@ struct AuthConfig {
     pairing: Option<PairingChallenge>,
     #[serde(default)]
     host_id: Option<String>,
+    #[serde(default)]
+    installation_id: Option<String>,
     #[serde(default)]
     host_name: Option<String>,
     #[serde(default)]
@@ -224,12 +771,15 @@ struct AuthState {
     config: Mutex<AuthConfig>,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     secure_cookie: bool,
+    cookie_name: String,
 }
 
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: &'static str,
+    code: Option<&'static str>,
+    retryable: bool,
 }
 
 impl ApiError {
@@ -237,6 +787,8 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message,
+            code: None,
+            retryable: false,
         }
     }
 
@@ -244,6 +796,8 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: "authentication required",
+            code: None,
+            retryable: false,
         }
     }
 
@@ -251,6 +805,8 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: "request origin is not allowed",
+            code: None,
+            retryable: false,
         }
     }
 
@@ -258,6 +814,8 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message,
+            code: None,
+            retryable: false,
         }
     }
 
@@ -265,13 +823,70 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_GATEWAY,
             message: "Codex daemon request failed",
+            code: None,
+            retryable: true,
         }
+    }
+
+    fn agent_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "no native Codex agent is connected",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        }
+    }
+
+    fn native_v2_not_supported() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "native Codex v2 mutations are not enabled until version-matched event evidence is available",
+            code: Some("NATIVE_V2_NOT_SUPPORTED"),
+            retryable: false,
+        }
+    }
+
+    fn legacy_acp_mutation_gone() -> Self {
+        Self {
+            status: StatusCode::GONE,
+            message: "legacy managed ACP mutation removed; use the authenticated /api/v2 session coordinator",
+            code: Some("ACP_LEGACY_MUTATION_GONE"),
+            retryable: false,
+        }
+    }
+
+    fn resume_unsupported() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "the configured ACP provider does not support session/load",
+            code: Some("RESUME_UNSUPPORTED"),
+            retryable: false,
+        }
+    }
+}
+
+fn session_not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: "session not found",
+        code: None,
+        retryable: false,
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": self.message}))).into_response()
+        if let Some(code) = self.code {
+            (
+                self.status,
+                Json(json!({
+                    "error": {"code": code, "message": self.message, "retryable": self.retryable}
+                })),
+            )
+                .into_response()
+        } else {
+            (self.status, Json(json!({"error": self.message}))).into_response()
+        }
     }
 }
 
@@ -285,6 +900,39 @@ struct PairRequest {
 #[derive(Debug, Deserialize)]
 struct NewSessionRequest {
     cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2SessionRequest {
+    instance_id: String,
+    workspace: String,
+    client_request_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct V2TurnRequest {
+    #[serde(rename = "clientRequestId")]
+    client_request_id: String,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2PermissionDecision {
+    option_id: Option<String>,
+    #[serde(default)]
+    cancel: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct V2PageQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+    after: Option<i64>,
+    before: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -548,7 +1196,7 @@ fn valid_image_bytes(media_type: &str, bytes: &[u8]) -> bool {
     }
 }
 
-pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
+pub async fn run(client: Option<Client>, options: ServerOptions) -> Result<()> {
     if options.tls_cert.is_some() != options.tls_key.is_some() {
         bail!("--tls-cert and --tls-key must be provided together");
     }
@@ -561,21 +1209,23 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
 
     let config_path = options.config.unwrap_or(default_config_path()?);
     let auth_config = load_or_create_config(&config_path)?;
+    let cookie_name = installation_cookie_name(
+        auth_config
+            .installation_id
+            .as_deref()
+            .context("installation identity missing")?,
+    );
     let vapid = VapidState::load_or_create(&config_path)?;
     let push = Arc::new(PushSender::new(vapid)?);
     let secure_cookie = options.tls_cert.is_some() || options.secure_cookies;
-    if let Some(pairing) = auth_config.pairing.as_ref() {
-        eprintln!(
-            "codexpilot_pairing_code={} (one-time local device pairing; do not share)",
-            pairing.code
-        );
-    }
     let auth = Arc::new(AuthState {
         path: config_path.clone(),
         config: Mutex::new(auth_config),
         attempts: Mutex::new(HashMap::new()),
         secure_cookie,
+        cookie_name,
     });
+    spawn_local_management(Arc::clone(&auth));
     let attachments = Arc::new(AttachmentStore::new()?);
     let telemetry = Arc::new(TelemetryStore::open(
         config_path.with_file_name("telemetry.sqlite3"),
@@ -583,66 +1233,88 @@ pub async fn run(client: Client, options: ServerOptions) -> Result<()> {
     let productivity = Arc::new(ProductivityStore::open(
         config_path.with_file_name("productivity.sqlite3"),
     )?);
+    let universal = Arc::new(UniversalStore::open(
+        config_path.with_file_name("universal.sqlite3"),
+    )?);
+    universal.reconcile_after_restart()?;
+    let turns = TurnCoordinator::new(Arc::clone(&universal));
+    let (universal_events, _) = broadcast::channel(2048);
     let (events, _) = broadcast::channel(2048);
-    let mut daemon_events = client.events();
-    let event_tx = events.clone();
-    let event_attachments = Arc::clone(&attachments);
-    let event_telemetry = Arc::clone(&telemetry);
-    let event_productivity = Arc::clone(&productivity);
-    let event_push = Arc::clone(&push);
-    let event_auth = Arc::clone(&auth);
-    tokio::spawn(async move {
-        loop {
-            match daemon_events.recv().await {
-                Ok(event) => {
-                    event_attachments.cleanup_event(&event);
-                    if let Err(error) = event_telemetry.record_event(&event) {
-                        eprintln!("codexpilot_audit event=telemetry_ingest_error kind={error:#}");
-                    }
-                    if let (Some(thread_id), Some(turn_id)) = (
-                        event["params"]["threadId"]
-                            .as_str()
-                            .or_else(|| event["params"]["turn"]["threadId"].as_str()),
-                        event["params"]["turnId"]
-                            .as_str()
-                            .or_else(|| event["params"]["turn"]["id"].as_str()),
-                    ) {
-                        if let Err(error) = event_productivity.record_native_event(
-                            thread_id,
-                            turn_id,
-                            event["method"].as_str().unwrap_or_default(),
-                        ) {
-                            eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
+    if let Some(client) = client.as_ref() {
+        let mut daemon_events = client.events();
+        let event_tx = events.clone();
+        let event_attachments = Arc::clone(&attachments);
+        let event_telemetry = Arc::clone(&telemetry);
+        let event_productivity = Arc::clone(&productivity);
+        let event_push = Arc::clone(&push);
+        let event_auth = Arc::clone(&auth);
+        tokio::spawn(async move {
+            loop {
+                match daemon_events.recv().await {
+                    Ok(event) => {
+                        event_attachments.cleanup_event(&event);
+                        if let Err(error) = event_telemetry.record_event(&event) {
+                            eprintln!(
+                                "codexpilot_audit event=telemetry_ingest_error kind={error:#}"
+                            );
                         }
+                        if let (Some(thread_id), Some(turn_id)) = (
+                            event["params"]["threadId"]
+                                .as_str()
+                                .or_else(|| event["params"]["turn"]["threadId"].as_str()),
+                            event["params"]["turnId"]
+                                .as_str()
+                                .or_else(|| event["params"]["turn"]["id"].as_str()),
+                        ) {
+                            if let Err(error) = event_productivity.record_native_event(
+                                thread_id,
+                                turn_id,
+                                event["method"].as_str().unwrap_or_default(),
+                            ) {
+                                eprintln!("codexpilot_audit event=productivity_reconcile_error kind={error:#}");
+                            }
+                        }
+                        if let Some(notification) = push_notification(&event) {
+                            let push = Arc::clone(&event_push);
+                            let auth = Arc::clone(&event_auth);
+                            tokio::spawn(async move {
+                                dispatch_push(push, auth, notification).await;
+                            });
+                        }
+                        let _ = event_tx.send(event);
                     }
-                    if let Some(notification) = push_notification(&event) {
-                        let push = Arc::clone(&event_push);
-                        let auth = Arc::clone(&event_auth);
-                        tokio::spawn(async move {
-                            dispatch_push(push, auth, notification).await;
-                        });
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = event_tx.send(json!({
+                            "method": "pilot/event-gap",
+                            "params": {"message": "event stream lagged; refresh state and history"}
+                        }));
                     }
-                    let _ = event_tx.send(event);
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = event_tx.send(json!({
-                        "method": "pilot/event-gap",
-                        "params": {"message": "event stream lagged; refresh state and history"}
-                    }));
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
-        }
-    });
+        });
+    }
 
     let state = AppState {
-        client,
+        client: NativeProvider::new(client),
         events,
         auth,
         attachments,
         telemetry,
         productivity,
+        universal,
+        turns,
+        universal_events,
         push,
+        agents: AgentRegistry::universal_catalog(CODEX_PROTOCOL_VERSION),
+        connections: connection::snapshot(
+            options.bind,
+            options.tls_cert.is_some(),
+            options.secure_cookies,
+        ),
+        acp: Arc::new(AcpManager::from_config_path(
+            &config_path.with_file_name("agents.json"),
+        )?),
     };
     let app = router(state, options.web_dir);
     let bind = options.bind;
@@ -690,6 +1362,44 @@ fn router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/push/test", post(test_push))
         .route("/host", get(host_info).put(rename_host))
         .route("/capabilities", get(capabilities))
+        .route("/agents", get(agents))
+        .route("/v2/agents", get(v2_agents))
+        .route("/v2/sessions", get(v2_sessions).post(v2_create_session))
+        .route("/v2/sessions/{id}", get(v2_session))
+        .route("/v2/sessions/{id}/resume", post(v2_resume_session))
+        .route("/v2/sessions/{id}/snapshot", get(v2_snapshot))
+        .route("/v2/sessions/{id}/close", post(v2_close_session))
+        .route("/v2/sessions/{id}/messages", get(v2_messages))
+        .route("/v2/sessions/{id}/turns", post(v2_create_turn))
+        .route("/v2/sessions/{id}/events", get(v2_events_ws))
+        .route("/v2/sessions/{id}/permissions", get(v2_permissions))
+        .route(
+            "/v2/sessions/{id}/permissions/{permission}",
+            post(v2_permission_decision),
+        )
+        .route(
+            "/v2/sessions/{id}/turns/{turn}/cancel",
+            post(v2_cancel_turn),
+        )
+        .route("/agents/runtime", get(acp_runtime_status))
+        .route("/agents/runtime/sessions", post(acp_create_session))
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/prompt",
+            post(acp_prompt),
+        )
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/cancel",
+            post(acp_cancel),
+        )
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/close",
+            post(acp_close),
+        )
+        .route(
+            "/agents/runtime/sessions/{provider}/{instance}/{session}/events",
+            get(acp_events_ws),
+        )
+        .route("/connections", get(connections))
         .route("/models", get(models))
         .route("/usage", get(usage))
         .route("/telemetry", get(telemetry))
@@ -805,8 +1515,7 @@ async fn health() -> Json<Value> {
         "ok": true,
         "service": "codexpilot",
         "applicationVersion": env!("CARGO_PKG_VERSION"),
-        "releaseId": std::env::var("CODEXPILOT_RELEASE_ID")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+        "releaseId": option_env!("CODEXPILOT_BUILD_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION"))
     }))
 }
 
@@ -817,6 +1526,1134 @@ async fn capabilities() -> Json<Value> {
         "offlineResume": {"supported": true, "scope": "explicit exact-thread resume on this authenticated daemon connection", "limitations": ["No implicit resume", "No daemon-wide ownership lock", "Uncertain outcomes require reconciliation"]},
         "remoteApproval": {"supported": true, "scope": "command and file approvals originating on this CodexPilot daemon connection", "limitations": ["Permission requests are display-only", "Requests owned by another client are not answerable", "Disconnect fails closed"]}
     }))
+}
+
+async fn v2_agents(State(state): State<AppState>) -> Json<Value> {
+    let mut snapshot = state.agents.snapshot();
+    snapshot["runtime"] = state.acp.snapshot();
+    snapshot["apiVersion"] = json!("v2");
+    Json(snapshot)
+}
+
+async fn v2_sessions(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let sessions = state
+        .universal
+        .list_sessions(limit, query.cursor.as_deref())
+        .map_err(|_| ApiError::backend())?;
+    let next_cursor = if sessions.len() == limit {
+        sessions.last().and_then(|session| {
+            Some(format!(
+                "{}:{}",
+                session["updatedAt"].as_i64()?,
+                session["id"].as_str()?
+            ))
+        })
+    } else {
+        None
+    };
+    Ok(Json(json!({"items": sessions, "nextCursor": next_cursor})))
+}
+
+async fn v2_create_session(
+    State(state): State<AppState>,
+    Json(body): Json<V2SessionRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if body.instance_id.trim().is_empty()
+        || body.instance_id.len() > 128
+        || body.client_request_id.len() > 256
+    {
+        return Err(ApiError::bad_request(
+            "instanceId and clientRequestId are invalid",
+        ));
+    }
+    let workspace = fs::canonicalize(&body.workspace)
+        .map_err(|_| ApiError::bad_request("workspace is unavailable"))?;
+    if !workspace.is_dir() {
+        return Err(ApiError::bad_request("workspace is not a directory"));
+    }
+    let workspace = workspace.to_string_lossy().into_owned();
+    let (provider_id, native_session_id, display_name, protocol, operation_id) =
+        if body.instance_id == "local-daemon" {
+            return Err(ApiError::native_v2_not_supported());
+        } else {
+            if !state.acp.has_provider(&body.instance_id) {
+                return Err(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    message: "agent instance is not configured",
+                    code: None,
+                    retryable: false,
+                });
+            }
+            state
+                .acp
+                .validate_workspace(&body.instance_id, FsPath::new(&workspace))
+                .map_err(|_| {
+                    ApiError::bad_request("workspace is outside the configured agent roots")
+                })?;
+            let operation = state
+                .universal
+                .reserve_session_creation(&body.client_request_id, &body.instance_id, &workspace)
+                .map_err(|_| ApiError::backend())?;
+            let operation_id = match operation {
+                codexpilot::universal::SessionCreationReservation::Existing(session_id) => {
+                    let session = state
+                        .universal
+                        .session(&session_id)
+                        .map_err(|_| ApiError::backend())?
+                        .ok_or_else(ApiError::backend)?;
+                    return Ok((StatusCode::OK, Json(session)));
+                }
+                codexpilot::universal::SessionCreationReservation::InProgress => {
+                    return Err(ApiError::conflict(
+                        "session creation is already in progress",
+                    ));
+                }
+                codexpilot::universal::SessionCreationReservation::Conflict => {
+                    return Err(ApiError::conflict(
+                        "clientRequestId was already used for a different session request",
+                    ));
+                }
+                codexpilot::universal::SessionCreationReservation::Reserved(operation_id) => {
+                    operation_id
+                }
+            };
+            let identity = match state
+                .acp
+                .create_session(Some(&body.instance_id), FsPath::new(&workspace))
+                .await
+            {
+                Ok(identity) => identity,
+                Err(_) => {
+                    let _ = state.universal.fail_session_creation(&operation_id);
+                    return Err(ApiError::backend());
+                }
+            };
+            if identity.instance_id != body.instance_id {
+                let _ = state.acp.close(&identity).await;
+                let _ = state.universal.fail_session_creation(&operation_id);
+                return Err(ApiError::bad_request(
+                    "instanceId is not the configured runtime instance",
+                ));
+            }
+            (
+                identity.provider_id,
+                identity.native_session_id,
+                state
+                    .acp
+                    .display_name(&body.instance_id)
+                    .unwrap_or_else(|| "Managed ACP agent".to_owned()),
+                "agent-client-protocol-stdio".to_owned(),
+                operation_id,
+            )
+        };
+    state
+        .universal
+        .register_instance(&body.instance_id, &provider_id, &display_name, &protocol)
+        .map_err(|_| ApiError::backend())?;
+    let session =
+        match state
+            .universal
+            .create_session(&body.instance_id, &native_session_id, &workspace)
+        {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = state.universal.fail_session_creation(&operation_id);
+                let _ = state
+                    .acp
+                    .close(&SessionIdentity {
+                        provider_id: provider_id.clone(),
+                        instance_id: body.instance_id.clone(),
+                        native_session_id: native_session_id.clone(),
+                    })
+                    .await;
+                return Err(ApiError::conflict("session identity already exists"));
+            }
+        };
+    let session_id = session["id"].as_str().ok_or_else(ApiError::backend)?;
+    let event_sequence = state
+        .universal
+        .append_event(session_id, None, "session.created", &session)
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, session_id, event_sequence);
+    let runtime_identity = SessionIdentity {
+        provider_id: provider_id.clone(),
+        instance_id: body.instance_id.clone(),
+        native_session_id: native_session_id.clone(),
+    };
+    let runtime = state
+        .acp
+        .runtime(&runtime_identity)
+        .map_err(|_| ApiError::backend())?;
+    let generation = state
+        .acp
+        .runtime_generation(&runtime_identity)
+        .map_err(|_| ApiError::backend())?;
+    spawn_acp_ingestion(
+        runtime,
+        Arc::clone(&state.acp),
+        runtime_identity.clone(),
+        Arc::clone(&state.universal),
+        state.universal_events.clone(),
+        session_id.to_owned(),
+        native_session_id.clone(),
+        generation,
+    );
+    state
+        .universal
+        .complete_session_creation(&operation_id, session_id)
+        .map_err(|_| ApiError::backend())?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+async fn v2_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .map(Json)
+        .ok_or_else(session_not_found)
+}
+
+async fn v2_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .is_none()
+    {
+        return Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: "session not found",
+            code: None,
+            retryable: false,
+        });
+    }
+    let page = state
+        .universal
+        .message_page(
+            &id,
+            query.after,
+            query.before.as_deref(),
+            query.limit.unwrap_or(100),
+        )
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({
+        "items": page.items,
+        "nextCursor": page.next_cursor,
+        "olderCursor": page.older_cursor,
+        "hasOlder": page.has_older
+    })))
+}
+
+fn provider_error_payload(error: &anyhow::Error) -> Value {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    let authentication = [
+        "authentication",
+        "auth required",
+        "unauthorized",
+        "login required",
+        "credentials",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let rate_limited = lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("429");
+    let mut payload = json!({
+        "message": message,
+        "code": if authentication { "AUTHENTICATION_REQUIRED" } else if rate_limited { "RATE_LIMITED" } else { "PROVIDER_ERROR" },
+        "retryable": rate_limited,
+    });
+    if authentication {
+        payload["action"] = json!("Authenticate with the provider's supported local login flow, then resume this session.");
+    }
+    if rate_limited {
+        payload["action"] = json!("Wait for the provider's limit window to reset; CodexPilot will not retry automatically.");
+        if let Some(retry_after) = lower.find("retry-after").and_then(|index| {
+            lower[index + "retry-after".len()..]
+                .split(|character: char| !character.is_ascii_digit())
+                .find_map(|value| value.parse::<u64>().ok())
+        }) {
+            payload["retryAfterSeconds"] = json!(retry_after.min(86_400));
+        }
+    }
+    payload
+}
+
+async fn v2_create_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<V2TurnRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if body.text.trim().is_empty()
+        || body.text.len() > 65_536
+        || body.client_request_id.trim().is_empty()
+        || !body.attachments.is_empty()
+    {
+        return Err(ApiError::bad_request(
+            "turn text, clientRequestId or attachments are invalid",
+        ));
+    }
+    let _session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let (provider_id, _instance_id, _native_session_id) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider_id == "codex" {
+        return Err(ApiError::native_v2_not_supported());
+    }
+    let runtime_identity = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let acp_runtime = state
+        .acp
+        .runtime(&SessionIdentity {
+            provider_id: runtime_identity.0.clone(),
+            instance_id: runtime_identity.1.clone(),
+            native_session_id: runtime_identity.2.clone(),
+        })
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    let (reservation, turn) = state
+        .turns
+        .reserve(&id, &body.client_request_id, &body.text, &body.attachments)
+        .map_err(|_| ApiError::conflict("session is not available for a new turn"))?;
+    match reservation {
+        TurnReservation::Existing => {
+            return Ok((StatusCode::ACCEPTED, Json(turn)));
+        }
+        TurnReservation::PayloadConflict => {
+            return Err(ApiError::conflict(
+                "clientRequestId was already used with a different payload",
+            ));
+        }
+        TurnReservation::ActiveConflict => {
+            return Err(ApiError::conflict(
+                "another turn is already active for this session",
+            ));
+        }
+        TurnReservation::Created => {
+            if let Some(sequence) = turn["eventSequence"].as_i64() {
+                publish_universal_event(&state, &id, sequence);
+            }
+        }
+    }
+    let turn_id = turn["id"]
+        .as_str()
+        .ok_or_else(ApiError::backend)?
+        .to_owned();
+    state
+        .universal
+        .update_turn_scoped(&id, &turn_id, "running", None)
+        .map_err(|_| ApiError::backend())?;
+    let store = Arc::clone(&state.universal);
+    let event_tx = state.universal_events.clone();
+    let text = body.text;
+    let thread_id = runtime_identity.2.clone();
+    let session_id = id.clone();
+    let turn_for_task = turn_id.clone();
+    tokio::spawn(async move {
+        let result = acp_runtime.prompt(&thread_id, &text).await;
+        match result {
+            Ok(response) => {
+                let (state, kind) = match response["stopReason"].as_str() {
+                    Some("cancelled") => ("cancelled", "turn.cancelled"),
+                    Some("error") => ("failed", "turn.failed"),
+                    Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => {
+                        ("completed", "turn.completed")
+                    }
+                    _ => ("unknown_outcome", "turn.unknown"),
+                };
+                let _ = store.update_turn_scoped(&session_id, &turn_for_task, state, None);
+                if let Ok(sequence) =
+                    store.append_event(&session_id, Some(&turn_for_task), kind, &response)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+            }
+            Err(error) => {
+                let payload = provider_error_payload(&error);
+                let _ = store.update_turn_scoped(&session_id, &turn_for_task, "failed", None);
+                if let Ok(sequence) =
+                    store.append_event(&session_id, Some(&turn_for_task), "turn.failed", &payload)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+            }
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(turn)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_acp_ingestion(
+    runtime: ManagedAcpRuntime,
+    manager: Arc<AcpManager>,
+    identity: SessionIdentity,
+    store: Arc<UniversalStore>,
+    event_tx: broadcast::Sender<Value>,
+    session_id: String,
+    native_session_id: String,
+    runtime_generation: String,
+) {
+    let mut events = runtime.events();
+    tokio::spawn(async move {
+        let mut last_turn_id: Option<String> = None;
+        while let Ok(event) = events.recv().await {
+            if event["method"] == "acp/disconnected" {
+                if manager.runtime_generation(&identity).as_deref().ok()
+                    != Some(&runtime_generation)
+                {
+                    break;
+                }
+                manager.remove_disconnected(&identity);
+                let _ = store.update_session_state(&session_id, "disconnected");
+                if let Ok(sequence) = store.append_event(
+                    &session_id,
+                    None,
+                    "session.updated",
+                    &json!({"state":"disconnected"}),
+                ) {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+                break;
+            }
+            if let Some(normalized) = session_events::normalize_acp(&event) {
+                if normalized
+                    .native_session_id
+                    .as_deref()
+                    .is_some_and(|value| value != native_session_id)
+                {
+                    continue;
+                }
+                let active_turn = store.active_turn(&session_id).ok().flatten();
+                if let Some(turn_id) = active_turn.as_ref().and_then(|turn| turn["id"].as_str()) {
+                    last_turn_id = Some(turn_id.to_owned());
+                }
+                let turn_id = active_turn
+                    .as_ref()
+                    .and_then(|turn| turn["id"].as_str())
+                    .or(last_turn_id.as_deref());
+                if normalized.kind == "permission.requested" {
+                    let request_id = normalized.payload["requestId"].clone();
+                    let options = normalized.payload["options"].clone();
+                    let Some(turn_id) = turn_id else { continue };
+                    let Ok(permission) = store.add_permission(PermissionInput {
+                        session_id: &session_id,
+                        turn_id,
+                        runtime_generation: &runtime_generation,
+                        native_request_id: &request_id,
+                        options: &options,
+                        tool_call: &normalized.payload["toolCall"],
+                        expires_at: unix_now().saturating_add(600),
+                    }) else {
+                        continue;
+                    };
+                    let mut permission = permission;
+                    if let Some(display_name) = manager.display_name(&identity.instance_id) {
+                        permission["agent"] = json!(display_name);
+                    }
+                    if let Ok(sequence) =
+                        store.append_event(&session_id, Some(turn_id), normalized.kind, &permission)
+                    {
+                        if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                            let _ = event_tx.send(value);
+                        }
+                    }
+                    continue;
+                }
+                let message_id = normalized
+                    .message_id
+                    .unwrap_or_else(|| format!("{}:assistant", turn_id.unwrap_or("session")));
+                if normalized.kind == "message.delta" {
+                    if let Some(turn_id) = turn_id {
+                        if let Some(text) = normalized.payload["text"].as_str() {
+                            let _ = store.append_assistant_delta(
+                                &session_id,
+                                turn_id,
+                                &message_id,
+                                text,
+                            );
+                        }
+                    }
+                }
+                if let Ok(sequence) =
+                    store.append_event(&session_id, turn_id, normalized.kind, &normalized.payload)
+                {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn v2_permissions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .is_none()
+    {
+        return Err(session_not_found());
+    }
+    Ok(Json(
+        json!({"items": state.universal.permissions(&id).map_err(|_| ApiError::backend())?}),
+    ))
+}
+
+async fn v2_permission_decision(
+    State(state): State<AppState>,
+    Path((id, permission)): Path<(String, String)>,
+    Json(body): Json<V2PermissionDecision>,
+) -> Result<Json<Value>, ApiError> {
+    let Some((pending_turn_id, generation, _pending_request_id, options, expires_at)) = state
+        .universal
+        .permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::bad_request(
+            "permission is stale, unknown, or already resolved",
+        ));
+    };
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let identity = SessionIdentity {
+        provider_id: provider,
+        instance_id: instance,
+        native_session_id: native,
+    };
+    let runtime = state.acp.runtime(&identity).map_err(|_| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "managed runtime is unavailable",
+        code: Some("AGENT_UNAVAILABLE"),
+        retryable: true,
+    })?;
+    let current_generation = state
+        .acp
+        .runtime_generation(&identity)
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime generation is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    let Some(active) = state
+        .universal
+        .active_turn(&id)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("permission turn is no longer active"));
+    };
+    if active["id"] != json!(pending_turn_id)
+        || generation != current_generation
+        || expires_at < unix_now()
+    {
+        return Err(ApiError::bad_request(
+            "permission runtime generation or expiration does not match",
+        ));
+    }
+    let outcome = if body.cancel {
+        json!({"outcome":{"outcome":"cancelled"}})
+    } else {
+        let Some(option_id) = body.option_id.as_deref() else {
+            return Err(ApiError::bad_request("optionId or cancel is required"));
+        };
+        let offered = options
+            .as_array()
+            .is_some_and(|values| values.iter().any(|option| option["optionId"] == option_id));
+        if !offered {
+            return Err(ApiError::bad_request(
+                "optionId was not offered by the agent",
+            ));
+        }
+        json!({"outcome":{"outcome":"selected","optionId":option_id}})
+    };
+    let Some((turn_id, _generation, request_id, _options, _expires_at)) = state
+        .universal
+        .consume_permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("permission was already resolved"));
+    };
+    if let Err(error) = runtime.respond(request_id, outcome.clone()).await {
+        let _ = state.universal.mark_permission_unknown(&id, &permission);
+        let _ = state
+            .universal
+            .update_turn_scoped(&id, &turn_id, "unknown_outcome", None);
+        if let Ok(sequence) = state.universal.append_event(
+            &id,
+            Some(&turn_id),
+            "turn.unknown",
+            &json!({"message":error.to_string()}),
+        ) {
+            publish_universal_event(&state, &id, sequence);
+        }
+        return Err(ApiError::backend());
+    }
+    state
+        .universal
+        .resolve_permission(&id, &permission)
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .update_turn_scoped(&id, &turn_id, "running", None)
+        .map_err(|_| ApiError::backend())?;
+    let resolved = json!({"permissionId":permission,"turnId":turn_id,"outcome":outcome["outcome"]});
+    let sequence = state
+        .universal
+        .append_event(
+            &id,
+            resolved["turnId"].as_str(),
+            "permission.resolved",
+            &resolved,
+        )
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
+    Ok(Json(resolved))
+}
+
+async fn v2_resume_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider == "codex" {
+        return Err(ApiError::native_v2_not_supported());
+    }
+    let workspace = fs::canonicalize(
+        session["workspace"]
+            .as_str()
+            .ok_or_else(ApiError::backend)?,
+    )
+    .map_err(|_| ApiError::bad_request("stored workspace is unavailable"))?;
+    let identity = SessionIdentity {
+        provider_id: provider,
+        instance_id: instance,
+        native_session_id: native.clone(),
+    };
+    let runtime = match state.acp.resume(&identity, &workspace).await {
+        Ok((runtime, true)) => runtime,
+        Ok((_, false)) => {
+            let mut result = session;
+            result["resumed"] = json!(true);
+            return Ok(Json(result));
+        }
+        Err(error) if error.to_string().contains("already in progress") => {
+            return Err(ApiError::conflict("session resume is already in progress"));
+        }
+        Err(error) if error.to_string().contains("unsupported") => {
+            return Err(ApiError::resume_unsupported())
+        }
+        Err(_) => {
+            let _ = state.universal.update_session_state(&id, "disconnected");
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "managed runtime could not resume the stored ACP session",
+                code: Some("AGENT_UNAVAILABLE"),
+                retryable: true,
+            });
+        }
+    };
+    let generation = state
+        .acp
+        .runtime_generation(&identity)
+        .map_err(|_| ApiError::backend())?;
+    let sequence = state
+        .universal
+        .append_event(&id, None, "session.updated", &json!({"state":"idle"}))
+        .map_err(|_| ApiError::backend())?;
+    state
+        .universal
+        .update_session_state(&id, "idle")
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
+    spawn_acp_ingestion(
+        runtime,
+        Arc::clone(&state.acp),
+        identity.clone(),
+        Arc::clone(&state.universal),
+        state.universal_events.clone(),
+        id.clone(),
+        native,
+        generation,
+    );
+    let mut result = session;
+    result["state"] = json!("idle");
+    result["resumed"] = json!(true);
+    Ok(Json(result))
+}
+
+async fn v2_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = state
+        .universal
+        .conversation_snapshot(&id, 100)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let runtime = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?;
+    let live_runtime = runtime.as_ref().and_then(|(provider, instance, native)| {
+        state
+            .acp
+            .runtime(&SessionIdentity {
+                provider_id: provider.clone(),
+                instance_id: instance.clone(),
+                native_session_id: native.clone(),
+            })
+            .ok()
+            .filter(ManagedAcpRuntime::is_connected)
+    });
+    let runtime_available = live_runtime.is_some();
+    let capabilities = runtime
+        .as_ref()
+        .and_then(|(_, instance, _)| state.acp.negotiated_capabilities(instance))
+        .unwrap_or(Value::Null);
+    let mut snapshot = snapshot;
+    snapshot["capabilities"] = capabilities;
+    if let Some(runtime) = live_runtime {
+        snapshot["capabilities"]["currentModelId"] = json!(runtime.current_model().await);
+    }
+    snapshot["runtimeAvailable"] = json!(runtime_available);
+    if !runtime_available && snapshot["session"]["state"] == "idle" {
+        snapshot["session"]["state"] = json!("disconnected");
+    }
+    Ok(Json(snapshot))
+}
+
+async fn v2_close_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if session["instanceId"] != "local-daemon" {
+        if let Some((provider, instance, native)) = state
+            .universal
+            .session_runtime(&id)
+            .map_err(|_| ApiError::backend())?
+        {
+            state
+                .acp
+                .close(&SessionIdentity {
+                    provider_id: provider,
+                    instance_id: instance,
+                    native_session_id: native,
+                })
+                .await
+                .map_err(|_| ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "managed runtime shutdown outcome is uncertain",
+                    code: Some("AGENT_UNAVAILABLE"),
+                    retryable: true,
+                })?;
+        }
+    }
+    let sequence = state
+        .universal
+        .append_event(&id, None, "session.updated", &json!({"state":"closed"}))
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
+    state
+        .universal
+        .update_session_state(&id, "closed")
+        .map_err(|_| ApiError::backend())?;
+    Ok(Json(json!({"closed": true, "id": id})))
+}
+
+async fn v2_cancel_turn(
+    State(state): State<AppState>,
+    Path((id, turn)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let requested = state
+        .universal
+        .turn(&id, &turn)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    let Some(active) = state
+        .universal
+        .active_turn(&id)
+        .map_err(|_| ApiError::backend())?
+    else {
+        return Err(ApiError::conflict("turn is no longer active"));
+    };
+    if active["id"] != requested["id"] {
+        return Err(ApiError::conflict(
+            "requested turn is not the active turn for this session",
+        ));
+    }
+    if requested["state"] == "cancelling" {
+        return Err(ApiError::conflict(
+            "turn cancellation is already in progress",
+        ));
+    }
+    let (provider, instance, native) = state
+        .universal
+        .session_runtime(&id)
+        .map_err(|_| ApiError::backend())?
+        .ok_or_else(session_not_found)?;
+    if provider == "codex" {
+        return Err(ApiError::native_v2_not_supported());
+    }
+    let runtime = state
+        .acp
+        .runtime(&SessionIdentity {
+            provider_id: provider.clone(),
+            instance_id: instance.clone(),
+            native_session_id: native.clone(),
+        })
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "managed runtime is unavailable",
+            code: Some("AGENT_UNAVAILABLE"),
+            retryable: true,
+        })?;
+    if !state
+        .universal
+        .transition_turn_to_cancelling(&id, &turn)
+        .map_err(|_| ApiError::backend())?
+    {
+        return Err(ApiError::conflict("turn is no longer cancellable"));
+    }
+    let sequence = state
+        .universal
+        .append_event(
+            &id,
+            Some(&turn),
+            "turn.cancelling",
+            &json!({"state":"cancelling"}),
+        )
+        .map_err(|_| ApiError::backend())?;
+    publish_universal_event(&state, &id, sequence);
+    if let Err(error) = runtime.cancel(&native).await {
+        let _ = state
+            .universal
+            .update_turn_scoped(&id, &turn, "unknown_outcome", None);
+        if let Ok(sequence) = state.universal.append_event(
+            &id,
+            Some(&turn),
+            "turn.unknown",
+            &json!({"message":error.to_string()}),
+        ) {
+            publish_universal_event(&state, &id, sequence);
+        }
+        return Err(ApiError::backend());
+    }
+    Ok(Json(
+        json!({"accepted": true, "state":"cancelling", "turnId": turn}),
+    ))
+}
+
+async fn v2_events_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<V2PageQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let session = if let Some(session) = state
+        .universal
+        .session(&id)
+        .map_err(|_| ApiError::backend())?
+    {
+        session
+    } else {
+        return Err(session_not_found());
+    };
+    if session["instanceId"] != "local-daemon" {
+        let Some((provider, instance, native)) = state
+            .universal
+            .session_runtime(&id)
+            .map_err(|_| ApiError::backend())?
+        else {
+            return Err(session_not_found());
+        };
+        let identity = SessionIdentity {
+            provider_id: provider,
+            instance_id: instance,
+            native_session_id: native,
+        };
+        if !state
+            .acp
+            .runtime(&identity)
+            .map(|runtime| runtime.is_connected())
+            .unwrap_or(false)
+        {
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "managed runtime is unavailable; resume the session explicitly",
+                code: Some("AGENT_UNAVAILABLE"),
+                retryable: true,
+            });
+        }
+    }
+    let after = query.after.unwrap_or(0);
+    let live = state.universal_events.subscribe();
+    let store = Arc::clone(&state.universal);
+    let session_id = id.clone();
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let mut live = live;
+        let high_water = match store.last_event_sequence(&session_id) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let mut cursor = after;
+        loop {
+            let page = match store.events(&session_id, cursor, 500) {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            if let Some(first_sequence) = page[0]["sequence"].as_i64() {
+                if first_sequence > cursor.saturating_add(1) {
+                    let gap = session_events::envelope(
+                        &session_id,
+                        None,
+                        cursor.saturating_add(1),
+                        "event.gap",
+                        json!({"after":cursor,"availableFrom":first_sequence}),
+                        unix_now(),
+                    );
+                    if socket
+                        .send(Message::Text(gap.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            for event in page {
+                let sequence = event["sequence"].as_i64().unwrap_or(cursor);
+                if sequence > high_water {
+                    break;
+                }
+                cursor = sequence;
+                if socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if cursor >= high_water || page_len < 500 {
+                break;
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(event) => {
+                    if event["sessionId"] != json!(session_id) {
+                        continue;
+                    }
+                    let sequence = event["sequence"].as_i64().unwrap_or_default();
+                    if sequence <= cursor {
+                        continue;
+                    }
+                    // ACP ingestion and prompt completion can publish in a
+                    // different order from their SQLite commits. Drain the
+                    // journal in sequence order before advancing the cursor.
+                    while cursor < sequence {
+                        let Ok(page) = store.events(&session_id, cursor, 500) else {
+                            return;
+                        };
+                        if page.is_empty() {
+                            return;
+                        }
+                        for committed in page {
+                            let Some(committed_sequence) = committed["sequence"].as_i64() else {
+                                return;
+                            };
+                            if committed_sequence > cursor.saturating_add(1) {
+                                let gap = session_events::envelope(
+                                    &session_id,
+                                    None,
+                                    cursor.saturating_add(1),
+                                    "event.gap",
+                                    json!({"after":cursor,"reload":"snapshot"}),
+                                    unix_now(),
+                                );
+                                let _ = socket.send(Message::Text(gap.to_string().into())).await;
+                                return;
+                            }
+                            if socket
+                                .send(Message::Text(committed.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            cursor = committed_sequence;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let gap = session_events::envelope(
+                        &session_id,
+                        None,
+                        cursor.saturating_add(1),
+                        "event.gap",
+                        json!({"after":cursor,"reload":"snapshot"}),
+                        unix_now(),
+                    );
+                    let _ = socket.send(Message::Text(gap.to_string().into())).await;
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }))
+}
+
+async fn agents(State(state): State<AppState>) -> Json<Value> {
+    let mut snapshot = state.agents.snapshot();
+    snapshot["runtime"] = state.acp.snapshot();
+    Json(snapshot)
+}
+
+async fn acp_runtime_status(State(state): State<AppState>) -> Json<Value> {
+    Json(state.acp.snapshot())
+}
+
+async fn acp_create_session(State(_state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Err(ApiError::legacy_acp_mutation_gone())
+}
+
+fn acp_identity(parts: (String, String, String)) -> SessionIdentity {
+    SessionIdentity {
+        provider_id: parts.0,
+        instance_id: parts.1,
+        native_session_id: parts.2,
+    }
+}
+
+async fn acp_prompt(
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Err(ApiError::legacy_acp_mutation_gone())
+}
+
+async fn acp_cancel(
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Err(ApiError::legacy_acp_mutation_gone())
+}
+
+async fn acp_close(
+    State(_state): State<AppState>,
+    Path(_parts): Path<(String, String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    Err(ApiError::legacy_acp_mutation_gone())
+}
+
+async fn acp_events_ws(
+    State(state): State<AppState>,
+    Path(parts): Path<(String, String, String)>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let identity = acp_identity(parts);
+    let runtime = state
+        .acp
+        .runtime(&identity)
+        .map_err(|_| ApiError::bad_request("exact ACP session identity is not active"))?;
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let mut events = runtime.events();
+        while let Ok(event) = events.recv().await {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }))
+}
+
+async fn connections(State(state): State<AppState>) -> Json<Value> {
+    let mut snapshot = serde_json::to_value(&state.connections).unwrap_or_else(|_| json!({}));
+    let configured_path = std::env::var_os("CODEXPILOT_CONNECTION_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            platform::application_paths()
+                .ok()
+                .map(|paths| paths.config_dir.join("connections.json"))
+        });
+    if let Some(path) = configured_path {
+        if let Ok(config) = connection_setup::load(&path) {
+            snapshot["configured"] = Value::Bool(config.is_some());
+            snapshot["configuredProvider"] = config
+                .as_ref()
+                .and_then(|value| {
+                    let mut configured = serde_json::to_value(value).ok()?;
+                    configured["provider"] = json!(value.provider);
+                    configured["bind"] = json!(value.bind);
+                    configured["endpoint"] = json!(value.endpoint);
+                    configured["tunnelName"] = json!(value.tunnel_name);
+                    Some(configured)
+                })
+                .unwrap_or(Value::Null);
+        }
+    }
+    Json(snapshot)
 }
 
 async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
@@ -845,26 +2682,50 @@ async fn auth_middleware(
         path,
         "/auth/state" | "/auth/pair" | "/api/auth/state" | "/api/auth/pair"
     );
+    let websocket = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let origin_required =
+        path.ends_with("/auth/pair") || request.method() != Method::GET || websocket;
+    if origin_required
+        && !origin_allowed(
+            request.headers(),
+            request.uri(),
+            request.version(),
+            &state.auth,
+        )
+    {
+        return ApiError::forbidden().into_response();
+    }
     if public {
         return next.run(request).await;
     }
     if !authenticated(request.headers(), &state.auth) {
         return ApiError::unauthorized().into_response();
     }
-    if request.method() != Method::GET && !origin_allowed(request.headers()) {
-        return ApiError::forbidden().into_response();
-    }
     next.run(request).await
 }
 
-async fn auth_state(State(state): State<AppState>) -> Json<Value> {
-    let paired = state
+async fn auth_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let paired = authenticated_device(&headers, &state.auth).is_some();
+    let host_has_devices = state
         .auth
         .config
         .lock()
         .map(|config| !config.devices.is_empty())
         .unwrap_or(false);
-    Json(json!({"paired": paired}))
+    let mut response = Json(json!({
+        "paired": paired,
+        "hostHasDevices": host_has_devices,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    response
 }
 
 async fn pair(
@@ -872,14 +2733,13 @@ async fn pair(
     headers: HeaderMap,
     Json(body): Json<PairRequest>,
 ) -> Result<Response, ApiError> {
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     let key = client_key(&headers);
     if !state.auth.allow_pair(&key) {
         return Err(ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: "pairing temporarily rate limited",
+            code: None,
+            retryable: true,
         });
     }
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
@@ -923,14 +2783,16 @@ async fn pair(
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_paired");
     let mut response = Json(json!({"paired": true})).into_response();
-    set_auth_cookie(response.headers_mut(), &token, state.auth.secure_cookie);
+    set_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        &token,
+        state.auth.secure_cookie,
+    );
     Ok(response)
 }
 
 async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     let device_id =
         authenticated_device(&headers, &state.auth).ok_or_else(ApiError::unauthorized)?;
     let mut config = state.auth.config.lock().map_err(|_| ApiError::backend())?;
@@ -943,13 +2805,11 @@ async fn revoke(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     record_security_event(&mut config, "device_revoked", Some(&device_id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
     eprintln!("codexpilot_audit event=device_revoked");
-    if let Some(pairing) = config.pairing.as_ref() {
-        eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
-    }
     let mut response = Json(json!({"paired": false})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    clear_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        state.auth.secure_cookie,
     );
     Ok(response)
 }
@@ -1014,16 +2874,12 @@ async fn revoke_device(
     }
     record_security_event(&mut config, "device_revoked", Some(&id));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
-    if current == id {
-        if let Some(pairing) = config.pairing.as_ref() {
-            eprintln!("codexpilot_pairing_code={} (device revoked)", pairing.code);
-        }
-    }
     let mut response = Json(json!({"revoked": true, "current": current == id})).into_response();
     if current == id {
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+        clear_auth_cookie(
+            response.headers_mut(),
+            &state.auth.cookie_name,
+            state.auth.secure_cookie,
         );
     }
     Ok(response)
@@ -1056,16 +2912,11 @@ async fn revoke_all_devices(
     config.pairing = Some(new_pairing_challenge().map_err(|_| ApiError::backend())?);
     record_security_event(&mut config, "devices_revoked_all", Some(&current));
     save_config(&state.auth.path, &config).map_err(|_| ApiError::backend())?;
-    if let Some(pairing) = config.pairing.as_ref() {
-        eprintln!(
-            "codexpilot_pairing_code={} (all devices revoked)",
-            pairing.code
-        );
-    }
     let mut response = Json(json!({"paired": false})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("cp_auth=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    clear_auth_cookie(
+        response.headers_mut(),
+        &state.auth.cookie_name,
+        state.auth.secure_cookie,
     );
     Ok(response)
 }
@@ -1448,7 +3299,8 @@ async fn rename_host(
 }
 
 async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let sessions = state.client.sessions().await.map_err(|error| {
+    let client = state.client.require()?;
+    let sessions = client.sessions().await.map_err(|error| {
         eprintln!("codexpilot_audit event=sessions_error kind={error:#}");
         ApiError::backend()
     })?;
@@ -1460,8 +3312,8 @@ async fn sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 }
 
 async fn models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .model_list()
         .await
         .map(Json)
@@ -1472,14 +3324,13 @@ async fn usage(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query.get("thread").map(String::as_str);
-    let usage = state
-        .client
+    let usage = client
         .account_usage(thread)
         .await
         .map_err(|_| ApiError::backend())?;
-    let rates = state
-        .client
+    let rates = client
         .account_rate_limits()
         .await
         .map_err(|_| ApiError::backend())?;
@@ -1507,6 +3358,7 @@ async fn telemetry(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<TelemetryQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let to = query.to.unwrap_or_else(unix_now);
     let from = query.from.unwrap_or(to.saturating_sub(7 * 24 * 60 * 60));
     if from < 0 || to <= from || to.saturating_sub(from) > 366 * 24 * 60 * 60 {
@@ -1514,13 +3366,11 @@ async fn telemetry(
             "telemetry range must be positive and at most 366 days",
         ));
     }
-    let usage = state
-        .client
+    let usage = client
         .account_usage(None)
         .await
         .map_err(|_| ApiError::backend())?;
-    let rates = state
-        .client
+    let rates = client
         .account_rate_limits()
         .await
         .map_err(|_| ApiError::backend())?;
@@ -1535,11 +3385,7 @@ async fn telemetry(
         .telemetry
         .record_native_usage(account_id, &usage)
         .map_err(|_| ApiError::backend())?;
-    let sessions = state
-        .client
-        .sessions()
-        .await
-        .map_err(|_| ApiError::backend())?;
+    let sessions = client.sessions().await.map_err(|_| ApiError::backend())?;
     state
         .telemetry
         .record_sessions(&sessions)
@@ -1671,13 +3517,13 @@ async fn productivity_execution_start(
     Path(id): Path<String>,
     Json(input): Json<WorkflowExecutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let Some(thread_id) = input.thread_id.as_deref() else {
         return Err(ApiError::bad_request(
             "workflow execution requires an exact loaded thread",
         ));
     };
-    let loaded = state
-        .client
+    let loaded = client
         .loaded()
         .await
         .map_err(|_| ApiError::bad_request("workflow thread could not be verified"))?;
@@ -1687,8 +3533,7 @@ async fn productivity_execution_start(
         ));
     }
     if let Some(workspace) = input.workspace.as_deref() {
-        let thread = state
-            .client
+        let thread = client
             .read(thread_id)
             .await
             .map_err(|_| ApiError::bad_request("workflow thread could not be read"))?;
@@ -1737,6 +3582,7 @@ async fn productivity_execution_step_execute(
     State(state): State<AppState>,
     Path((execution_id, step)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let step = step
         .parse::<i64>()
         .map_err(|_| ApiError::bad_request("workflow step is invalid"))?;
@@ -1748,7 +3594,7 @@ async fn productivity_execution_step_execute(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("workflow execution has no thread"))?;
     let instructions = prepared["instructions"].as_str().unwrap_or_default();
-    let turn = match state.client.start_turn(thread_id, instructions).await {
+    let turn = match client.start_turn(thread_id, instructions).await {
         Ok(turn) => turn,
         Err(_) => {
             let _ = state.productivity.mark_execution_uncertain(
@@ -1848,22 +3694,24 @@ async fn productivity_search(
         .cloned()
         .unwrap_or_default();
     let needle = query.to_lowercase();
-    if let Ok(sessions) = state.client.sessions().await {
-        for (cwd, entries) in sessions["workspaces"].as_object().into_iter().flatten() {
-            for entry in entries.as_array().into_iter().flatten() {
-                let title = entry["thread"]["name"]
-                    .as_str()
-                    .or_else(|| entry["thread"]["title"].as_str())
-                    .unwrap_or("Codex session");
-                if format!("{title} {cwd}").to_lowercase().contains(&needle) {
-                    results.push(json!({"kind":"session","id":entry["thread"]["id"],"label":title,"detail":cwd}));
+    if let Some(client) = state.client.connected() {
+        if let Ok(sessions) = client.sessions().await {
+            for (cwd, entries) in sessions["workspaces"].as_object().into_iter().flatten() {
+                for entry in entries.as_array().into_iter().flatten() {
+                    let title = entry["thread"]["name"]
+                        .as_str()
+                        .or_else(|| entry["thread"]["title"].as_str())
+                        .unwrap_or("Codex session");
+                    if format!("{title} {cwd}").to_lowercase().contains(&needle) {
+                        results.push(json!({"kind":"session","id":entry["thread"]["id"],"label":title,"detail":cwd}));
+                    }
+                    if results.len() >= 40 {
+                        break;
+                    }
                 }
                 if results.len() >= 40 {
                     break;
                 }
-            }
-            if results.len() >= 40 {
-                break;
             }
         }
     }
@@ -1883,6 +3731,7 @@ async fn productivity_agents(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<ProductivityQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if query
         .thread
         .as_deref()
@@ -1893,8 +3742,7 @@ async fn productivity_agents(
     let Some(thread_id) = query.thread.as_deref() else {
         return Err(ApiError::bad_request("a session is required"));
     };
-    let thread = state
-        .client
+    let thread = client
         .read(thread_id)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
@@ -1912,8 +3760,7 @@ async fn productivity_agents(
             "source": "thread metadata"
         }));
     }
-    let history = state
-        .client
+    let history = client
         .history(thread_id)
         .await
         .map_err(|_| ApiError::backend())?;
@@ -2145,6 +3992,12 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn publish_universal_event(state: &AppState, session_id: &str, sequence: i64) {
+    if let Ok(Some(event)) = state.universal.event(session_id, sequence) {
+        let _ = state.universal_events.send(event);
+    }
+}
+
 fn host_snapshot(state: &AppState, sessions: &Value) -> Value {
     let session_count = sessions
         .get("workspaces")
@@ -2192,19 +4045,18 @@ async fn skills(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query
         .get("thread")
         .ok_or_else(|| ApiError::bad_request("thread is required"))?;
-    let session = state
-        .client
+    let session = client
         .read(thread)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
     let cwd = session["cwd"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("session has no workspace"))?;
-    state
-        .client
+    client
         .skills_list(FsPath::new(cwd))
         .await
         .map(Json)
@@ -2215,9 +4067,9 @@ async fn mcp(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let thread = query.get("thread").map(String::as_str);
-    state
-        .client
+    client
         .mcp_status(thread)
         .await
         .map(Json)
@@ -2228,8 +4080,8 @@ async fn read_session(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .read(&thread)
         .await
         .map(Json)
@@ -2240,8 +4092,8 @@ async fn history(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .history(&thread)
         .await
         .map(|items| Json(Value::Array(items)))
@@ -2252,12 +4104,12 @@ async fn new_session(
     State(state): State<AppState>,
     Json(body): Json<NewSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let cwd = body.cwd.map(PathBuf::from);
     if cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
         return Err(ApiError::bad_request("working directory must be absolute"));
     }
-    state
-        .client
+    client
         .start_thread(cwd.as_deref())
         .await
         .map(Json)
@@ -2268,8 +4120,8 @@ async fn attach(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .attach_loaded(&thread)
         .await
         .map(Json)
@@ -2280,8 +4132,8 @@ async fn resume(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .resume_thread(&thread)
         .await
         .map(Json)
@@ -2292,8 +4144,8 @@ async fn archive(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .archive_thread(&thread)
         .await
         .map(|_| Json(json!({"archived": true})))
@@ -2304,8 +4156,8 @@ async fn compact(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .compact_thread(&thread)
         .await
         .map(Json)
@@ -2317,8 +4169,8 @@ async fn set_name(
     Path(thread): Path<String>,
     Json(body): Json<NameRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .set_thread_name(&thread, &body.name)
         .await
         .map(Json)
@@ -2329,8 +4181,8 @@ async fn fork(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .fork_thread(&thread)
         .await
         .map(Json)
@@ -2342,6 +4194,7 @@ async fn thread_settings(
     Path(thread): Path<String>,
     Json(body): Json<SettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let selected_model = body.model.clone();
     let selected_effort = body.effort.clone();
     let mut patch = serde_json::Map::new();
@@ -2369,8 +4222,7 @@ async fn thread_settings(
     if patch.is_empty() {
         return Err(ApiError::bad_request("no supported settings were provided"));
     }
-    state
-        .client
+    client
         .thread_settings(&thread, Value::Object(patch))
         .await
         .map(Json)
@@ -2382,6 +4234,7 @@ async fn turn_settings(
     Path((thread, turn)): Path<(String, String)>,
     Json(body): Json<SettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let mut patch = serde_json::Map::new();
     if let Some(model) = body.model {
         patch.insert("model".into(), json!(model));
@@ -2394,8 +4247,7 @@ async fn turn_settings(
             "no supported turn settings were provided",
         ));
     }
-    state
-        .client
+    client
         .turn_settings(&thread, &turn, Value::Object(patch))
         .await
         .map(Json)
@@ -2406,8 +4258,8 @@ async fn goal_get(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .goal_get(&thread)
         .await
         .map(Json)
@@ -2419,6 +4271,7 @@ async fn goal_set(
     Path(thread): Path<String>,
     Json(body): Json<GoalRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if body
         .objective
         .as_deref()
@@ -2427,8 +4280,7 @@ async fn goal_set(
         return Err(ApiError::bad_request("goal objective is too long"));
     }
     let params = json!({"objective": body.objective, "status": body.status, "tokenBudget": body.token_budget});
-    state
-        .client
+    client
         .goal_set(&thread, params)
         .await
         .map(Json)
@@ -2439,8 +4291,8 @@ async fn goal_clear(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .goal_clear(&thread)
         .await
         .map(Json)
@@ -2452,6 +4304,7 @@ async fn review(
     Path(thread): Path<String>,
     Json(body): Json<ReviewRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let target = match body.target.as_str() {
         "uncommittedChanges" => json!({"type": "uncommittedChanges"}),
         "baseBranch" => {
@@ -2465,8 +4318,7 @@ async fn review(
         }
         _ => return Err(ApiError::bad_request("unsupported review target")),
     };
-    state
-        .client
+    client
         .review_start(&thread, target)
         .await
         .map(Json)
@@ -2477,16 +4329,18 @@ async fn approvals(
     State(state): State<AppState>,
     Path(thread): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
     Ok(Json(
-        json!({"approvals": state.client.pending_approvals(&thread)}),
+        json!({"approvals": client.pending_approvals(&thread)}),
     ))
 }
 
-async fn all_approvals(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({"approvals": state.client.all_pending_approvals()}))
+async fn all_approvals(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
+    Ok(Json(json!({"approvals": client.all_pending_approvals()})))
 }
 
 async fn respond_approval(
@@ -2494,6 +4348,7 @@ async fn respond_approval(
     Path(thread): Path<String>,
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let decision = match body.decision.as_str() {
         "accept" => ApprovalDecision::Accept,
         "decline" => ApprovalDecision::Decline,
@@ -2504,8 +4359,7 @@ async fn respond_approval(
             ))
         }
     };
-    state
-        .client
+    client
         .respond_approval(body.request_id, &thread, &body.turn_id, decision)
         .await
         .map(|_| Json(json!({"responded": true, "decision": body.decision})))
@@ -2519,10 +4373,10 @@ async fn files(
     Path(thread): Path<String>,
     axum::extract::Query(query): axum::extract::Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let requested = query.path.as_deref().unwrap_or(".");
     let path = workspace_path(&state, &thread, requested).await?;
-    state
-        .client
+    client
         .fs_read_directory(&path)
         .await
         .map(|value| Json(json!({"path": requested, "entries": value["entries"]})))
@@ -2534,6 +4388,7 @@ async fn file(
     Path(thread): Path<String>,
     axum::extract::Query(query): axum::extract::Query<FileQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let requested = query.path.as_deref().unwrap_or(".");
     let path = workspace_path(&state, &thread, requested).await?;
     let metadata = fs::metadata(&path).map_err(|_| ApiError::bad_request("file is unavailable"))?;
@@ -2545,8 +4400,7 @@ async fn file(
             "file exceeds the 512 KiB preview limit",
         ));
     }
-    state
-        .client
+    client
         .fs_read_file(&path)
         .await
         .map(|value| Json(json!({"path": requested, "sizeBytes": metadata.len(), "dataBase64": value["dataBase64"]})))
@@ -2641,13 +4495,13 @@ async fn workspace_path(
     thread: &str,
     requested: &str,
 ) -> Result<PathBuf, ApiError> {
+    let client = state.client.require()?;
     if requested.is_empty() || FsPath::new(requested).is_absolute() {
         return Err(ApiError::bad_request(
             "file paths must be workspace-relative",
         ));
     }
-    let session = state
-        .client
+    let session = client
         .read(thread)
         .await
         .map_err(|_| ApiError::bad_request("session is unavailable"))?;
@@ -2716,12 +4570,12 @@ async fn start_turn(
     Path(thread): Path<String>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     let (inputs, paths) = state
         .attachments
         .prepare(&thread, &body.attachments)
         .map_err(|_| ApiError::bad_request("attachment validation failed"))?;
-    let result = state
-        .client
+    let result = client
         .start_turn_with_inputs(&thread, &body.text, inputs)
         .await;
     let result = match result {
@@ -2745,13 +4599,13 @@ async fn steer(
     Path((thread, turn)): Path<(String, String)>,
     Json(body): Json<TextRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let client = state.client.require()?;
     if !body.attachments.is_empty() {
         return Err(ApiError::bad_request(
             "attachments are supported only when starting a new turn",
         ));
     }
-    state
-        .client
+    client
         .steer(&thread, &turn, &body.text)
         .await
         .map(Json)
@@ -2762,8 +4616,8 @@ async fn interrupt(
     State(state): State<AppState>,
     Path((thread, turn)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .client
+    let client = state.client.require()?;
+    client
         .interrupt(&thread, &turn)
         .await
         .map(Json)
@@ -2779,14 +4633,11 @@ async fn events_ws(
     if !authenticated(&headers, &state.auth) {
         return Err(ApiError::unauthorized());
     }
-    if !origin_allowed(&headers) {
-        return Err(ApiError::forbidden());
-    }
     if thread.trim().is_empty() || thread.chars().any(char::is_whitespace) {
         return Err(ApiError::bad_request("invalid session id"));
     }
     let token = bearer(&headers)
-        .or_else(|| cookie(&headers))
+        .or_else(|| cookie(&headers, &state.auth))
         .ok_or_else(ApiError::unauthorized)?;
     let events = state.events.subscribe();
     Ok(ws.on_upgrade(move |socket| stream_events(socket, thread, events, state.auth, token)))
@@ -2859,7 +4710,7 @@ fn auth_token_valid(token: &str, auth: &AuthState) -> bool {
 }
 
 fn authenticated_device(headers: &HeaderMap, auth: &AuthState) -> Option<String> {
-    let token = bearer(headers).or_else(|| cookie(headers))?;
+    let token = bearer(headers).or_else(|| cookie(headers, auth))?;
     let token_hash = hash_secret(&token);
     let mut config = auth.config.lock().ok()?;
     let device = config
@@ -2885,15 +4736,16 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn cookie(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .split(';')
-                .find_map(|part| part.trim().strip_prefix("cp_auth="))
-        })
+fn cookie(headers: &HeaderMap, auth: &AuthState) -> Option<String> {
+    let value = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie_value(value, &auth.cookie_name).or_else(|| cookie_value(value, "cp_auth"))
+}
+
+fn cookie_value(header_value: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    header_value
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix(&prefix))
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
@@ -2909,39 +4761,156 @@ fn client_key(headers: &HeaderMap) -> String {
         .collect()
 }
 
-fn origin_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return true;
-    };
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let same_origin = origin == format!("http://{host}") || origin == format!("https://{host}");
-    let configured = std::env::var("CODEXPILOT_TRUSTED_ORIGINS")
-        .ok()
-        .is_some_and(|origins| {
-            origins
-                .split(',')
-                .map(str::trim)
-                .any(|allowed| allowed == origin)
-        });
-    same_origin || configured
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanonicalOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
 }
 
-fn set_auth_cookie(headers: &mut HeaderMap, token: &str, secure: bool) {
+fn origin_allowed(headers: &HeaderMap, uri: &Uri, version: Version, auth: &AuthState) -> bool {
+    let Some(origin_header) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(origin) = origin_header.to_str().ok() else {
+        return reject_origin(headers, uri, version, "origin is not valid UTF-8");
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return reject_origin(headers, uri, version, "null origin");
+    }
+    let Some(parsed_origin) = parse_origin(origin) else {
+        return reject_origin(headers, uri, version, "malformed origin");
+    };
+
+    let transport_scheme = if auth.secure_cookie { "https" } else { "http" };
+    if let Some(uri_scheme) = uri.scheme_str() {
+        if !uri_scheme.eq_ignore_ascii_case(transport_scheme) {
+            return reject_origin(headers, uri, version, "URI scheme conflicts with transport");
+        }
+    }
+    let scheme = uri.scheme_str().unwrap_or(transport_scheme);
+    let uri_authority = uri.authority().map(ToString::to_string);
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let uri_origin = uri_authority
+        .as_deref()
+        .and_then(|authority| canonical_authority(scheme, authority));
+    if uri_authority.is_some() && uri_origin.is_none() {
+        return reject_origin(headers, uri, version, "malformed URI authority");
+    }
+    let host_origin = host_header
+        .as_deref()
+        .and_then(|authority| canonical_authority(scheme, authority));
+    if host_header.is_some() && host_origin.is_none() {
+        return reject_origin(headers, uri, version, "malformed Host authority");
+    }
+    if let (Some(uri_origin), Some(host_origin)) = (&uri_origin, &host_origin) {
+        if uri_origin != host_origin {
+            return reject_origin(headers, uri, version, "conflicting URI authority and Host");
+        }
+    }
+    let authority_origin = uri_origin.or(host_origin);
+
+    if trusted_origins()
+        .iter()
+        .any(|trusted| trusted == &parsed_origin)
+    {
+        return true;
+    }
+    let Some(authority_origin) = authority_origin else {
+        return reject_origin(
+            headers,
+            uri,
+            version,
+            "no authority and origin is not explicitly trusted",
+        );
+    };
+    if parsed_origin == authority_origin {
+        true
+    } else {
+        reject_origin(
+            headers,
+            uri,
+            version,
+            "origin does not match request authority",
+        )
+    }
+}
+
+fn parse_origin(value: &str) -> Option<CanonicalOrigin> {
+    let parsed = url::Url::parse(value).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (!parsed.path().is_empty() && parsed.path() != "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(CanonicalOrigin {
+        scheme: parsed.scheme().to_ascii_lowercase(),
+        host,
+        port,
+    })
+}
+
+fn canonical_authority(scheme: &str, authority: &str) -> Option<CanonicalOrigin> {
+    parse_origin(&format!("{scheme}://{authority}"))
+}
+
+fn trusted_origins() -> Vec<CanonicalOrigin> {
+    std::env::var("CODEXPILOT_TRUSTED_ORIGINS")
+        .ok()
+        .map(|origins| {
+            origins
+                .split(',')
+                .filter_map(|origin| parse_origin(origin.trim()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn reject_origin(headers: &HeaderMap, uri: &Uri, version: Version, reason: &str) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_origin(value).map(|_| value))
+        .unwrap_or("<invalid>");
+    let authority = uri.authority().map(ToString::to_string).unwrap_or_default();
+    eprintln!(
+        "codexpilot_origin_reject httpVersion={version:?} origin={} hostPresent={} uriAuthority={} reason={reason}",
+        origin.chars().take(256).collect::<String>(),
+        headers.contains_key(header::HOST),
+        authority.chars().take(256).collect::<String>(),
+    );
+    false
+}
+
+fn set_auth_cookie(headers: &mut HeaderMap, cookie_name: &str, token: &str, secure: bool) {
     let suffix = if secure { "; Secure" } else { "" };
     let value = format!(
-        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{suffix}"
+        "{cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{suffix}"
     );
     if let Ok(value) = HeaderValue::from_str(&value) {
         headers.insert(header::SET_COOKIE, value);
     }
+}
+
+fn clear_auth_cookie(headers: &mut HeaderMap, cookie_name: &str, secure: bool) {
+    let suffix = if secure { "; Secure" } else { "" };
+    let value = format!("{cookie_name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{suffix}");
+    if let Ok(value) = HeaderValue::from_str(&value) {
+        headers.insert(header::SET_COOKIE, value);
+    }
+}
+
+fn installation_cookie_name(installation_id: &str) -> String {
+    format!("cp_auth_{}", &hash_secret(installation_id)[..24])
 }
 
 fn hash_secret(value: &str) -> String {
@@ -3013,11 +4982,7 @@ fn valid_push_keys(keys: &PushKeys) -> bool {
 }
 
 fn default_config_path() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("XDG_CONFIG_HOME or HOME required")?;
-    Ok(base.join("codexpilot/config.json"))
+    platform::default_config_path()
 }
 
 fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
@@ -3027,38 +4992,48 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         let mut config: AuthConfig =
             serde_json::from_slice(&bytes).context("invalid CodexPilot auth configuration")?;
         let needs_migration = config.version < AUTH_SCHEMA_VERSION;
+        let mut changed = false;
         if needs_migration {
             backup_config(path, &bytes)?;
-            if let Some(token) = config.legacy_auth_token.take() {
-                let device_id = config.legacy_device_id.take().unwrap_or(random_hex(12)?);
-                config.devices.push(DeviceRecord {
-                    id: device_id,
-                    name: "Existing device".to_owned(),
-                    created_at: now(),
-                    last_seen: now(),
-                    token_hash: hash_secret(&token),
-                });
-                config.pairing = None;
-            } else if config.devices.is_empty() && !config.pairing_code.is_empty() {
-                config.pairing = Some(PairingChallenge {
-                    code: config.pairing_code.clone(),
-                    expires_at: now() + PAIRING_TTL.as_secs() as i64,
-                    attempts: 0,
-                });
+            if config.version < LEGACY_AUTH_SCHEMA_VERSION {
+                if let Some(token) = config.legacy_auth_token.take() {
+                    let device_id = config.legacy_device_id.take().unwrap_or(random_hex(12)?);
+                    config.devices.push(DeviceRecord {
+                        id: device_id,
+                        name: "Existing device".to_owned(),
+                        created_at: now(),
+                        last_seen: now(),
+                        token_hash: hash_secret(&token),
+                    });
+                    config.pairing = None;
+                } else if config.devices.is_empty() && !config.pairing_code.is_empty() {
+                    config.pairing = Some(PairingChallenge {
+                        code: config.pairing_code.clone(),
+                        expires_at: now() + PAIRING_TTL.as_secs() as i64,
+                        attempts: 0,
+                    });
+                }
+                config.pairing_code.clear();
+                config.security_events = Vec::new();
+                config.push_subscriptions = Vec::new();
+                config.push_preferences = HashMap::new();
             }
             config.version = AUTH_SCHEMA_VERSION;
-            config.pairing_code.clear();
-            config.host_id = Some(config.host_id.unwrap_or(random_hex(16)?));
-            config.security_events = Vec::new();
-            config.push_subscriptions = Vec::new();
-            config.push_preferences = HashMap::new();
-            save_config(path, &config)?;
+            changed = true;
         }
         if config.version == 0 {
             config.version = AUTH_SCHEMA_VERSION;
+            changed = true;
         }
         if config.host_id.is_none() {
             config.host_id = Some(random_hex(16)?);
+            changed = true;
+        }
+        if config.installation_id.is_none() {
+            config.installation_id = Some(random_hex(16)?);
+            changed = true;
+        }
+        if changed {
             save_config(path, &config)?;
         }
         if config.devices.is_empty() && config.pairing.is_none() {
@@ -3078,6 +5053,7 @@ fn load_or_create_config(path: &FsPath) -> Result<AuthConfig> {
         devices: Vec::new(),
         pairing: None,
         host_id: Some(random_hex(16)?),
+        installation_id: Some(random_hex(16)?),
         host_name: None,
         security_events: Vec::new(),
         push_subscriptions: Vec::new(),
@@ -3156,6 +5132,7 @@ mod tests {
                     .unwrap_or_default(),
                 pairing: None,
                 host_id: Some("host".to_owned()),
+                installation_id: Some("installation".to_owned()),
                 host_name: None,
                 security_events: Vec::new(),
                 push_subscriptions: Vec::new(),
@@ -3163,6 +5140,7 @@ mod tests {
             }),
             attempts: Mutex::new(HashMap::new()),
             secure_cookie: false,
+            cookie_name: installation_cookie_name("installation"),
         }
     }
 
@@ -3180,17 +5158,24 @@ mod tests {
 
     #[test]
     fn origin_check_rejects_cross_site_mutation() {
+        let state = auth(None);
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        assert!(!origin_allowed(&headers));
+        assert!(!origin_allowed(
+            &headers,
+            &Uri::from_static("/api/auth/pair"),
+            Version::HTTP_11,
+            &state,
+        ));
     }
 
     #[test]
     fn websocket_origin_check_rejects_cross_site_cookie_access() {
+        let state = auth(Some("redacted-test-token"));
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("pilot.example"));
         headers.insert(
@@ -3201,7 +5186,65 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("cp_auth=redacted-test-token"),
         );
-        assert!(!origin_allowed(&headers));
+        assert!(!origin_allowed(
+            &headers,
+            &Uri::from_static("/api/events/thread"),
+            Version::HTTP_11,
+            &state,
+        ));
+    }
+
+    #[test]
+    fn http2_authority_allows_origin_without_host_header() {
+        let mut state = auth(None);
+        state.secure_cookie = true;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pilot.example:9443"),
+        );
+        assert!(origin_allowed(
+            &headers,
+            &Uri::from_static("https://pilot.example:9443/api/auth/pair"),
+            Version::HTTP_2,
+            &state,
+        ));
+    }
+
+    #[test]
+    fn trusted_origin_is_independent_of_host_header() {
+        std::env::set_var("CODEXPILOT_TRUSTED_ORIGINS", "https://trusted.example:443");
+        let state = auth(None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://trusted.example"),
+        );
+        assert!(origin_allowed(
+            &headers,
+            &Uri::from_static("/api/auth/pair"),
+            Version::HTTP_2,
+            &state,
+        ));
+        std::env::remove_var("CODEXPILOT_TRUSTED_ORIGINS");
+    }
+
+    #[test]
+    fn origin_rejects_null_malformed_and_conflicting_authority() {
+        let state = auth(None);
+        let uri = Uri::from_static("https://pilot.example:9443/api/auth/pair");
+        for value in ["null", "not-an-origin", "https://pilot.example:9443/path"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, HeaderValue::from_str(value).unwrap());
+            assert!(!origin_allowed(&headers, &uri, Version::HTTP_2, &state));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pilot.example:9443"),
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("other.example:9443"));
+        assert!(!origin_allowed(&headers, &uri, Version::HTTP_2, &state));
     }
 
     #[test]
@@ -3300,6 +5343,58 @@ mod tests {
     }
 
     #[test]
+    fn installation_identity_migration_preserves_devices_and_push_state() {
+        let path = std::env::temp_dir().join(format!(
+            "codexpilot-auth-installation-migration-{}.json",
+            random_hex(6).unwrap()
+        ));
+        let original = json!({
+            "version": LEGACY_AUTH_SCHEMA_VERSION,
+            "devices": [{
+                "id": "existing-device",
+                "name": "Existing device",
+                "created_at": 1,
+                "last_seen": 2,
+                "token_hash": hash_secret("existing-token")
+            }],
+            "push_subscriptions": [{
+                "device_id": "existing-device",
+                "endpoint": "https://updates.push.apple.com/synthetic",
+                "keys": null,
+                "created_at": 1,
+                "last_seen": 2,
+                "delivered_events": []
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let migrated = load_or_create_config(&path).unwrap();
+        let installation_id = migrated.installation_id.clone().unwrap();
+        assert_eq!(migrated.version, AUTH_SCHEMA_VERSION);
+        assert_eq!(migrated.devices.len(), 1);
+        assert_eq!(migrated.devices[0].id, "existing-device");
+        assert_eq!(migrated.push_subscriptions.len(), 1);
+        assert_eq!(
+            load_or_create_config(&path).unwrap().installation_id,
+            Some(installation_id)
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.phase4h-legacy.bak"));
+    }
+
+    #[test]
+    fn installation_cookie_names_are_stable_and_distinct() {
+        assert_eq!(
+            installation_cookie_name("installation-a"),
+            installation_cookie_name("installation-a")
+        );
+        assert_ne!(
+            installation_cookie_name("installation-a"),
+            installation_cookie_name("installation-b")
+        );
+        assert!(installation_cookie_name("installation-a").starts_with("cp_auth_"));
+    }
+
+    #[test]
     fn random_pairing_material_has_expected_hex_length() {
         let value = random_hex(5).expect("OS randomness");
         assert_eq!(value.len(), 10);
@@ -3309,7 +5404,7 @@ mod tests {
     #[test]
     fn reverse_proxy_cookie_can_be_marked_secure() {
         let mut headers = HeaderMap::new();
-        set_auth_cookie(&mut headers, "token", true);
+        set_auth_cookie(&mut headers, "cp_auth_installation", "token", true);
         let cookie = headers
             .get(header::SET_COOKIE)
             .and_then(|value| value.to_str().ok())

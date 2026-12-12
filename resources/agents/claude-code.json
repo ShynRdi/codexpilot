@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "claude-code",
+  "displayName": "Claude Code",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["claude-agent-acp"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": [],
+  "authenticationInstructions": "Authenticate through the locally installed Claude ACP adapter using its supported Anthropic API-key or cloud-provider flow. Do not reuse subscription OAuth credentials.",
+  "officialDocumentation": "https://github.com/agentclientprotocol/claude-agent-acp",
+  "supportedAdapterVersions": ["0.115.1"],
+  "knownLimitations": ["Claude Code itself is not bundled; a compatible claude-agent-acp executable must be installed locally.", "No automatic npm installation or account login is performed."]
+}

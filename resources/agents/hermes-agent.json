@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "hermes-agent",
+  "displayName": "Hermes Agent",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["hermes"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["acp"],
+  "authenticationInstructions": "Configure Hermes through its own setup and model commands. CodexPilot does not access Hermes secrets or gateway state.",
+  "officialDocumentation": "https://hermes-agent.nousresearch.com/docs/getting-started/quickstart",
+  "supportedAdapterVersions": ["acp-v1"],
+  "knownLimitations": ["Gateway, scheduler and other Hermes sessions are outside CodexPilot ownership."]
+}

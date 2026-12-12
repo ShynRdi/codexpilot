@@ -61,8 +61,15 @@ health=$(curl -fsS "$base/healthz")
 [[ "$health" == *"\"releaseId\":\"$expected_release_id\""* ]] || { echo "health release identity mismatch" >&2; exit 1; }
 
 test "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/sessions")" = 401
-grep -q 'codexpilot_pairing_code=' "$app_log"
-code=$(sed -n 's/.*codexpilot_pairing_code=\([0-9a-f]*\).*/\1/p' "$app_log" | head -n1)
+# The fixture owns this temporary configuration. Read the one-time challenge
+# from it instead of requiring a pairing secret to be written to service logs.
+code=$(python3 - "$config" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    print(json.load(handle)["pairing"]["code"])
+PY
+)
 [[ -n "$code" ]] || { echo "pairing code unavailable" >&2; exit 1; }
 jar="$tmp/cookies.txt"
 curl -fsS -c "$jar" -H "Origin: $base" -H 'Content-Type: application/json' \

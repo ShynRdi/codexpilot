@@ -6,7 +6,12 @@ checksums=""
 home_dir=${HOME:-}
 prefix=${CODEXPILOT_PREFIX:-${home_dir:+$home_dir/.local/opt/codexpilot}}
 bin_dir=${CODEXPILOT_BIN_DIR:-${home_dir:+$home_dir/.local/bin}}
-service_dir=${CODEXPILOT_SERVICE_DIR:-${home_dir:+$home_dir/.config/systemd/user}}
+host_os=$(uname -s)
+if [[ "$host_os" == Darwin ]]; then
+  service_dir=${CODEXPILOT_SERVICE_DIR:-${home_dir:+$home_dir/Library/LaunchAgents}}
+else
+  service_dir=${CODEXPILOT_SERVICE_DIR:-${home_dir:+$home_dir/.config/systemd/user}}
+fi
 install_service=1
 
 usage() {
@@ -29,14 +34,25 @@ done
 
 [[ -n "$artifact" && -n "$checksums" && -f "$artifact" && -f "$checksums" ]] || { usage >&2; exit 2; }
 [[ "$prefix" == /* && "$bin_dir" == /* && "$service_dir" == /* ]] || fail "installation paths must be absolute"
-command -v sha256sum >/dev/null || fail "sha256sum is required"
+if command -v sha256sum >/dev/null; then
+  checksum_command=(sha256sum)
+elif command -v shasum >/dev/null; then
+  checksum_command=(shasum -a 256)
+else
+  fail "sha256sum or shasum is required"
+fi
 
 if ((install_service)); then
-  command -v systemctl >/dev/null || fail "systemctl is required unless --no-service is used"
-  command -v timeout >/dev/null || fail "timeout is required for bounded service activation"
+  if [[ "$host_os" == Darwin ]]; then
+    command -v launchctl >/dev/null || fail "launchctl is required unless --no-service is used"
+    command -v id >/dev/null || fail "id is required unless --no-service is used"
+  else
+    command -v systemctl >/dev/null || fail "systemctl is required unless --no-service is used"
+  fi
+  [[ "$host_os" == Darwin ]] || command -v timeout >/dev/null || fail "timeout is required for bounded service activation"
   command -v curl >/dev/null || fail "curl is required for application readiness checks"
   default_prefix="$home_dir/.local/opt/codexpilot"
-  default_service_dir="$home_dir/.config/systemd/user"
+  if [[ "$host_os" == Darwin ]]; then default_service_dir="$home_dir/Library/LaunchAgents"; else default_service_dir="$home_dir/.config/systemd/user"; fi
   [[ "$prefix" == "$default_prefix" && "$service_dir" == "$default_service_dir" ]] || \
     fail "custom prefix or service directory requires --no-service; install the unit explicitly after review"
   [[ "$prefix" != *[[:space:]]* && "$service_dir" != *[[:space:]]* ]] || fail "service paths containing whitespace are unsupported"
@@ -109,7 +125,7 @@ fi
 
 expected=$(awk -v name="$(basename "$artifact")" '$2 == name || $2 == "*" name {print $1; exit}' "$checksums")
 [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || fail "no checksum for $(basename "$artifact")"
-actual=$(sha256sum "$artifact" | awk '{print $1}')
+actual=$("${checksum_command[@]}" "$artifact" | awk '{print $1}')
 [[ "$actual" == "$expected" ]] || fail "checksum mismatch; refusing installation"
 
 tmp=$(mktemp -d)
@@ -120,11 +136,19 @@ tar -xzf "$artifact" -C "$tmp"
 root=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -print -quit)
 [[ -n "$root" && -x "$root/codexpilot" && -f "$root/web/dist/index.html" ]] || fail "release archive is incomplete"
 
-case "$(uname -m)" in
-  x86_64|amd64) expected_target=linux-x86_64;;
-  aarch64|arm64) expected_target=linux-aarch64;;
-  *) fail "unsupported host architecture: $(uname -m)";;
-esac
+if [[ "$host_os" == Darwin ]]; then
+  case "$(uname -m)" in
+    x86_64|amd64) expected_target=macos-x86_64;;
+    aarch64|arm64) expected_target=macos-aarch64;;
+    *) fail "unsupported host architecture: $(uname -m)";;
+  esac
+else
+  case "$(uname -m)" in
+    x86_64|amd64) expected_target=linux-x86_64;;
+    aarch64|arm64) expected_target=linux-aarch64;;
+    *) fail "unsupported host architecture: $(uname -m)";;
+  esac
+fi
 [[ "$(basename "$root")" == *"-$expected_target" ]] || fail "release target does not match host architecture"
 version=$(cat "$root/VERSION" 2>/dev/null || true)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail "release VERSION is invalid"
@@ -140,13 +164,18 @@ if ! candidate_version=$("$root/codexpilot" --version 2>&1); then
   exit 1
 fi
 grep -Fq "codexpilot $version" <<<"$candidate_version" || fail "binary/VERSION mismatch"
+if [[ -f "$root/COMPONENTS.sha256" ]]; then
+  (cd "$root" && "${checksum_command[@]}" -c COMPONENTS.sha256 >/dev/null) || fail "release component checksum mismatch"
+  [[ "$("$root/codexpilot" release-id)" == "$candidate_release_id" &&
+     "$(cat "$root/web/dist/RELEASE_ID")" == "$candidate_release_id" ]] || fail "release source identity mismatch"
+fi
 if [[ -x "$root/scripts/check-elf-compatibility.sh" ]] && command -v readelf >/dev/null; then
   "$root/scripts/check-elf-compatibility.sh" "$root/codexpilot" "${CODEXPILOT_GLIBC_BASELINE:-2.31}"
 fi
 
 current_link="$prefix/current"
 binary_link="$bin_dir/codexpilot"
-service_unit="$service_dir/codexpilot.service"
+if [[ "$host_os" == Darwin ]]; then service_unit="$service_dir/com.shynrdi.codexpilot.plist"; else service_unit="$service_dir/codexpilot.service"; fi
 target="$prefix/releases/$version"
 staging="$prefix/releases/.codexpilot-$version.$$"
 backup="$prefix/releases/.previous-$version.$$"
@@ -192,12 +221,38 @@ if ((install_service)); then
   elif [[ -e "$service_unit" ]]; then
     fail "service unit path exists but is not a regular file"
   fi
-  previous_enabled=$(timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user is-enabled codexpilot.service 2>/dev/null || true)
-  previous_active=$(timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user is-active codexpilot.service 2>/dev/null || true)
+  if [[ "$host_os" == Darwin ]]; then
+    uid=$(id -u)
+    label=com.shynrdi.codexpilot
+    if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+      previous_enabled=enabled
+      previous_active=active
+    else
+      previous_enabled=disabled
+      previous_active=inactive
+    fi
+  else
+    previous_enabled=$(timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user is-enabled codexpilot.service 2>/dev/null || true)
+    previous_active=$(timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user is-active codexpilot.service 2>/dev/null || true)
+  fi
 fi
 
 systemctl_user() {
-  timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user "$@"
+  if [[ "$host_os" != Darwin ]]; then
+    timeout --foreground "${CODEXPILOT_SYSTEMCTL_TIMEOUT:-20}s" systemctl --user "$@"
+    return
+  fi
+  local action=${1:-} uid label="com.shynrdi.codexpilot"; uid=$(id -u)
+  shift || true
+  case "$action" in
+    daemon-reload|enable) return 0;;
+    start) launchctl bootstrap "gui/$uid" "$service_unit" 2>/dev/null || launchctl kickstart "gui/$uid/$label";;
+    stop|disable) launchctl bootout "gui/$uid/$label" 2>/dev/null || true;;
+    restart) launchctl bootout "gui/$uid/$label" 2>/dev/null || true; launchctl bootstrap "gui/$uid" "$service_unit";;
+    is-active|is-enabled) launchctl print "gui/$uid/$label" >/dev/null 2>&1;;
+    show) printf '%s\n' "$current_link/codexpilot";;
+    *) fail "unsupported LaunchAgent action: $action";;
+  esac
 }
 
 json_string_field() {
@@ -306,7 +361,20 @@ ln -sfn "$current_link/codexpilot" "$binary_link"
 if ((install_service)); then
   mkdir -p "$service_dir"
   service_mutated=1
-  cp "$target/deploy/codexpilot-release.service" "$service_unit"
+  if [[ "$host_os" == Darwin ]]; then
+    cat > "$service_unit" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.shynrdi.codexpilot</string>
+<key>ProgramArguments</key><array><string>$current_link/codexpilot</string><string>serve</string></array>
+<key>WorkingDirectory</key><string>$current_link</string>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+  else
+    cp "$target/deploy/codexpilot-release.service" "$service_unit"
+  fi
   if [[ -f "$target/RELEASE_ID" ]]; then
     printf 'CODEXPILOT_RELEASE_ID=%s\n' "$candidate_release_id" > "$target/.codexpilot-release.env"
     chmod 600 "$target/.codexpilot-release.env"

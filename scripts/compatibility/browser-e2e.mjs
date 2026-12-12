@@ -124,16 +124,23 @@ async function main() {
   const stop = async (process) => { if (!process || process.exitCode !== null) return; process.kill("SIGTERM"); await wait(200); if (process.exitCode === null) process.kill("SIGKILL"); };
   try {
     await start();
-    const code = await waitFor(() => { const match = log.app.match(/codexpilot_pairing_code=([0-9a-f]+)/); return match?.[1]; }, "pairing code");
+    const code = await waitFor(async () => {
+      try { return JSON.parse(await readFile(config, "utf8")).pairing?.code || false; } catch { return false; }
+    }, "pairing code");
     const jar = join(tmp, "cookies.txt");
     exec("curl", ["--fail", "--silent", "--show-error", "-c", jar, "-H", `Origin: ${base}`, "-H", "Content-Type: application/json", "-d", JSON.stringify({ code, deviceName: "packaged-browser" }), `${base}/api/auth/pair`]);
-    const cookie = (await readFile(jar, "utf8")).split("\n").find((line) => line.includes("\tcp_auth\t"))?.split("\t").at(-1);
-    if (!cookie) fail("disposable browser cookie was not created");
+    // curl represents HttpOnly cookies as Netscape records with this prefix.
+    const cookieFields = (await readFile(jar, "utf8")).split(/\r?\n/)
+      .filter((line) => line.startsWith("#HttpOnly_"))
+      .map((line) => line.slice("#HttpOnly_".length).split("\t"))
+      .find((fields) => fields.length === 7 && fields[5].startsWith("cp_auth"));
+    const cookieName = cookieFields?.[5]; const cookie = cookieFields?.[6];
+    if (!cookieName || !cookie) fail("disposable browser cookie was not created");
     chrome = spawn("/usr/bin/chromium", ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore"] });
     const target = await waitFor(async () => { try { const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(); return list.find((item) => item.type === "page"); } catch { return false; } }, "Chromium CDP target", 45_000);
     cdp = new Cdp(target.webSocketDebuggerUrl); await cdp.connect();
     await cdp.command("Network.enable"); await cdp.command("Page.enable"); await cdp.command("Runtime.enable");
-    await cdp.command("Network.setCookie", { name: "cp_auth", value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" });
+    await cdp.command("Network.setCookie", { name: cookieName, value: cookie, url: `${base}/`, httpOnly: true, sameSite: "Strict" });
     await cdp.command("Page.navigate", { url: base });
     const evaluate = async (expression) => { const result = await cdp.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "browser evaluation failed"); return result.result?.value; };
     const click = async (text) => evaluate(`(() => { const node = [...document.querySelectorAll('button,a')].find((item) => item.textContent?.trim().includes(${JSON.stringify(text)})); if (!node) return false; node.click(); return true; })()`);

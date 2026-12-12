@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "gemini-cli",
+  "displayName": "Gemini CLI",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["gemini"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["--acp"],
+  "authenticationInstructions": "Authenticate Gemini CLI through its local supported flow. CodexPilot does not read, copy or log Gemini credentials.",
+  "officialDocumentation": "https://geminicli.com/docs/cli/acp-mode/",
+  "supportedAdapterVersions": ["current-acp", "legacy-experimental-acp"],
+  "knownLimitations": ["Older installations may require the explicitly version-gated --experimental-acp argument."]
+}

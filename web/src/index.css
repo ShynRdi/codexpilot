@@ -219,6 +219,30 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 
 @media (max-width: 760px) { .message-avatar .brand-mark { width: 27px; height: 27px; } }
 
+/* Universal conversation controls share the native conversation surface and keep
+   state visible without introducing a second chat layout. */
+.message-list { min-width: 0; }
+.message-row.assistant .message-bubble, .message-row.tool .message-bubble { min-width: 0; }
+.connection-indicator { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 9px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; font-size: 10px; white-space: nowrap; }
+.connection-indicator.connected { color: var(--success); border-color: rgba(145,201,166,.2); }
+.connection-indicator.reconnecting, .connection-indicator.connecting { color: var(--warning); }
+.conversation-status { display: flex; align-items: center; gap: 7px; margin: 0 0 10px; padding: 10px 12px; color: var(--subtle); background: var(--surface); border: 1px solid var(--line); border-radius: 11px; font-size: 11px; line-height: 1.45; }
+.conversation-status.error, .composer-error, .permission-error { color: var(--error); background: rgba(232,151,151,.08); border-color: rgba(232,151,151,.2); }
+.composer-error, .permission-error { display: flex; align-items: center; gap: 6px; margin: 7px 2px 0; padding: 7px 9px; border: 1px solid; border-radius: 9px; font-size: 10px; }
+.history-loader { padding: 8px; color: var(--muted); text-align: center; font-size: 10px; }
+.latest-button { min-height: 40px; }
+.resume-button { margin-top: 10px; }
+.tool-call-card { margin-bottom: 7px; }
+.tool-call-card .activity-event-icon .spin { animation: spin 1s linear infinite; }
+.approval-actions button, .send-button, .stop-button, .resume-button { min-height: 40px; }
+@media (max-width: 760px) {
+  .connection-indicator { min-height: 40px; }
+  .composer-wrap { padding-bottom: max(7px, env(safe-area-inset-bottom)); }
+  .composer-foot { min-height: 44px; }
+  .send-button { width: 44px; height: 44px; }
+  .stop-button { min-height: 40px; }
+}
+
 /* iOS keyboard/header hotfix: keep the visual viewport and the conversation chrome in one layout. */
 .app-shell { padding-top: env(safe-area-inset-top); }
 .app-shell.codexpilot-keyboard-open { height: var(--codexpilot-viewport-height, 100dvh); min-height: var(--codexpilot-viewport-height, 100dvh); }
@@ -344,6 +368,21 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 .connection-summary > div > .status-dot { position: absolute; top: 3px; left: 0; }
 .security-event { display: flex; align-items: center; gap: 11px; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
 .ecosystem-setting .secondary-button { min-width: 64px; }
+.managed-agent-card { align-items: flex-start; }
+.managed-agent-card > div { min-width: 0; width: 100%; }
+.managed-agent-card .inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.managed-agent-card input { min-width: 0; flex: 1 1 220px; min-height: 38px; padding: 0 11px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; outline: 0; }
+.managed-agent-card input:focus { border-color: rgba(197,181,244,.55); }
+.managed-agent-card .activity-list { margin-top: 14px; }
+.managed-agent-card .error-copy { margin: 10px 0 0; color: var(--error); font-size: 11px; }
+.agent-card-detail { display: grid; gap: 4px; justify-items: end; min-width: 180px; text-align: right; }
+.agent-card-detail small { color: var(--muted); font-size: 11px; max-width: 360px; }
+.agent-picker-field { display: grid; gap: 5px; }
+.field-error, .field-help { display: block; color: var(--muted); font-size: 11px; }
+.field-error { color: var(--error); }
+@media (max-width: 720px) {
+  .agent-card-detail { justify-items: start; min-width: 0; text-align: left; }
+}
 .push-status-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 .push-control { justify-content: space-between; flex-wrap: wrap; }
 .button-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
@@ -384,6 +423,16 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
 @media (max-width: 420px) { .notifications-screen .section-heading { align-items: flex-start; }.preference-device-label { width: 100%; margin-left: 0; }.diagnostic-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Keep the conversation controls reachable in short landscape viewports. */
+.message-row { margin-top: 0; margin-bottom: 16px; }
+.modal-card { box-sizing: border-box; width: min(520px, calc(100% - 32px)); max-width: 520px; min-width: 0; border-radius: 16px; }
+.modal-card > *, .modal-card form, .modal-card #agent-instance { min-width: 0; }
+.modal-card input, .modal-card select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 45px; }
+.modal-card select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-actions { flex-wrap: wrap; min-width: 0; }
+.modal-actions > button { min-width: 0; max-width: 100%; }
+.field-help { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.availability-card { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; color: var(--subtle); background: var(--accent-soft); border: 1px solid rgba(197,181,244,.18); border-radius: 12px; }
+.availability-card > svg { flex: 0 0 auto; color: var(--accent); }
 @media (max-height: 520px) {
   .conversation-body { padding-top: 10px; padding-bottom: 6px; }
   .conversation-context { margin-bottom: 6px; }
@@ -391,4 +440,12 @@ html[data-theme="light"] .app-shell { background: radial-gradient(circle at 72% 
   .locked-composer { padding: 8px; margin-bottom: 4px; }
   .chat-footnote { padding-top: 4px; }
   .command-popover { max-height: calc(100vh - 170px); }
+}
+/* Keep the managed workspace compact and its primary actions reachable. */
+.conversation-screen .context-line { flex-wrap: wrap; overflow-wrap: anywhere; }
+.conversation-screen .stop-button { min-width: 64px; min-height: 44px; }
+.conversation-screen .composer:focus-within { border-color: var(--accent); }
+@media (max-width: 767px) {
+  .conversation-screen .composer-hint { display: none; }
+  .conversation-screen .composer-foot { justify-content: flex-end; }
 }

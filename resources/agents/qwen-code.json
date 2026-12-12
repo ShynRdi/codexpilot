@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "providerId": "qwen-code",
+  "displayName": "Qwen Code",
+  "protocol": "acp-v1-stdio",
+  "supportedPlatforms": ["linux", "macos", "windows", "wsl2"],
+  "executableCandidates": ["qwen"],
+  "versionProbe": {"args": ["--version"]},
+  "launchArguments": ["--acp"],
+  "authenticationInstructions": "Configure Qwen Code using its own documented provider and authentication commands. CodexPilot does not copy credentials.",
+  "officialDocumentation": "https://qwenlm.github.io/qwen-code-docs/en/developers/architecture/",
+  "supportedAdapterVersions": ["acp-v1"],
+  "knownLimitations": ["Actual ACP support must be confirmed by the installed version's handshake."]
+}

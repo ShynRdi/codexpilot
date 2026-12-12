@@ -26,6 +26,10 @@ jobs:
       - run: corepack npm --prefix web run test:push
       - run: corepack npm --prefix web run test:service-worker
       - run: corepack npm --prefix web run test:responsive
+      - name: Verify packaged server starts without Codex
+        run: |
+          cargo build --locked
+          ./scripts/test-no-codex-startup.sh
       - name: Validate product capability inventory
         run: node scripts/compatibility/capability-report.mjs --matrix tests/acceptance/capability-matrix.json --definitions tests/acceptance/test-definitions.json --validate-only
       - name: Validate executable acceptance gate behavior

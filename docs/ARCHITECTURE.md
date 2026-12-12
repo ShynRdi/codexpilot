@@ -31,3 +31,28 @@ Session discovery combines the loaded-daemon list with state-db-backed stored se
 `thread/start` is an explicit new-session operation. `turn/start` requires a loaded, idle thread and a valid turn ID in its response. The client records active turn IDs from `turn/started`, `turn/completed`, and idle status notifications. Steering and interruption require the exact currently observed thread and turn IDs; if no active turn has been observed, the action is refused. The app-server remains the final authority through `expectedTurnId` and `turnId`.
 
 All approval and sandbox policy decisions stay in Codex. Server requests, including approval requests, are displayed as unhandled events and are never answered automatically.
+
+## Universal 2.0 seams
+
+Issue #20 extends this architecture through explicit seams rather than by
+loosening the verified Codex boundary:
+
+- `platform` owns application directories, local endpoint selection and service
+  manager metadata. It is read-only discovery unless an operator explicitly
+  invokes a lifecycle action.
+- `transport` owns the local byte stream used by the JSON-RPC client. Unix
+  sockets remain the verified Linux implementation; Windows named pipes are a
+  target-specific implementation and require native runner evidence before a
+  support claim.
+- `agent` owns provider, instance, session identity and capability metadata.
+  Provider identity is always carried alongside native session identity, so two
+  agents cannot share a session or approval namespace accidentally.
+- `connection` owns read-only provider detection and endpoint health metadata.
+  Provider login, public exposure, tunnel lifecycle and repair are explicit
+  consent-gated operations; no generic proxy or automatic third-party login is
+  introduced.
+
+The provider-neutral types are descriptive until an adapter has passed its own
+protocol, security and native-agent gates. Existing Codex routes continue to
+use exact thread/turn/connection checks and are not rewritten through a generic
+fallback.

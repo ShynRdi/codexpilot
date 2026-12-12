@@ -8,14 +8,25 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
     sync::{broadcast, mpsc, oneshot},
     time::{interval, timeout, MissedTickBehavior},
 };
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
+pub mod acp;
+pub mod acp_runtime;
+pub mod agent;
+pub mod agents;
 pub mod commands;
+pub mod connection;
+pub mod connection_setup;
+pub mod connectivity;
+pub mod platform;
+pub mod session_events;
 pub mod telemetry;
+pub mod transport;
+pub mod turn_coordinator;
+pub mod universal;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_PAGE_COUNT: usize = 1_000;
@@ -83,7 +94,7 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(path: &Path) -> Result<Self> {
-        let stream = timeout(DEADLINE, UnixStream::connect(path)).await??;
+        let stream = timeout(DEADLINE, transport::connect(path)).await??;
         let (mut ws, _) = timeout(DEADLINE, client_async("ws://localhost/", stream)).await??;
         let (tx, mut rx) = mpsc::channel::<Command>(32);
         let (events, _) = broadcast::channel::<Value>(1024);
@@ -118,7 +129,14 @@ impl Client {
                                 if !is_notification {
                                     message["id"] = json!(id);
                                 }
-                                if let Err(error) = ws.send(Message::Text(message.to_string().into())).await {
+                                let encoded = match acp::encode(&message) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        let _ = req.reply.send(Err(error));
+                                        continue;
+                                    }
+                                };
+                                if let Err(error) = ws.send(Message::Text(encoded.into())).await {
                                     let _ = req.reply.send(Err(anyhow!("transport write failed: {error}")));
                                     break "transport write failed";
                                 }
@@ -130,7 +148,14 @@ impl Client {
                             }
                             Some(Command::ServerResponse { request_id, result, reply }) => {
                                 let message = json!({"id": request_id, "result": result});
-                                if let Err(error) = ws.send(Message::Text(message.to_string().into())).await {
+                                let encoded = match acp::encode(&message) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        let _ = reply.send(Err(error));
+                                        continue;
+                                    }
+                                };
+                                if let Err(error) = ws.send(Message::Text(encoded.into())).await {
                                     let _ = reply.send(Err(anyhow!("approval response write failed: {error}")));
                                     break "transport write failed while answering approval";
                                 }
@@ -846,29 +871,7 @@ impl Client {
 }
 
 fn parse_incoming(raw: &str) -> Result<Value> {
-    let value: Value = serde_json::from_str(raw).context("invalid JSON from daemon")?;
-    let object = value
-        .as_object()
-        .context("JSON-RPC message must be an object")?;
-    if let Some(method) = object.get("method") {
-        if method.as_str().is_none_or(str::is_empty) {
-            bail!("JSON-RPC method must be a non-empty string");
-        }
-        return Ok(value);
-    }
-    let id = object.get("id").context("JSON-RPC response has no id")?;
-    if !id.is_u64() && !id.is_i64() && !id.is_string() {
-        bail!("JSON-RPC response id must be a string or integer");
-    }
-    let has_result = object.contains_key("result");
-    let has_error = object.contains_key("error");
-    if has_result == has_error {
-        bail!("JSON-RPC response must contain exactly one of result or error");
-    }
-    if id.as_u64() == Some(0) {
-        bail!("JSON-RPC response id must be positive");
-    }
-    Ok(value)
+    acp::parse_frame(raw)
 }
 
 fn response_result(message: &Value) -> Result<Value> {
