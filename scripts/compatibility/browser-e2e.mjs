@@ -129,7 +129,11 @@ async function main() {
     }, "pairing code");
     const jar = join(tmp, "cookies.txt");
     exec("curl", ["--fail", "--silent", "--show-error", "-c", jar, "-H", `Origin: ${base}`, "-H", "Content-Type: application/json", "-d", JSON.stringify({ code, deviceName: "packaged-browser" }), `${base}/api/auth/pair`]);
-    const cookieFields = (await readFile(jar, "utf8")).split("\n").find((line) => !line.startsWith("#") && line.trim())?.split("\t");
+    // curl represents HttpOnly cookies as Netscape records with this prefix.
+    const cookieFields = (await readFile(jar, "utf8")).split(/\r?\n/)
+      .filter((line) => line.startsWith("#HttpOnly_"))
+      .map((line) => line.slice("#HttpOnly_".length).split("\t"))
+      .find((fields) => fields.length === 7 && fields[5].startsWith("cp_auth"));
     const cookieName = cookieFields?.[5]; const cookie = cookieFields?.[6];
     if (!cookieName || !cookie) fail("disposable browser cookie was not created");
     chrome = spawn("/usr/bin/chromium", ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${join(tmp, "profile")}`, "about:blank"], { stdio: ["ignore", "ignore", "ignore"] });

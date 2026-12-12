@@ -6,9 +6,10 @@ use reqwest::header::{HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
 use serde_json::{json, Value};
 use std::{
     fs,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -17,13 +18,33 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, WebSocketStream};
 
-fn temporary_directory() -> Result<PathBuf> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    // macOS limits Unix-domain socket paths to SUN_LEN. Keep this disposable
-    // fixture root short because the management socket is created beneath it.
-    let path = PathBuf::from("/tmp").join(format!("cp-{}-{nonce}", std::process::id()));
-    fs::create_dir(&path)?;
-    Ok(path)
+struct FixtureDirectory(PathBuf);
+
+impl FixtureDirectory {
+    fn join(&self, path: &str) -> PathBuf {
+        self.0.join(path)
+    }
+}
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temporary_directory() -> Result<FixtureDirectory> {
+    // Keep /tmp literal and the basename short for macOS Unix socket limits.
+    for _ in 0..8 {
+        let mut entropy = [0; 8];
+        getrandom::fill(&mut entropy).map_err(|error| anyhow::anyhow!(error))?;
+        let path = PathBuf::from(format!("/tmp/cp-{:016x}", u64::from_ne_bytes(entropy)));
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(FixtureDirectory(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("create universal HTTP fixture directory"),
+        }
+    }
+    bail!("could not reserve a unique universal HTTP fixture directory")
 }
 
 async fn local_pairing_code(config: &Path) -> Result<String> {
@@ -426,7 +447,6 @@ async fn packaged_server_runs_universal_acp_session_without_codex() -> Result<()
     .await;
     let _ = server.kill();
     let _ = server.wait();
-    let _ = fs::remove_dir_all(&directory);
     result
 }
 
@@ -600,7 +620,6 @@ async fn multi_device_auth_and_installation_cookies_are_isolated() -> Result<()>
     .await;
     let _ = server_a.kill();
     let _ = server_a.wait();
-    let _ = fs::remove_dir_all(&directory);
     result
 }
 
@@ -820,6 +839,5 @@ async fn conversation_lifecycle_cancellation_errors_and_restart_recovery() -> Re
     .await;
     let _ = server.kill();
     let _ = server.wait();
-    let _ = fs::remove_dir_all(&directory);
     result
 }
