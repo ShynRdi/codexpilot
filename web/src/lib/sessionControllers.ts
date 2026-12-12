@@ -72,7 +72,7 @@ export class CodexSessionController implements SessionController {
   async cancel(turnId: string) { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/turns/${encodeURIComponent(turnId)}/interrupt`, { method: "POST" }); }
   async resume() { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/resume`, { method: "POST" }); }
   async capabilities() { return {}; }
-  async pendingPermissions() { const data = await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals`); return (Array.isArray(data.items) ? data.items : []).map(permissionFrom); }
+  async pendingPermissions() { const data = await request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals`); return (Array.isArray(data.items) ? data.items : []).map((item) => permissionFrom(item)); }
   async respondPermission(permissionId: string, optionId?: string) { return request<Json>(`/sessions/${encodeURIComponent(this.ref.nativeSessionId)}/approvals/respond`, { method: "POST", body: JSON.stringify({ requestId: permissionId, decision: optionId || "cancel" }) }); }
 }
 
@@ -87,7 +87,7 @@ export class AcpSessionController implements SessionController {
   async cancel(turnId: string) { return request<Json>(`/v2/sessions/${this.id()}/turns/${encodeURIComponent(turnId)}/cancel`, { method: "POST" }); }
   async resume() { return request<Json>(`/v2/sessions/${this.id()}/resume`, { method: "POST" }); }
   async capabilities() { return (await this.snapshot()).capabilities; }
-  async pendingPermissions() { const data = await request<Json>(`/v2/sessions/${this.id()}/permissions`); return (Array.isArray(data.items) ? data.items : []).map(permissionFrom); }
+  async pendingPermissions() { const data = await request<Json>(`/v2/sessions/${this.id()}/permissions`); return (Array.isArray(data.items) ? data.items : []).map((item) => permissionFrom(item)); }
   async respondPermission(permissionId: string, optionId?: string, cancel = false) { return request<Json>(`/v2/sessions/${this.id()}/permissions/${encodeURIComponent(permissionId)}`, { method: "POST", body: JSON.stringify(cancel ? { cancel: true } : { optionId }) }); }
 }
 

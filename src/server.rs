@@ -508,10 +508,14 @@ impl AcpManager {
         runtime.shutdown().await
     }
 
-    async fn resume(&self, identity: &SessionIdentity, cwd: &FsPath) -> Result<ManagedAcpRuntime> {
+    async fn resume(
+        &self,
+        identity: &SessionIdentity,
+        cwd: &FsPath,
+    ) -> Result<(ManagedAcpRuntime, bool)> {
         if let Ok(runtime) = self.runtime(identity) {
             if runtime.is_connected() {
-                return Ok(runtime);
+                return Ok((runtime, false));
             }
             self.remove_disconnected(identity);
         }
@@ -528,7 +532,7 @@ impl AcpManager {
         if let Ok(mut recovering) = self.recovering.lock() {
             recovering.remove(identity);
         }
-        result
+        result.map(|runtime| (runtime, true))
     }
 
     async fn resume_inner(
@@ -546,6 +550,10 @@ impl AcpManager {
             .reserve()
             .context("managed ACP session limit reached; close an existing session first")?;
         let (runtime, initialize) = provider.connect_with_capabilities().await?;
+        if initialize["agentCapabilities"]["loadSession"] != true {
+            let _ = runtime.shutdown().await;
+            bail!("ACP session loading is unsupported")
+        }
         if let Err(error) = runtime.load_session(&identity.native_session_id, cwd).await {
             let _ = runtime.shutdown().await;
             drop(reservation);
@@ -1921,8 +1929,24 @@ fn spawn_acp_ingestion(
         let mut last_turn_id: Option<String> = None;
         while let Ok(event) = events.recv().await {
             if event["method"] == "acp/disconnected" {
+                if manager.runtime_generation(&identity).as_deref().ok()
+                    != Some(&runtime_generation)
+                {
+                    break;
+                }
                 manager.remove_disconnected(&identity);
                 let _ = store.update_session_state(&session_id, "disconnected");
+                if let Ok(sequence) = store.append_event(
+                    &session_id,
+                    None,
+                    "session.updated",
+                    &json!({"state":"disconnected"}),
+                ) {
+                    if let Ok(Some(value)) = store.event(&session_id, sequence) {
+                        let _ = event_tx.send(value);
+                    }
+                }
+                break;
             }
             if let Some(normalized) = session_events::normalize_acp(&event) {
                 if normalized
@@ -2155,7 +2179,15 @@ async fn v2_resume_session(
         native_session_id: native.clone(),
     };
     let runtime = match state.acp.resume(&identity, &workspace).await {
-        Ok(runtime) => runtime,
+        Ok((runtime, true)) => runtime,
+        Ok((_, false)) => {
+            let mut result = session;
+            result["resumed"] = json!(true);
+            return Ok(Json(result));
+        }
+        Err(error) if error.to_string().contains("already in progress") => {
+            return Err(ApiError::conflict("session resume is already in progress"));
+        }
         Err(error) if error.to_string().contains("unsupported") => {
             return Err(ApiError::resume_unsupported())
         }
@@ -2211,25 +2243,31 @@ async fn v2_snapshot(
         .universal
         .session_runtime(&id)
         .map_err(|_| ApiError::backend())?;
-    let runtime_available = runtime
-        .as_ref()
-        .is_some_and(|(provider, instance, native)| {
-            state
-                .acp
-                .runtime(&SessionIdentity {
-                    provider_id: provider.clone(),
-                    instance_id: instance.clone(),
-                    native_session_id: native.clone(),
-                })
-                .is_ok_and(|runtime| runtime.is_connected())
-        });
+    let live_runtime = runtime.as_ref().and_then(|(provider, instance, native)| {
+        state
+            .acp
+            .runtime(&SessionIdentity {
+                provider_id: provider.clone(),
+                instance_id: instance.clone(),
+                native_session_id: native.clone(),
+            })
+            .ok()
+            .filter(ManagedAcpRuntime::is_connected)
+    });
+    let runtime_available = live_runtime.is_some();
     let capabilities = runtime
         .as_ref()
         .and_then(|(_, instance, _)| state.acp.negotiated_capabilities(instance))
         .unwrap_or(Value::Null);
     let mut snapshot = snapshot;
     snapshot["capabilities"] = capabilities;
+    if let Some(runtime) = live_runtime {
+        snapshot["capabilities"]["currentModelId"] = json!(runtime.current_model().await);
+    }
     snapshot["runtimeAvailable"] = json!(runtime_available);
+    if !runtime_available && snapshot["session"]["state"] == "idle" {
+        snapshot["session"]["state"] = json!("disconnected");
+    }
     Ok(Json(snapshot))
 }
 

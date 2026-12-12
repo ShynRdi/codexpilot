@@ -326,7 +326,22 @@ impl UniversalStore {
             return Ok(None);
         };
         let active_turn = active_turn_query(&transaction, session_id)?;
-        let latest_turn = latest_turn_query(&transaction, session_id)?;
+        let mut latest_turn = latest_turn_query(&transaction, session_id)?;
+        if let Some(turn) = latest_turn
+            .as_mut()
+            .filter(|turn| turn["state"] == "failed")
+        {
+            let failure: Option<String> = transaction
+                .query_row(
+                    "SELECT payload_json FROM session_events WHERE session_id=?1 AND turn_id=?2 AND kind='turn.failed' ORDER BY sequence DESC LIMIT 1",
+                    params![session_id, turn["id"].as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(failure) = failure {
+                turn["failure"] = serde_json::from_str(&failure)?;
+            }
+        }
         let permissions = permissions_query(&transaction, session_id)?;
         let messages = message_page_query(&transaction, session_id, None, Some(i64::MAX), limit)?;
         let last_event_sequence: i64 = transaction
@@ -1005,9 +1020,9 @@ fn latest_turn_query(connection: &Connection, session_id: &str) -> Result<Option
 }
 
 fn permissions_query(connection: &Connection, session_id: &str) -> Result<Vec<Value>> {
-    let mut statement = connection.prepare("SELECT id,turn_id,runtime_generation,native_request_id_json,options_json,tool_call_json,state,created_at,expires_at FROM pending_permissions WHERE session_id=?1 ORDER BY created_at")?;
+    let mut statement = connection.prepare("SELECT p.id,p.turn_id,p.runtime_generation,p.native_request_id_json,p.options_json,p.tool_call_json,CASE WHEN p.state='pending' AND (p.expires_at<=?2 OR t.state NOT IN ('queued','running','awaiting_permission','cancelling')) THEN 'expired' ELSE p.state END,p.created_at,p.expires_at FROM pending_permissions p JOIN turns t ON t.id=p.turn_id AND t.session_id=p.session_id WHERE p.session_id=?1 ORDER BY p.created_at")?;
     let rows = statement
-        .query_map(params![session_id], |row| {
+        .query_map(params![session_id, now()], |row| {
             let request: String = row.get(3)?;
             let options: String = row.get(4)?;
             let tool_call: String = row.get(5)?;

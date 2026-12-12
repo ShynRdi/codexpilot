@@ -28,8 +28,7 @@ type Action =
 
 function payload(event: ConversationEvent): Json { return event.payload || {}; }
 function stringValue(value: unknown): string { return typeof value === "string" || typeof value === "number" ? String(value) : ""; }
-function eventError(event: ConversationEvent): string {
-  const body = payload(event);
+function providerError(body: Json): string {
   const code = stringValue(body.code);
   const message = stringValue(body.message) || "The provider could not complete this turn.";
   const retryAfter = typeof body.retryAfterSeconds === "number" ? ` Retry after ${body.retryAfterSeconds} seconds.` : "";
@@ -88,18 +87,29 @@ function applyEvent(state: ConversationState, event: ConversationEvent): Convers
   if (event.kind === "permission.resolved") { const id = stringValue(payload(event).permissionId ?? payload(event).id); const current = next.pendingPermissions[id]; return current ? { ...next, pendingPermissions: { ...next.pendingPermissions, [id]: { ...current, state: "resolved" } } } : next; }
   if (event.kind === "turn.started" || event.kind === "turn.cancelling") return { ...next, activeTurnId: stringValue(event.turnId) || next.activeTurnId, activeTurn: payload(event) };
   if (terminalTurns.has(event.kind)) {
-    const finished = { ...(next.activeTurn || {}), ...(payload(event)), state: event.kind.slice("turn.".length) };
+    const finished = { ...(next.activeTurn || {}), ...(payload(event)), id: event.turnId, state: event.kind.slice("turn.".length) };
+    const pendingPermissions = { ...next.pendingPermissions };
+    for (const [id, permission] of Object.entries(pendingPermissions)) {
+      if (permission.turnId === event.turnId && permission.state === "pending") {
+        pendingPermissions[id] = { ...permission, state: "expired" };
+      }
+    }
     return {
       ...next,
       activeTurnId: "",
       activeTurn: undefined,
       latestTurn: finished,
+      pendingPermissions,
       submission: "idle",
-      error: event.kind === "turn.failed" || event.kind === "turn.unknown" ? eventError(event) : next.error,
+      error: event.kind === "turn.failed" || event.kind === "turn.unknown" ? providerError(payload(event)) : next.error,
       notice: event.kind === "turn.cancelled" ? "Turn cancelled by the operator." : next.notice,
     };
   }
-  if (event.kind === "session.updated") return { ...next, sessionState: stringValue(payload(event).state) || next.sessionState, resumeAvailable: stringValue(payload(event).state) === "disconnected" };
+  if (event.kind === "session.updated") {
+    const sessionState = stringValue(payload(event).state) || next.sessionState;
+    if (sessionState === "disconnected") return { ...next, sessionState, resumeAvailable: true, runtimeAvailable: false, connection: "unavailable" };
+    return { ...next, sessionState, resumeAvailable: false };
+  }
   if (event.kind === "connection.changed") { const stateValue = stringValue(payload(event).state); return { ...next, connection: stateValue === "connected" ? "connected" : stateValue === "reconnecting" ? "reconnecting" : "disconnected" }; }
   return next;
 }
@@ -114,15 +124,21 @@ function reducer(state: ConversationState, action: Action): ConversationState {
       const activeTurn = action.snapshot.activeTurn || undefined;
       const sessionState = stringValue(action.snapshot.session?.state);
       const runtimeAvailable = action.snapshot.runtimeAvailable !== false;
-      return { ...state, messageById: byId, messageOrder: order, activeTurn, activeTurnId: stringValue(activeTurn?.id ?? activeTurn?.turnId), latestTurn: action.snapshot.latestTurn || undefined, pendingPermissions: permissions, capabilities: action.snapshot.capabilities, lastSequence: action.snapshot.lastEventSequence, connection: runtimeAvailable ? "connecting" : "unavailable", loading: false, error: "", notice: "", runtimeAvailable, resumeAvailable: !runtimeAvailable || sessionState === "disconnected" || sessionState === "stored", sessionState, pagination: { ...state.pagination, hasOlder: action.snapshot.hasOlder, cursor: action.snapshot.olderCursor || undefined } };
+      const failure = action.snapshot.latestTurn?.failure;
+      const error = !activeTurn && failure && typeof failure === "object" ? providerError(failure as Json) : "";
+      return { ...state, messageById: byId, messageOrder: order, activeTurn, activeTurnId: stringValue(activeTurn?.id ?? activeTurn?.turnId), latestTurn: action.snapshot.latestTurn || undefined, pendingPermissions: permissions, capabilities: action.snapshot.capabilities, lastSequence: action.snapshot.lastEventSequence, connection: runtimeAvailable ? "connecting" : "unavailable", loading: false, error, notice: "", runtimeAvailable, resumeAvailable: !runtimeAvailable || sessionState === "disconnected" || sessionState === "stored", sessionState, pagination: { ...state.pagination, hasOlder: action.snapshot.hasOlder, cursor: action.snapshot.olderCursor || undefined } };
     }
     case "older-start": return { ...state, pagination: { ...state.pagination, loadingOlder: true } };
     case "older": { const byId = { ...state.messageById }; const ids = action.messages.filter((message) => !byId[message.id]).map((message) => { byId[message.id] = message; return message.id; }); return { ...state, messageById: byId, messageOrder: [...ids, ...state.messageOrder], pagination: { cursor: action.cursor, hasOlder: action.hasOlder, loadingOlder: false } }; }
-    case "event": return { ...applyEvent(state, action.event), loading: false, error: "" };
+    case "event": return { ...applyEvent(state, action.event), loading: false };
     case "connection": return { ...state, connection: action.value };
     case "error": return { ...state, loading: false, error: action.message };
     case "submission": return { ...state, submission: action.value };
-    case "accepted": { const message = action.message ? putMessage(state, action.message) : state; return { ...message, activeTurnId: action.turnId || message.activeTurnId, submission: "idle", error: "" }; }
+    case "accepted": {
+      const message = action.message && !state.messageById[action.message.id] ? putMessage(state, action.message) : state;
+      if (state.latestTurn?.id === action.turnId) return { ...message, submission: "idle" };
+      return { ...message, activeTurnId: action.turnId || message.activeTurnId, submission: "idle" };
+    }
     case "permission": { const current = state.pendingPermissions[action.id]; if (!current) return state; return { ...state, pendingPermissions: { ...state.pendingPermissions, [action.id]: { ...current, ...action.value } } }; }
     case "permission-error": { const current = state.pendingPermissions[action.id]; return current ? { ...state, pendingPermissions: { ...state.pendingPermissions, [action.id]: { ...current, state: "failed", error: action.message } }, error: action.message } : { ...state, error: action.message }; }
     case "notice": return { ...state, notice: action.message };
@@ -136,6 +152,7 @@ export function useSessionConversation(ref: SessionRef | null) {
   const controller = useMemo<SessionController | null>(() => ref ? controllerFor(ref) : null, [stableKey]);
   const [state, dispatch] = useReducer(reducer, initialState);
   const generation = useRef(0);
+  const sending = useRef<number | null>(null);
   const refresh = useRef<(() => Promise<void>) | null>(null);
   const streamStop = useRef<(() => void) | null>(null);
   const reconnectTimer = useRef<number | null>(null);
@@ -186,11 +203,39 @@ export function useSessionConversation(ref: SessionRef | null) {
   }, [controller, stableKey]);
 
   const send = useCallback(async (text: string) => {
-    if (!controller || state.submission !== "idle") throw new Error("A turn is already being submitted");
+    const currentGeneration = generation.current;
+    if (!controller || state.submission !== "idle" || sending.current === currentGeneration) {
+      throw new Error("A turn is already being submitted");
+    }
+    sending.current = currentGeneration;
     dispatch({ type: "submission", value: "submitting" });
-    try { const result = await controller.send(text); const body = result as Json; const turnId = stringValue(body.turnId ?? body.id); const clientRequestId = stringValue(body.clientRequestId); const messageId = stringValue(body.userMessageId ?? body.messageId); dispatch({ type: "accepted", turnId, message: messageId ? { id: messageId, role: "user", text, state: "complete", clientRequestId } : undefined }); return result; }
-    catch (error: unknown) { dispatch({ type: "submission", value: "idle" }); dispatch({ type: "error", message: error instanceof Error ? error.message : "Prompt rejected" }); throw error; }
-  }, [controller, state.submission]);
+    dispatch({ type: "error", message: "" });
+    try {
+      if (state.resumeAvailable) {
+        await controller.resume();
+        if (generation.current !== currentGeneration) throw new Error("Session changed during recovery");
+        await refresh.current?.();
+      }
+      if (generation.current !== currentGeneration) throw new Error("Session changed before submission");
+      const body = await controller.send(text);
+      if (generation.current === currentGeneration) {
+        const turnId = stringValue(body.turnId ?? body.id);
+        const clientRequestId = stringValue(body.clientRequestId);
+        const messageId = stringValue(body.userMessageId ?? body.messageId);
+        const message = messageId ? { id: messageId, role: "user" as const, text, state: "complete" as const, clientRequestId } : undefined;
+        dispatch({ type: "accepted", turnId, message });
+      }
+      return body;
+    } catch (error: unknown) {
+      if (generation.current === currentGeneration) {
+        dispatch({ type: "submission", value: "idle" });
+        dispatch({ type: "error", message: error instanceof Error ? error.message : "Prompt rejected" });
+      }
+      throw error;
+    } finally {
+      if (sending.current === currentGeneration) sending.current = null;
+    }
+  }, [controller, state.submission, state.resumeAvailable]);
   const cancel = useCallback(async (turnId = state.activeTurnId) => { if (!controller || !turnId || state.capabilities.cancellation === false) return; try { await controller.cancel(turnId); } catch (error: unknown) { dispatch({ type: "error", message: error instanceof Error ? error.message : "Cancellation could not be requested" }); throw error; } }, [controller, state.activeTurnId, state.capabilities]);
   const resume = useCallback(async () => {
     if (!controller) return;

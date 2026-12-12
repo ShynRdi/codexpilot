@@ -42,6 +42,7 @@ export function ConversationComposer({ draft, setDraft, disabled, activeTurn, on
 
 function draftKey(session: SessionRef) { return `codexpilot-draft-v2:${location.origin}:${session.key}`; }
 function negotiatedModel(capabilities: Record<string, unknown>): string {
+  if ("currentModelId" in capabilities) return typeof capabilities.currentModelId === "string" ? capabilities.currentModelId : "";
   const negotiated = capabilities.negotiated && typeof capabilities.negotiated === "object" ? capabilities.negotiated as Record<string, unknown> : {};
   const session = negotiated.sessionCapabilities && typeof negotiated.sessionCapabilities === "object" ? negotiated.sessionCapabilities as Record<string, unknown> : {};
   const model = session.model ?? negotiated.model;
@@ -62,10 +63,10 @@ export function UnifiedConversation({ session, onBack }: { session: SessionRef; 
   const firstRender = useRef(true);
   const historyAnchor = useRef<{ height: number; top: number } | null>(null);
   const previousCount = useRef(0);
-  const cancellation = String(capabilities.cancellation || "").toLowerCase();
+  const cancellation = String(capabilities.cancellation ?? "").toLowerCase();
   const canCancel = cancellation !== "false" && cancellation !== "unsupported" && cancellation !== "blocked";
   const model = negotiatedModel(capabilities);
-  const resumable = sessionState === "stored" || sessionState === "disconnected" || session.state === "stored" || session.state === "disconnected";
+  const resumable = conversation.resumeAvailable;
   const activePermissions = useMemo(() => permissions.filter((permission) => permission.state !== "resolved"), [permissions]);
 
   useEffect(() => { try { if (draft) localStorage.setItem(draftKey(session), draft); else localStorage.removeItem(draftKey(session)); } catch { /* private browsing can reject storage */ } }, [draft, session]);

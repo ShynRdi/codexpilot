@@ -33,14 +33,14 @@ fn main() {
                         .map(|byte| format!("{byte:02x}"))
                         .collect::<String>();
                     send(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("fixture-session-{suffix}")}}),
+                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":format!("fixture-session-{suffix}"),"models":{"currentModelId":"fixture-model","availableModels":[{"modelId":"fixture-model","name":"Fixture model"}]}}}),
                     );
                 }
             }
             "session/load" => {
                 if let Some(id) = id {
                     send(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":message["params"]["sessionId"]}}),
+                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":message["params"]["sessionId"],"models":{"currentModelId":"fixture-model","availableModels":[{"modelId":"fixture-model","name":"Fixture model"}]}}}),
                     );
                 }
             }

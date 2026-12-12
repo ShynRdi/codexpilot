@@ -61,6 +61,7 @@ struct RuntimeInner {
     next_id: AtomicU64,
     connected: AtomicBool,
     events: broadcast::Sender<Value>,
+    model: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -97,6 +98,7 @@ impl ManagedAcpRuntime {
             next_id: AtomicU64::new(1),
             connected: AtomicBool::new(true),
             events,
+            model: Mutex::new(None),
         });
         spawn_reader(Arc::clone(&inner), stdout);
         Ok(Self { inner })
@@ -165,18 +167,32 @@ impl ManagedAcpRuntime {
             .and_then(Value::as_str)
             .context("ACP session/new response missing sessionId")?;
         validate_identity(id, "session")?;
+        self.record_model(&result).await;
         Ok(id.to_owned())
     }
 
     pub async fn load_session(&self, session_id: &str, cwd: &Path) -> Result<Value> {
         validate_identity(session_id, "session")?;
         let cwd = absolute_utf8_path(cwd, "session cwd")?;
-        self.request_with_deadline(
-            "session/load",
-            json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []}),
-            SESSION_DEADLINE,
-        )
-        .await
+        let result = self
+            .request_with_deadline(
+                "session/load",
+                json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []}),
+                SESSION_DEADLINE,
+            )
+            .await?;
+        self.record_model(&result).await;
+        Ok(result)
+    }
+
+    async fn record_model(&self, result: &Value) {
+        *self.inner.model.lock().await = result["models"]["currentModelId"]
+            .as_str()
+            .map(str::to_owned);
+    }
+
+    pub async fn current_model(&self) -> Option<String> {
+        self.inner.model.lock().await.clone()
     }
 
     pub async fn prompt(&self, session_id: &str, text: &str) -> Result<Value> {
